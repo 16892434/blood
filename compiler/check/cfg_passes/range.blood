@@ -521,9 +521,11 @@ priv fn range_of_cfg(
 /// sealing or changing the builder, its edges read from CfgBuilder.successors. An Open gap or defer
 /// run entry goes on to its continuation (open_cont), as its fill will, so what held before an
 /// operand's gap or a scope's defer still holds after it (`M { id: i, x }` proves `x` as
-/// `M { x, id: i }` does); an Open guard-copy pad branches to its `yes` and `no` exits on a fresh
-/// undefined condition temp, keeping facts from before the pad without borrowing the first leaf's
-/// path facts. A fill or defer action only adds code: every write it may make is
+/// `M { x, id: i }` does); an Open guard-copy pad branches on a fresh undefined condition temp to
+/// the shared guard's `entry` (joining each secondary leaf's facts into the pending guard) and to
+/// a fresh block branching on a second undefined condition temp to `yes` and `no`, keeping facts
+/// from before the pad without borrowing the first leaf's path facts. A fill or defer action only
+/// adds code: every write it may make is
 /// the source's, which cfg_source_writes counts, so no fact on a written local stands. Each side
 /// successor (CfgBuilder.side_successors: a block literal's stubs, a block formal's exit chains
 /// and loop step, a defer run's raise stubs and outer chains) is reached from a fresh block of its
@@ -540,7 +542,8 @@ priv fn CfgBuilder.snapshot(b: CfgBuilder) -> blood.cfg.Cfg {
         block_calls: b.g.block_calls.clone(), spliced_calls: b.g.spliced_calls.clone(), capture_facts: b.g.capture_facts.clone(),
         suppressed_calls: b.g.suppressed_calls.clone()
     }
-    blood.Column.reserve(mut snapshot.blocks, b.blocks.len())
+    blood.Column.reserve(mut snapshot.blocks, b.blocks.len() + b.guard_copies.len())
+    let guard_exits: Vec<blood.cfg.Block> = []
     for i in 0..b.blocks.len() {
         let block = b.blocks[i].clone()
         if block.term is .Open {
@@ -549,11 +552,20 @@ priv fn CfgBuilder.snapshot(b: CfgBuilder) -> blood.cfg.Cfg {
                 block.edge_args = snapshot_top_args(mut snapshot, b.blocks[blood.Ordinal.index(cont)].params)
             } else if open_guard_copy(b, i) is .Some(p) {
                 let cond_ty = snapshot.temp_ty(p.cond)
-                let cond = blood.push_id(mut snapshot.temps, cond_ty)
-                block.term = .Branch { cond, yes: p.exit.yes, no: p.exit.no }
+                let c1 = blood.push_id(mut snapshot.temps, cond_ty)
+                let c2 = blood.push_id(mut snapshot.temps, cond_ty)
+                let exits_bb: blood.cfg.BlockId = blood.Ordinal.of(b.blocks.len() + guard_exits.len())
+                guard_exits.push(blood.cfg.Block {
+                    ops: [], term: .Branch { cond: c2, yes: p.exit.yes, no: p.exit.no }, loop_head: .None,
+                })
+                block.term = .Branch { cond: c1, yes: p.entry, no: exits_bb }
             }
         }
         blood.Column.append(mut snapshot.blocks, block)
+    }
+    // Append synthetic exit blocks after the main loop so existing block indices stay aligned.
+    for exit_block in move guard_exits {
+        blood.Column.append(mut snapshot.blocks, move exit_block)
     }
     for i in 0..b.blocks.len() {
         for to in b.side_successors(i) {

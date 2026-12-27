@@ -573,3 +573,26 @@ priv fn fail_x(n: u64) -> u64 fails { Fail } { fail Fail.X(n) }
         assert "${i}:${got}" == "${i}:${want}"
     }
 }
+
+test "deferred shared guard joins secondary-leaf facts for refinement" {
+    let hdr = """
+namespace app
+pub enum Ev { A, B }
+pub enum Ev3 { A, B, C }
+pub type Bit = u64 where self <= 1
+priv fn is_two(p: Bit) -> bool { let n: u64 = p; n == 2 }
+"""
+    let setup = "let a = if k == 0 { 0 } else { 1 }; let zero = 0; let one = 1;"
+    let g = "{ let z = a + one; let p: Bit = z; is_two(p) }"
+    let cases = [
+        ("(e: Ev, k: u64) -> u64", "${setup} match e { .A if a > zero => 0, .A | .B if ${g} => 1, _ => 2 }", "bad(.B, 1)", "rej:type_mismatch@app.bad"),
+        ("(e: Ev3, k: u64) -> u64", "${setup} match e { .A if a > zero => 0, .B if a > zero => 0, .A | .B | .C if ${g} => 1, _ => 2 }", "bad(.C, 1)", "rej:type_mismatch@app.bad"),
+        ("(x: u64, y: u64, k: u64) -> u64", "${setup} match (x, y) { (1, _) if a > zero => 0, (1, _) | (_, 1) if ${g} => 1, _ => 2 }", "bad(2, 1, 1)", "rej:type_mismatch@app.bad"),
+        ("(e: Ev, k: u64) -> u64", "${setup} match e { .A if a > zero => 0, .B if a > zero => 0, .A | .B if ${g} => 1, _ => 2 }", "bad(.B, 0)", "ok:2"),
+    ]
+    for i in 0..cases.len() {
+        let (sig, body, call, want) = cases[i]
+        let got = guard_coalesce_run("${hdr}priv fn bad${sig} { ${body} }\npub fn entry() -> u64 { ${call} }")?
+        assert "${i}:${got}" == "${i}:${want}"
+    }
+}
