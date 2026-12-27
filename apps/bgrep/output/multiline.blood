@@ -94,6 +94,29 @@ priv fn emit_multi_whole_fallback_lines(
     }
 }
 
+/// Whether the next rendered byte after `blk.subs[k]` in `chunk` is `NL`, looking through
+/// adjacent replacement expansions so `--crlf` strips a trailing CR only before an actual LF.
+priv fn multi_only_next_is_nl(
+    chunk: [u8], blk: MultiBlock, k: u64, caps: buf<regex.Captures>,
+    opts: Options, e: Engine, pcre_cur: PcreReplayCursor,
+) -> bool {
+    let pos: u64 = blk.subs[k].end
+    if opts.replace is Option.Some(tpl) {
+        let peek: std.bytes.Bytes = std.bytes.Bytes.new()
+        let cur: PcreReplayCursor = pcre_cur
+        let j: u64 = k + 1
+        while j < blk.subs.len() && blk.subs[j].start == pos {
+            let next_sm: Submatch = blk.subs[j]
+            peek.clear()
+            push_expanded_match_cur(mut peek, chunk, next_sm, j, caps, tpl, e, mut cur)
+            if peek.len() > 0 { return peek.view_of()[0] == NL }
+            pos = next_sm.end
+            j += 1
+        }
+    }
+    pos < chunk.len && chunk[pos] == NL
+}
+
 /// Emits `-o` output for a multiline block: each submatch (or replaced text) split on `\n` with
 /// per-line prefix, column, byte offset, and color (repeating match start col/offset on continuation lines).
 priv fn emit_multi_only_block(
@@ -144,7 +167,11 @@ priv fn emit_multi_only_block(
         loop {
             let nl: u64 = std.bytes.find_byte(span_bytes, at, span_bytes.len, NL)
             let seg_end: u64 = nl
-            if opts.crlf && seg_end > at && span_bytes[seg_end - 1] == 13u8 { seg_end -= 1 }
+            if opts.crlf && seg_end > at && span_bytes[seg_end - 1] == 13u8
+                && (nl < span_bytes.len || multi_only_next_is_nl(chunk, blk, k, caps, opts, e, pcre_cur))
+            {
+                seg_end -= 1
+            }
             let seg: [u8] = if fmt.trim { ltrim_ascii_ws(span_bytes[at..seg_end]) } else { span_bytes[at..seg_end] }
             if seg_end == at {
                 if nl >= span_bytes.len { break }

@@ -3264,6 +3264,36 @@ test "multiline only-matching skips empty segments including replacements" {
         ["-U", "--crlf", "-o", "-n", "-r", "\r\n", r"a\r\nb"], "a\r\nb\r\n", "f", true,
     )?
     assert o_crlf == ""
+    // Bare trailing CR under -U -o --crlf is stripped only when immediately followed by LF
+    // in the rendered block (matching ripgrep 16.0.0).
+    let (_, o_cr_before_cr) = cli_run_slice(["-U", "--crlf", "-o", "-r", "\r", r"x\r\ny"], "x\r\ny\r\n", "f", true)?
+    assert o_cr_before_cr == "\r\r\n"
+    let (_, o_cr_before_cr_n) = cli_run_slice(["-U", "--crlf", "-o", "-n", "-r", "\r", r"x\r\ny"], "x\r\ny\r\n", "f", true)?
+    assert o_cr_before_cr_n == "1:\r\r\n"
+    let (_, o_cr_multi) = cli_run_slice(["-U", "--crlf", "-o", "-r", "a\r\n\r", r"x\r\ny"], "x\r\ny\r\n", "f", true)?
+    assert o_cr_multi == "a\r\n\r\r\n"
+    let (_, o_acr) = cli_run_slice(["-U", "--crlf", "-o", "-r", "a\r", r"x\r\ny"], "x\r\ny\r\n", "f", true)?
+    assert o_acr == "a\r\r\n"
+    let (_, o_cr_z) = cli_run_slice(["-U", "--crlf", "-o", "-r", "\r", r"x\r\ny"], "x\r\nyz\r\n", "f", true)?
+    assert o_cr_z == "\r\r\n"
+    let (_, o_cr_eof) = cli_run_slice(["-U", "--crlf", "-o", "-r", "\r", r"x\r\ny"], "x\r\ny", "f", true)?
+    assert o_cr_eof == "\r\r\n"
+    let (_, o_cr_lf) = cli_run_slice(["-U", "--crlf", "-o", "-r", "\r", r"x\ny"], "x\ny\n", "f", true)?
+    assert o_cr_lf == ""
+    let (_, o_acr_lf) = cli_run_slice(["-U", "--crlf", "-o", "-r", "a\r", r"x\ny"], "x\ny\n", "f", true)?
+    assert o_acr_lf == "a\r\n"
+    let (_, o_match_cr) = cli_run_slice(["-U", "--crlf", "-o", "-r", "\r", r"x\r\ny\r"], "x\r\ny\r\n", "f", true)?
+    assert o_match_cr == ""
+    let (_, o_raw_cr_lf) = cli_run_slice(["-U", "--crlf", "-o", r"x\r\ny\r"], "x\r\ny\r\n", "f", true)?
+    assert o_raw_cr_lf == "x\r\ny\r\n"
+    let (_, o_raw_cr_z) = cli_run_slice(["-U", "--crlf", "-o", r"x\r\ny\r"], "x\r\ny\rz", "f", true)?
+    assert o_raw_cr_z == "x\r\ny\r\r\n"
+    let (_, o_adj_cr) = cli_run_slice(["-U", "--crlf", "-o", "-r", "\r", r"x\ny|\nz"], "x\ny\nz\n", "f", true)?
+    assert o_adj_cr == "\r\r\n"
+    let (_, o_adj_lfcr) = cli_run_slice(["-U", "--crlf", "-o", "-r", "\n\r", r"x\ny|z"], "x\nyz", "f", true)?
+    assert o_adj_lfcr == "\r\r\n"
+    let (_, o_adj_id) = cli_run_slice(["-U", "--crlf", "-o", "-r", "$0", r"x\r|\ny"], "x\r\ny", "f", true)?
+    assert o_adj_id == "x\r\ny\r\n"
 }
 
 test "multiline vimgrep skips zero-width matches at column 1" {
