@@ -270,32 +270,3 @@ priv fn scrub_free(g: u64, ptr: u64, check_size: u64, has_size: bool) {
         trap_double_free()
     }
 }
-
-/// Verifies every currently quarantined block on the calling thread is intact `0xDD`.
-/// Returns `true` if all intact, or traps `TRAP_USE_AFTER_FREE` on corruption.
-@cold
-@overflow(wrap)
-pub fn scrub_verify_quarantine() -> bool {
-    let h = std.rt.tls_get(TLS_REAL_HEAP)
-    if h == 0 {
-        return true
-    }
-    let ring = std.rt.cell_load_at<u64>(h + HEAP_QUAR_PTR)
-    let len = std.rt.cell_load_at<u32>(h + HEAP_QUAR_LEN).to_u64()
-    if ring == 0 || len == 0 {
-        return true
-    }
-    let head = std.rt.cell_load_at<u32>(h + HEAP_QUAR_HEAD).to_u64()
-    let i: u64 = 0
-    while i < len {
-        let slot = ring + (((head + i) & (QUAR_CAP_ENTRIES - 1)) << 4)
-        let ptr = std.rt.cell_load_at<u64>(slot)
-        let usable = std.rt.cell_load_at<u64>(slot + 8)
-        if !check_filled(ptr, usable, SCRUB_BYTE, SCRUB_WORD) {
-            trap_use_after_free()
-            return false
-        }
-        i += 1
-    }
-    true
-}

@@ -102,7 +102,6 @@ priv const PURGE_REUSE_WINDOW_NS: u64 = 1_000_000_000
 priv const ROOT_ALLOC_STATE: u64 = std.rt.ROOT_ALLOC_STATE
 priv const ROOT_ALLOC_ATFORK: u64 = std.rt.ROOT_ALLOC_ATFORK
 priv const ROOT_ALLOC_GLOBAL: u64 = std.rt.ROOT_ALLOC_GLOBAL
-priv const ROOT_ALLOC_OS_MOCK: u64 = std.rt.ROOT_ALLOC_OS_MOCK
 
 priv const INIT_TAG_MASK: u32 = 3
 priv const INIT_UNINIT: u32 = 0
@@ -237,6 +236,13 @@ priv const GLOBAL_MIN_SIZE: u64 = 8192
 priv const G_OS_PAGE_SIZE: u64 = 0
 priv const G_OS_PAGE_SHIFT: u64 = 8
 priv const G_OVERCOMMIT_STRICT: u64 = 12
+/// `G_OVERCOMMIT_STRICT` modes: 0 = eager RW segments (#2+) and `seg_cache`;
+/// 1 = baseline prefix-commit (Windows, `overcommit_memory == 2`, or finite
+/// `RLIMIT_DATA`), keeping at most 1 warm empty Tier 1 page and 1 empty segment
+/// on normal `free`; 2 = latched after an OS commit/map failure (zero hysteresis).
+priv const STRICT_NONE: u32 = 0
+priv const STRICT_PREFIX: u32 = 1
+priv const STRICT_PRESSURE: u32 = 2
 priv const G_SEED: u64 = 16
 priv const G_SCRUB_MODE: u64 = 24
 priv const G_FORK_GEN: u64 = 28
@@ -259,8 +265,6 @@ priv const G_RADIX_SLAB_END: u64 = 120
 
 priv const G_HEAP_DIR_EXT: u64 = 128
 priv const G_TRIM_EPOCH: u64 = 136
-priv const G_TLS_KEY: u64 = 144
-priv const G_TLS_KEY_READY: u64 = 152
 
 priv const G_STAT_MAPPED: u64 = 192
 priv const G_STAT_COMMITTED: u64 = 200
@@ -297,18 +301,18 @@ priv const G_HEAP0_OFF: u64 = 4096
 @derive(std.Eq, std.Show)
 pub struct Stats {
     pub mapped_bytes: u64,
-    pub committed_bytes: u64,
+    priv committed_bytes: u64,
     pub retained_idle_bytes: u64,
-    pub huge_live_bytes: u64,
-    pub seg_count: u64,
-    pub heap_count: u64,
-    pub map_calls: u64,
-    pub unmap_calls: u64,
-    pub commit_calls: u64,
-    pub purge_calls: u64,
-    pub remap_calls: u64,
-    pub decommit_calls: u64,
-    pub unpurge_calls: u64,
+    priv huge_live_bytes: u64,
+    priv seg_count: u64,
+    priv heap_count: u64,
+    priv map_calls: u64,
+    priv unmap_calls: u64,
+    priv commit_calls: u64,
+    priv purge_calls: u64,
+    priv remap_calls: u64,
+    priv decommit_calls: u64,
+    priv unpurge_calls: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -440,7 +444,7 @@ priv fn zero_bytes_16(addr: u64, len: u64) {
     os_memzero(addr, len)
 }
 
-/// Fills `[addr, addr + len)` with `byte` (cold helper for `SCRUB`, rollback, and mocks).
+/// Fills `[addr, addr + len)` with `byte` (cold helper for `SCRUB`, rollback, and tests).
 @cold
 priv fn fill_bytes(addr: u64, len: u64, byte: u8) {
     os_memset(addr, byte, len)

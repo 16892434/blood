@@ -463,7 +463,13 @@ test "every class allocates and frees its exact usable capacity symmetrically" {
         assert class_of(want + BUF_GUARD_BYTES) == k
         let h = buf_alloc_checked(want, 1u64, 0u64)
         assert h != 0u64 && (h & 7u64) == 0u64
-        if !nocache { assert std.rt.alloc.owns(h) && std.rt.alloc.usable_size(h) >= want + BUF_GUARD_BYTES }
+        if !nocache {
+            assert std.rt.alloc.owns(h)
+            let last = want + BUF_GUARD_BYTES - 1u64
+            rt_store_u8(h, 0u64, 0x5Au8)
+            rt_store_u8(h, last, 0xA5u8)
+            assert rt_load_u8(h, 0u64) == 0x5Au8 && rt_load_u8(h, last) == 0xA5u8
+        }
         buf_free_sized(h, want, 1u64)
     }
     buf_flush()
@@ -539,7 +545,6 @@ test "BLOOD_RT_SCRUB poisons freed blocks with 0xDD and traps write-after-free o
     let h = buf_alloc_checked(3u64, 8u64, 0u64)
     buf_free_sized(h, 3u64, 8u64)
     for i in 0..32 { assert rt_load_u8(h, i) == 0xDDu8 }
-    assert std.rt.alloc.scrub_verify_quarantine()
     if std.os.target_os() != 2u8 && std.os.target_os() != 3u8 {
         provide { std.os.Libc, std.test.TrapChild } {
             std.test.expect_trap_msg("use_after_free", || {
@@ -2010,7 +2015,8 @@ test "buf_free_bytes and buf_free_sized treat null address as a safe no-op in ev
     buf_free_sized(h, 3u64, 8u64);
     buf_free_bytes(0u64, 32u64);
     buf_free_sized(0u64, 3u64, 8u64);
-    assert std.rt.alloc.scrub_verify_quarantine();
+    for i in 0..32 { assert rt_load_u8(h, i) == 0xDDu8 }
+    buf_flush();
     restore_sanitizer(saved)
 }
 
@@ -2139,7 +2145,7 @@ test "buf_flush is idempotent across slab, extended, and wide-aligned inline cac
     let nocache: bool = rt_nocache_enabled()
     let guarded: bool = (rt_sanitize_flags() & CACHE_GUARD_ON) != 0u64
 
-    // Wide-aligned 32-byte host block caches into TLS_BUF_HEAD_0 while TLS_BUF_EXT stays 0.
+    // Wide-aligned 32-byte block attaches this thread to std.rt.alloc and sets TLS_BUF_EXT.
     let wide: u64 = buf_block(32u64, 64u64)
     assert wide != 0u64
     buf_free_bytes(wide, 32u64)
@@ -2147,9 +2153,9 @@ test "buf_flush is idempotent across slab, extended, and wide-aligned inline cac
         assert tls_get(TLS_BUF_EXT) >= 8u64
     }
     buf_flush()
-    assert tls_get(TLS_BUF_EXT) == 0u64 && tls_get(TLS_BUF_HEAD_0) == 0u64 && tls_get(TLS_BUF_HEAD_1) == 0u64
+    assert tls_get(TLS_BUF_EXT) == 0u64 && !std.rt.alloc.is_thread_attached()
 
-    // Slab (32B, 64B) and extended (128B) blocks flush cleanly and a repeated flush is a no-op.
+    // Small (32B, 64B, 128B) blocks flush cleanly and a repeated flush is a no-op.
     let b32: u64 = buf_alloc_checked(3u64, 8u64, 0u64)
     let b64: u64 = buf_alloc_checked(7u64, 8u64, 0u64)
     let b128: u64 = buf_alloc_checked(15u64, 8u64, 0u64)
@@ -2159,9 +2165,9 @@ test "buf_flush is idempotent across slab, extended, and wide-aligned inline cac
     if !nocache && !guarded { assert tls_get(TLS_BUF_EXT) >= 8u64 }
     buf_flush()
     let flags_after_first: u64 = tls_get(TLS_FLAGS)
-    assert tls_get(TLS_BUF_EXT) == 0u64 && tls_get(TLS_BUF_HEAD_0) == 0u64 && tls_get(TLS_BUF_HEAD_1) == 0u64
+    assert tls_get(TLS_BUF_EXT) == 0u64 && !std.rt.alloc.is_thread_attached()
     buf_flush()
-    assert tls_get(TLS_BUF_EXT) == 0u64 && tls_get(TLS_BUF_HEAD_0) == 0u64 && tls_get(TLS_BUF_HEAD_1) == 0u64
+    assert tls_get(TLS_BUF_EXT) == 0u64 && !std.rt.alloc.is_thread_attached()
     assert tls_get(TLS_FLAGS) == flags_after_first
 
     // Re-allocating after double flush succeeds and flushes cleanly again.
@@ -2169,7 +2175,7 @@ test "buf_flush is idempotent across slab, extended, and wide-aligned inline cac
     assert again != 0u64
     buf_free_sized(again, 3u64, 8u64)
     buf_flush()
-    assert tls_get(TLS_BUF_EXT) == 0u64 && tls_get(TLS_BUF_HEAD_0) == 0u64 && tls_get(TLS_BUF_HEAD_1) == 0u64
+    assert tls_get(TLS_BUF_EXT) == 0u64 && !std.rt.alloc.is_thread_attached()
 }
 
 test "prof_env_fd rejects unset, stdio, negative, overflow, and non-digit values" {

@@ -5706,7 +5706,7 @@ priv fn vo_cd_check_pub_r3a(m_pub: compiler.BirModule, m_ok: compiler.BirModule,
     ])
     assert vo_err(m_ok_pdarb, thunk_ok.clone()) is Option.Some(OwnRule.LinearAtExit)
     // 6c. b2755 (c160): reject AtomicStore to non-box TLS offsets (TLS_EXPORT_DEPTH=64,
-    //     TLS_UNWIND_CLEANUP_HEAD=200, TLS_BUF_HEAD_0=8, TLS_DET_SCHED=256), reject AtomicLoad of
+    //     TLS_UNWIND_CLEANUP_HEAD=200, TLS_BUF_EXT=24, TLS_DET_SCHED=256), reject AtomicLoad of
     //     non-allowlisted TLS offsets, keep TLS_EXPORT_DEPTH and peer identity loads accepted, and
     //     reject mixed-class TLS address slot merges (64 vs 160, 160 vs 168) and base/identity stores.
     let m_p_ctrl = m_pub.clone() // positive control: AtomicLoad(TLS_EXPORT_DEPTH) in b9_done passes outside windows
@@ -5714,7 +5714,7 @@ priv fn vo_cd_check_pub_r3a(m_pub: compiler.BirModule, m_ok: compiler.BirModule,
     m_p_ctrl.functions[0].function.reg_types.push(1u32)
     m_p_ctrl.functions[0].function.blocks[9].insts.push(vo_inst(compiler.BirOp.AtomicLoad { dst: rpc, target: compiler.AtomTarget.Addr { addr: 34u32 }, width: compiler.AtomWidth.U64, order: 14u32 }, Option.None))
     assert vo_err(m_p_ctrl, thunk_ok) is Option.None
-    for bad_off in [std.sync.TLS_EXPORT_DEPTH, std.rt.TLS_UNWIND_CLEANUP_HEAD, std.rt.TLS_BUF_HEAD_0, std.rt.TLS_DET_SCHED, 0u64] {
+    for bad_off in [std.sync.TLS_EXPORT_DEPTH, std.rt.TLS_UNWIND_CLEANUP_HEAD, std.rt.TLS_BUF_EXT, std.rt.TLS_DET_SCHED, 0u64] {
         let m_ps = m_pub.clone()
         let rp = m_ps.functions[0].function.reg_types.len().to_u32()
         m_ps.functions[0].function.reg_types.append_copy([1u32, 1u32, 1u32])
@@ -5747,7 +5747,7 @@ priv fn vo_cd_check_pub_r3a(m_pub: compiler.BirModule, m_ok: compiler.BirModule,
         vo_inst(compiler.BirOp.AtomicStore { target: compiler.AtomTarget.Addr { addr: rdi }, val: rdi + 1u32, width: compiler.AtomWidth.U64, order: 14u32 }, Option.None),
     ])
     assert vo_err(m_p_depid, thunk_ok) is Option.Some(OwnRule.LinearAtExit)
-    for bad_ld in [std.rt.TLS_UNWIND_CLEANUP_HEAD, std.rt.TLS_BUF_HEAD_0, std.rt.TLS_DET_SCHED] {
+    for bad_ld in [std.rt.TLS_UNWIND_CLEANUP_HEAD, std.rt.TLS_BUF_EXT, std.rt.TLS_DET_SCHED] {
         let m_ol = m_ok.clone()
         let ro = m_ol.functions[0].function.reg_types.len().to_u32()
         m_ol.functions[0].function.reg_types.append_copy([1u32, 1u32, 1u32, 1u32])

@@ -363,7 +363,7 @@ test "step_cone_ids skips blood_rt_lockdep_atfork_child and its callees" {
     let cone = step_cone_ids(edges)
     assert cone.contains(root_u) && cone.contains(normal_u) && !cone.contains(hook_u) && !cone.contains(reset_u)
     assert unit_step_count(hook_e, cone) is compiler.StepCount.Off
-    for sym in ["blood_rt_alloc_atfork_child", "blood_rt_alloc_atfork_parent", "blood_rt_alloc_atfork_prepare", "blood_rt_alloc_tls_dtor"] {
+    for sym in ["blood_rt_alloc_atfork_child", "blood_rt_alloc_atfork_parent", "blood_rt_alloc_atfork_prepare"] {
         let hf = compiler.BirFunction { export_name: Option.Some(sym.clone()), ..hook_fn.clone() }
         let he = unit_edges_of(hook_u, hf, [Option.Some(DefRef.Unit { id: hook_u }), Option.Some(DefRef.Unit { id: reset_u })])?
         assert he.step_budget is UnitStepBudget.Excluded

@@ -76,9 +76,6 @@ priv fn radix_prepare_locked(g: u64, base: u64) -> u64 {
 @cold
 @overflow(wrap)
 priv fn radix_prepare(g: u64, base: u64) -> bool {
-    if mock_fail_radix() {
-        return false
-    }
     raw_lock_acquire(g + G_LOCK)
     let word_addr = radix_prepare_locked(g, base)
     raw_lock_release(g + G_LOCK)
@@ -89,9 +86,6 @@ priv fn radix_prepare(g: u64, base: u64) -> bool {
 @cold
 @overflow(wrap)
 priv fn radix_set(g: u64, base: u64) -> bool {
-    if mock_fail_radix() {
-        return false
-    }
     raw_lock_acquire(g + G_LOCK)
     let word_addr = radix_prepare_locked(g, base)
     if word_addr != 0 {

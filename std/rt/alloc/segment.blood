@@ -32,14 +32,15 @@ priv fn heap_retained_sub(h: u64, delta: u64) {
     std.rt.atomic_store_at<u64>(h + HEAP_RETAINED_FREE, next, std.sync.Ordering.Relaxed)
 }
 
-/// Latches `G_OVERCOMMIT_STRICT = 1` and, on the `0 -> 1` transition, clears
-/// `HEAP_WARM_PAGE` on every published heap (lock-free, zero-TLS; pairs via
-/// `SeqCst` with `free_slow_empty_cold` and `heap_attach`'s `G_HEAP_COUNT` store).
+/// Latches `G_OVERCOMMIT_STRICT = STRICT_PRESSURE` after an OS commit/map failure
+/// and, on the first transition into `STRICT_PRESSURE`, clears `HEAP_WARM_PAGE` on
+/// every published heap (lock-free, zero-TLS; pairs via `SeqCst` with
+/// `free_slow_empty_cold` and `heap_attach`'s `G_HEAP_COUNT` store).
 @cold
 @overflow(wrap)
 priv fn global_latch_strict(g: u64) {
-    let prev = std.rt.atomic_swap_at<u32>(g + G_OVERCOMMIT_STRICT, 1, std.sync.Ordering.SeqCst)
-    if prev != 0 {
+    let prev = std.rt.atomic_swap_at<u32>(g + G_OVERCOMMIT_STRICT, STRICT_PRESSURE, std.sync.Ordering.SeqCst)
+    if prev == STRICT_PRESSURE {
         return
     }
     let count = std.rt.atomic_load_at<u32>(g + G_HEAP_COUNT, std.sync.Ordering.SeqCst).to_u64()
@@ -153,7 +154,7 @@ priv fn seg_unmap_detached(g: u64, seg: u64) {
     let cm = std.rt.cell_load_at<u64>(seg + SEG_COMMIT_MASK)
     let committed = std.u64.popcount(cm) << SLICE_SHIFT
     radix_clear(g, seg)
-    os_release(g, os_base, os_len, committed)
+    os_release(g, os_base, os_len)
     stat_sub(g, G_STAT_MAPPED, SEG_SIZE)
     stat_sub(g, G_STAT_COMMITTED, committed)
     stat_sub(g, G_STAT_SEG_COUNT, 1)
@@ -230,7 +231,7 @@ priv fn seg_cache_flush(g: u64) -> u64 {
         fork_read_exit(g, fh)
         return 0
     }
-    let can_merge = std.os.target_os() < 2 && os_mock_ptr() == 0
+    let can_merge = std.os.target_os() < 2
     let sorted: u64 = 0
     if can_merge {
         let cur = list
@@ -287,7 +288,7 @@ priv fn seg_cache_flush(g: u64) -> u64 {
             run_cnt += 1
             cur = nn
         }
-        os_release(g, run_base, run_len, run_comm)
+        os_release(g, run_base, run_len)
         stat_sub(g, G_STAT_MAPPED, run_len)
         stat_sub(g, G_STAT_COMMITTED, run_comm)
         stat_sub(g, G_STAT_SEG_COUNT, run_cnt)
@@ -322,7 +323,7 @@ priv fn seg_purge_runs_locked(
     let use_reusable = !use_decommit && os_purge_is_reusable()
     let keep = bit_not64(skip_mask)
     let dirty_free = fm & cm & dm & bit_not64(rm) & ALL_DATA_MASK & keep
-    let merge_clean = !use_decommit && !use_reusable && os_mock_ptr() == 0
+    let merge_clean = !use_decommit && !use_reusable
     let cand = if use_decommit {
         fm & cm & ALL_DATA_MASK & keep
     } else if merge_clean && dirty_free != 0 {
@@ -360,11 +361,14 @@ priv fn seg_purge_runs_locked(
         let was_dirty_free = dirty_cnt << SLICE_SHIFT
 
         let old_cm = std.rt.cell_load_at<u64>(seg + SEG_COMMIT_MASK)
+        let old_dm = std.rt.cell_load_at<u64>(seg + SEG_DIRTY_MASK)
         let old_zm = std.rt.cell_load_at<u64>(seg + SEG_ZERO_MASK)
         let old_rm = std.rt.cell_load_at<u64>(seg + SEG_REUSABLE_MASK)
         let out: PurgeOutcome = if use_decommit {
-            // Fork-safe: clear commit/zero BEFORE decommit so a child never reads unmapped/stale state.
+            // Fork-safe: clear commit/dirty/zero BEFORE decommit so a child never sees
+            // `cm = 0, dm = 1` or reads unmapped/stale state.
             std.rt.cell_store_at<u64>(seg + SEG_COMMIT_MASK, old_cm & bit_not64(mask))
+            std.rt.cell_store_at<u64>(seg + SEG_DIRTY_MASK, old_dm & bit_not64(mask))
             std.rt.cell_store_at<u64>(seg + SEG_ZERO_MASK, old_zm & bit_not64(mask))
             if os_decommit(g, addr, bytes) { .Decommitted } else { .Failed }
         } else if use_reusable {
@@ -379,6 +383,7 @@ priv fn seg_purge_runs_locked(
         if out is .Failed {
             if use_decommit {
                 std.rt.cell_store_at<u64>(seg + SEG_COMMIT_MASK, old_cm)
+                std.rt.cell_store_at<u64>(seg + SEG_DIRTY_MASK, old_dm)
                 std.rt.cell_store_at<u64>(seg + SEG_ZERO_MASK, old_zm)
             } else if use_reusable {
                 std.rt.cell_store_at<u64>(seg + SEG_REUSABLE_MASK, old_rm)
@@ -468,7 +473,7 @@ priv fn seg_prepare_mask_locked(g: u64, h: u64, seg: u64, start: u64, count: u64
             } else {
                 // Latch strict mode, decommit this heap's idle slices, and retry exact `rl`.
                 global_latch_strict(g)
-                // Clear `h`'s own warm slot even if a sibling won the 0 -> 1 latch and is mid-sweep.
+                // Clear `h`'s own warm slot even if a sibling won the pressure latch and is mid-sweep.
                 std.rt.atomic_store_at<u64>(h + HEAP_WARM_PAGE, 0, std.sync.Ordering.Relaxed)
                 strict = true
                 let purged = heap_purge_locked_skip(g, h, 0, true, seg, mask)
@@ -548,7 +553,7 @@ priv fn seg_claim_exact_locked(g: u64, h: u64, seg: u64, start: u64, count: u64)
     let rp = std.rt.cell_load_at<u64>(seg + SEG_RECENT_PURGE_MASK)
 
     let was_zero = zm & mask
-    let was_dirty_free = std.u64.popcount(mask & dm & bit_not64(rm)) << SLICE_SHIFT
+    let was_dirty_free = std.u64.popcount(mask & dm & cm0 & bit_not64(rm)) << SLICE_SHIFT
     let bytes = count << SLICE_SHIFT
 
     // Reuse-backoff: if we reused a slice purged recently, double `retain_cap`.
@@ -652,7 +657,7 @@ priv fn seg_acquire(h: u64, min_slices: u64) -> u64 {
             let reclaimed = heap_strict_reclaim(g, h)
             fh = fork_read_enter(g)
             if !reclaimed || !os_commit(g, p, init_bytes) {
-                os_release(g, ob, ol, 0)
+                os_release(g, ob, ol)
                 fork_read_exit(g, fh)
                 return 0
             }
@@ -691,7 +696,7 @@ priv fn seg_acquire(h: u64, min_slices: u64) -> u64 {
 
     // Register in radix AFTER header init (Release), BEFORE any pointer can escape.
     if !radix_set(g, seg) {
-        os_release(g, os_base, os_len, committed_bytes)
+        os_release(g, os_base, os_len)
         fork_read_exit(g, fh)
         return 0
     }
@@ -982,17 +987,23 @@ priv fn seg_release_slices_ex(h: u64, seg: u64, start: u64, count: u64, allow_un
         std.rt.atomic_store_at<u64>(h + HEAP_RETAINED_FREE, rf + added_dirty, std.sync.Ordering.Relaxed)
     }
 
-    let strict_now = std.rt.atomic_load_at<u32>(g + G_OVERCOMMIT_STRICT, std.sync.Ordering.Relaxed) != 0
+    let strict_mode = std.rt.atomic_load_at<u32>(g + G_OVERCOMMIT_STRICT, std.sync.Ordering.Relaxed)
+    let strict_now = strict_mode != STRICT_NONE
+    let pressure_now = strict_mode == STRICT_PRESSURE
     let reaping_now = std.rt.atomic_load_at<u32>(h + HEAP_STATE, std.sync.Ordering.Relaxed) != HEAP_LIVE
     let unpin_mask: u64 = 0
     if fm == ALL_DATA_MASK {
         let ec = std.rt.cell_load_at<u32>(h + HEAP_EMPTY_SEG_COUNT) + 1
         std.rt.cell_store_at<u32>(h + HEAP_EMPTY_SEG_COUNT, ec)
         let used_now = std.rt.cell_load_at<u64>(h + HEAP_USED_SLICE_BYTES)
-        let keep_extra = ec <= 8
+        // In `STRICT_PREFIX`, retain the sole empty prefix-committed segment (`ec == 1`)
+        // to avoid per-allocation 4 MiB reserve/commit/release thrash, while retiring
+        // extras (`ec > 1`) and releasing `ec == 1` on `STRICT_PRESSURE`, decay, exit, or `trim()`.
+        let keep_extra = !strict_now
+            && ec <= 8
             && (ec.to_u64() << SEG_SHIFT) <= (used_now >> 1)
             && std.rt.atomic_load_at<u64>(h + HEAP_RETAINED_FREE, std.sync.Ordering.Relaxed) <= heap_effective_retain_cap(h)
-        if reaping_now || strict_now || (ec > 1 && !keep_extra) {
+        if reaping_now || pressure_now || (ec > 1 && !keep_extra) {
             seg_unlink_locked(h, seg)
             retire_seg = seg
         }
@@ -1095,7 +1106,7 @@ priv fn heap_flush_empty_pages(h: u64) -> bool {
     any
 }
 
-/// When `G_OVERCOMMIT_STRICT` is latched, releases retained empty Tier 1 pages on `h`,
+/// When `STRICT_PRESSURE` is latched, releases retained empty Tier 1 pages on `h`,
 /// flushes `Global.seg_cache` (under `G_LOCK` to synchronize with concurrent
 /// `seg_retire_detached`), and retires completely empty segments of `h` other than
 /// `keep_seg` (so callers retrying a just-popped `fresh` segment keep it for rescan).
@@ -1103,7 +1114,7 @@ priv fn heap_flush_empty_pages(h: u64) -> bool {
 @cold
 @overflow(wrap)
 priv fn heap_reclaim_if_strict(g: u64, h: u64, keep_seg: u64) -> bool {
-    if std.rt.atomic_load_at<u32>(g + G_OVERCOMMIT_STRICT, std.sync.Ordering.Relaxed) == 0 {
+    if std.rt.atomic_load_at<u32>(g + G_OVERCOMMIT_STRICT, std.sync.Ordering.Relaxed) != STRICT_PRESSURE {
         return false
     }
     let flushed = heap_flush_empty_pages(h)
@@ -1117,7 +1128,7 @@ priv fn heap_reclaim_if_strict(g: u64, h: u64, keep_seg: u64) -> bool {
     flushed || cached > 0 || retired > 0
 }
 
-/// Latches `G_OVERCOMMIT_STRICT`, releases retained empty Tier 1 pages, flushes
+/// Latches `STRICT_PRESSURE`, releases retained empty Tier 1 pages, flushes
 /// `seg_cache`, retires empty segments, and decommits all free slices of `h`.
 /// Caller MUST NOT hold `h.slice_lock` or `G_FORK_RW`.
 @cold
@@ -1176,6 +1187,13 @@ priv fn heap_maybe_decay_slow(h: u64) {
     }
     if flush_empty {
         let _ = heap_flush_empty_pages(h)
+        // Flushing the sole warm page in `STRICT_PREFIX` leaves `ec == 1` attached;
+        // retire it once the quiet window has elapsed.
+        if std.rt.atomic_load_at<u32>(g + G_OVERCOMMIT_STRICT, std.sync.Ordering.Relaxed) != STRICT_NONE
+            && std.rt.cell_load_at<u32>(h + HEAP_EMPTY_SEG_COUNT) > 0
+        {
+            let _ = heap_release_empty_and_purge(h, false)
+        }
     }
 }
 

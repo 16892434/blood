@@ -30,7 +30,7 @@ priv fn alloc_slow(size: u64, align: u64, zeroed: bool) -> u64 {
         tls_disarm()
     }
     if std.rt.cell_load_at<u32>(h + HEAP_HAS_EMPTY_PAGE) != 0
-        && std.rt.atomic_load_at<u32>(g + G_OVERCOMMIT_STRICT, std.sync.Ordering.Relaxed) != 0
+        && std.rt.atomic_load_at<u32>(g + G_OVERCOMMIT_STRICT, std.sync.Ordering.Relaxed) == STRICT_PRESSURE
     {
         let _ = heap_flush_empty_pages(h)
     }
@@ -257,15 +257,15 @@ priv fn free_slow_page(h: u64, seg: u64, desc: u64, ptr: u64, check_size: u64, h
 }
 
 /// Handles local `free` when `page.used` drops to `0`.
-/// Keeps the sole page of a bin warm (1-empty-page hysteresis) in non-strict
-/// mode to eliminate single-block alloc/free page-release thrash; `trim()`,
-/// `thread_idle()`, `thread_exit()`, `heap_check_trim_epoch()`,
-/// `heap_maybe_decay_slow()`, and strict-overcommit reclaim release retained empty pages.
+/// Keeps the sole page of a bin warm (1-empty-page hysteresis; at most 1 warm
+/// page total in `STRICT_PREFIX`) to eliminate single-block alloc/free thrash;
+/// `trim()`, `thread_exit()`, `heap_check_trim_epoch()`, `heap_maybe_decay_slow()`,
+/// and `STRICT_PRESSURE` reclaim release retained empty pages.
 @cold
 @overflow(wrap)
 priv fn free_slow_empty(h: u64, seg: u64, page: u64) {
     // `global_latch_strict` clears `HEAP_WARM_PAGE` on every published heap with `SeqCst`,
-    // so `prev_warm == page` normally implies non-strict mode without loading `Global`
+    // so `prev_warm == page` normally implies no `STRICT_PRESSURE` without loading `Global`
     // (a stale relaxed read only lags releasing this one empty page until the next slow path).
     let prev_warm = std.rt.atomic_load_at<u64>(h + HEAP_WARM_PAGE, std.sync.Ordering.Relaxed)
     if prev_warm == page
@@ -282,7 +282,8 @@ priv fn free_slow_empty(h: u64, seg: u64, page: u64) {
 priv fn free_slow_empty_cold(h: u64, seg: u64, page: u64, prev_warm: u64) {
     let g = std.rt.cell_load_at<u64>(h + HEAP_GLOBAL_PTR)
     if (std.rt.cell_load_at<u64>(page + SD_PREV) | std.rt.cell_load_at<u64>(page + SD_NEXT)) == 0 {
-        if std.rt.atomic_load_at<u32>(g + G_OVERCOMMIT_STRICT, std.sync.Ordering.Relaxed) == 0 {
+        let strict_mode = std.rt.atomic_load_at<u32>(g + G_OVERCOMMIT_STRICT, std.sync.Ordering.Relaxed)
+        if strict_mode < STRICT_PRESSURE {
             // Never let retained empty pages pin an otherwise-empty extra segment
             // (only the owner writes `SEG_FREE_MASK`, `SD_KIND`, and `SD_USED`).
             if std.rt.cell_load_at<u32>(h + HEAP_SEG_COUNT) > 1 {
@@ -299,18 +300,20 @@ priv fn free_slow_empty_cold(h: u64, seg: u64, page: u64, prev_warm: u64) {
             std.rt.cell_store_at<u32>(h + HEAP_HAS_EMPTY_PAGE, 1)
             let cap = std.rt.atomic_load_at<u16>(page + SD_CAPACITY, std.sync.Ordering.Relaxed).to_u64()
             let bsz = std.rt.cell_load_at<u32>(page + SD_BLOCK_SIZE).to_u64()
-            let is_small = cap * bsz <= 4096
+            // In `STRICT_PREFIX`, cap retention at 1 warm empty page across all bins
+            // (including <= 4 KiB pages) so each thread retains at most one 64 KiB slice.
+            let is_small = strict_mode == STRICT_NONE && cap * bsz <= 4096
             if !is_small || prev_warm == 0 {
                 // Dekker handshake with `global_latch_strict`: publish `HEAP_WARM_PAGE`
                 // then re-check `G_OVERCOMMIT_STRICT` under `SeqCst`.
                 std.rt.atomic_store_at<u64>(h + HEAP_WARM_PAGE, page, std.sync.Ordering.SeqCst)
-                if std.rt.atomic_load_at<u32>(g + G_OVERCOMMIT_STRICT, std.sync.Ordering.SeqCst) != 0 {
+                if std.rt.atomic_load_at<u32>(g + G_OVERCOMMIT_STRICT, std.sync.Ordering.SeqCst) == STRICT_PRESSURE {
                     let _ = heap_flush_empty_pages(h)
                     return
                 }
             }
-            // Keep at most 1 larger (> 4 KiB extended) empty page per heap (<= 64 KiB),
-            // evicting the previous one if it is still empty.
+            // Keep at most 1 larger (> 4 KiB extended) empty page per heap (or 1 total
+            // in `STRICT_PREFIX`), evicting the previous one if it is still empty.
             if !is_small && prev_warm != 0 && std.rt.cell_load_at<u32>(prev_warm + SD_USED) == 0 {
                 page_release(h, prev_warm & SEG_MASK, prev_warm)
             }
@@ -371,7 +374,7 @@ priv fn free_slow_mode(ptr: u64, check_size: u64, has_size: bool) {
 /// Frees any block returned by this allocator (any size, alignment, or thread).
 @inline(always)
 @overflow(wrap)
-pub fn free(ptr: u64) {
+priv fn free(ptr: u64) {
     let h = std.rt.tls_get(TLS_FAST_HEAP)
     if h == 0 {
         free_slow_mode(ptr, 0, false)
@@ -410,7 +413,7 @@ pub fn free(ptr: u64) {
     }
 }
 
-/// Frees a block while verifying `size <= usable_size(ptr)` (does not require `align`).
+/// Frees a block while verifying `size` fits the block's usable payload (does not require `align`).
 @inline(always)
 @overflow(wrap)
 pub fn free_sized(ptr: u64, size: u64) {
@@ -672,44 +675,8 @@ pub fn realloc(ptr: u64, new_size: u64, align: u64) -> u64 {
     fresh
 }
 
-/// Returns usable payload bytes of a live allocation (`0` for `0`).
-@overflow(wrap)
-pub fn usable_size(ptr: u64) -> u64 {
-    if ptr == 0 {
-        return 0
-    }
-    let g = global_peek()
-    if g == 0 {
-        return 0
-    }
-    let base = seg_of_ptr(ptr)
-    if !radix_get(g, base) {
-        return 0
-    }
-    let owner = std.rt.atomic_load_at<u64>(base + SEG_OWNER, std.sync.Ordering.Acquire)
-    if owner == HUGE_OWNER {
-        if huge_matches_ptr(g, base, ptr) {
-            return std.rt.cell_load_at<u64>(base + HUGE_USABLE)
-        }
-        return 0
-    }
-    let off = ptr & SEG_OFF_MASK
-    if owner == 0 || off < SLICE_SIZE {
-        return 0
-    }
-    let desc = slice_desc_at(base, off >> SLICE_SHIFT)
-    let kind = std.rt.atomic_load_at<u8>(desc + SD_KIND, std.sync.Ordering.Acquire)
-    if kind == SLICE_KIND_SMALL {
-        std.rt.cell_load_at<u32>(desc + SD_BLOCK_SIZE).to_u64()
-    } else if kind == SLICE_KIND_EXTENT {
-        let seed = std.rt.cell_load_at<u64>(g + G_SEED)
-        extent_usable(base, ptr, seed)
-    } else {
-        0
-    }
-}
-
-/// Slow-path radix-backed ownership check; never dereferences unowned virtual addresses.
+/// Slow-path radix-backed ownership check; never dereferences unowned or
+/// concurrently retiring virtual addresses.
 @overflow(wrap)
 pub fn owns(ptr: u64) -> bool {
     if ptr == 0 {
@@ -723,12 +690,26 @@ pub fn owns(ptr: u64) -> bool {
     if !radix_get(g, base) {
         return false
     }
-    let owner = std.rt.atomic_load_at<u64>(base + SEG_OWNER, std.sync.Ordering.Acquire)
-    if owner == HUGE_OWNER {
-        return huge_matches_ptr(g, base, ptr)
+    // Every `os_release` and `os_remap_fixed` calls `radix_clear` (under `G_LOCK`)
+    // strictly before unmapping, so re-checking the radix bit and reading the
+    // header under `G_LOCK` closes the TOCTOU window for adjacent (`S + 4 MiB`)
+    // and sub-segment foreign pointers.
+    let fh = fork_read_enter(g)
+    raw_lock_acquire(g + G_LOCK)
+    let owned = if radix_get(g, base) {
+        let owner = std.rt.atomic_load_at<u64>(base + SEG_OWNER, std.sync.Ordering.Acquire)
+        if owner == HUGE_OWNER {
+            huge_matches_ptr(g, base, ptr)
+        } else {
+            let off = ptr & SEG_OFF_MASK
+            owner != 0 && off >= SLICE_SIZE
+        }
+    } else {
+        false
     }
-    let off = ptr & SEG_OFF_MASK
-    owner != 0 && off >= SLICE_SIZE
+    raw_lock_release(g + G_LOCK)
+    fork_read_exit(g, fh)
+    owned
 }
 
 /// Enables or disables `SCRUB` mode (`0xDD` poison + bounded quarantine + exact

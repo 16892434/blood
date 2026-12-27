@@ -1053,7 +1053,7 @@ priv fn store_buf_ext_unit(
 /// Native runtime-owning images flush the thread-local buffer cache and owned slabs on thread exit
 /// (`@__blood_arena_thread_dtor`) and `blood_thread_leave`, keeping `@__blood_arena_foreign_exit`
 /// arena-only when `thread_exit_hook` holds and `RtInput.buf_flush_sym` is present; direct non-zero
-/// `RtStoreU64` writes to `TLS_BUF_EXT`, `TLS_FLAGS`, `TLS_BUF_HEAD_0`, or `TLS_BUF_HEAD_1` via
+/// `RtStoreU64` writes to `TLS_BUF_EXT` or `TLS_FLAGS` via
 /// `RtCellAddr(Tls)` (including `Copy` aliases) emit the guarded `@__blood_arena_thread_attach()`
 /// call on every non-Wasm target (including `RtMode.Shared`).
 test "Plan 2 P1b: native library foreign exit flushes buf_flush after arena teardown and buffer-cache TLS stores attach once when non-zero" {
@@ -1145,9 +1145,10 @@ test "Plan 2 P1b: native library foreign exit flushes buf_flush after arena tear
         ir_probe_inst(BirOp.RtStoreU64 { base: 3, off: 6, val: 0 }),
         ir_probe_const(7, BirLiteral.Scalar { scalar: BirScalar.U64, bits: std.rt.TLS_FLAGS }),
         ir_probe_inst(BirOp.RtStoreU64 { base: 4, off: 7, val: 0 }),
-        ir_probe_const(8, BirLiteral.Scalar { scalar: BirScalar.U64, bits: std.rt.TLS_BUF_HEAD_0 }),
+        // Freed words 1 and 2 (offsets 8 and 16) must no longer emit thread-attach calls.
+        ir_probe_const(8, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 8 }),
         ir_probe_inst(BirOp.RtStoreU64 { base: 3, off: 8, val: 0 }),
-        ir_probe_const(9, BirLiteral.Scalar { scalar: BirScalar.U64, bits: std.rt.TLS_BUF_HEAD_1 }),
+        ir_probe_const(9, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 16 }),
         ir_probe_inst(BirOp.RtStoreU64 { base: 3, off: 9, val: 0 }),
         ir_probe_const(10, BirLiteral.Scalar { scalar: BirScalar.U64, bits: std.rt.TLS_HOST_CPU }),
         ir_probe_inst(BirOp.RtStoreU64 { base: 3, off: 10, val: 0 }),
@@ -1163,14 +1164,14 @@ test "Plan 2 P1b: native library foreign exit flushes buf_flush after arena tear
     let prog_ir = emit_fn_unit(u_prog)?
     let attach_decl = "declare hidden void @__blood_arena_thread_attach() nounwind"
     assert std.text.count(prog_ir, attach_decl) == 1
-    assert std.text.count(prog_ir, "call void @__blood_arena_thread_attach()") == 4
+    assert std.text.count(prog_ir, "call void @__blood_arena_thread_attach()") == 2
 
     let u_lib = u_prog.clone()
     u_lib.rt_mode = RtMode.Library
     u_lib.rt_decls = select_unit_rt_decls(runtime_decls(RtMode.Library), needed.clone())?
     let lib_ir = emit_fn_unit(u_lib)?
     assert std.text.count(lib_ir, "declare hidden void @__blood_arena_thread_attach() nounwind") == 1
-    assert std.text.count(lib_ir, "call void @__blood_arena_thread_attach()") == 4
+    assert std.text.count(lib_ir, "call void @__blood_arena_thread_attach()") == 2
 
     let u_shr = u_prog
     u_shr.rt_mode = RtMode.Shared
@@ -1179,7 +1180,7 @@ test "Plan 2 P1b: native library foreign exit flushes buf_flush after arena tear
     let shared_decl = "declare void @__blood_arena_thread_attach() nounwind"
     assert std.text.count(shr_ir, shared_decl) == 1
     assert !shr_ir.contains(attach_decl)
-    assert std.text.count(shr_ir, "call void @__blood_arena_thread_attach()") == 4
+    assert std.text.count(shr_ir, "call void @__blood_arena_thread_attach()") == 2
 
     let w_wasm = BirWire { target: "wasm32-unknown-unknown", entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
     let u_wasm = fixture_unit_input(w_wasm, 0, StepCount.Off, false)?
@@ -3262,26 +3263,6 @@ test "blood_rt_lockdep_atfork_child wrapper stays bare across all RtModes and St
         assert aw.contains("define hidden ccc void @${sym}()")
         assert !aw.contains("setjmp") && !aw.contains("@__blood_export_enter") && !aw.contains("threadlocal")
     }
-    assert blood.is_internal_export_hook("blood_rt_alloc_tls_dtor")
-    assert bare_runtime_export_hook("blood_rt_alloc_tls_dtor", .Library, .Aarch64MacOs, false) == .Some(.TlsDtor)
-    assert bare_runtime_export_hook("blood_rt_alloc_tls_dtor", .Program, .X86_64Linux, false) == .Some(.TlsDtor)
-    let md = unit_empty_module()
-    md.types = [BirTypeNode.Unit, BirTypeNode.Scalar { scalar: BirScalar.U64 }]
-    let fd = BirFunction {
-        def: 0, always_inline: false, budget: Option.None, overflow: Option.None,
-        params: [BirParam { name: "h", slot: 0, ty: 1, convention: ParamConvention.Read }], return_type: 0, slots: [BirSlot { id: 0, name: "h", ty: 1, kind: BirSlotKind.ParamValue }], reg_types: [0],
-        blocks: [BirBlock { id: 0, label: "", insts: [], term: BirTerminator.Return { value: 0, origin: Option.None }, loop_origin: Option.None }],
-        uses_arena: true, fails: Option.None, wired: [], needs: [], call_caps: [], export_name: Option.Some("blood_rt_alloc_tls_dtor"),
-        counted: Option.Some(FnOwnership { regs: [no_rc], slots: [no_rc], blocks: [BlockOwnership { dead_on_entry: [], entry: [SlotState.Init], insts: [] }] }),
-    }
-    md.functions = [BirFunctionEntry { def: 0, function: fd.clone() }]
-    md.refs = [BirRef.Callee { sym: SymbolHash { a: 5, b: 6, c: 7, d: 8 } }]
-    let e_dt = Emit { memo: emit_memo_for(md, .Aarch64MacOs), md: module_metadata(false), traps: trap_table(), glue: [], flags: unit_flags(), bounds: .Checked }
-    let abi_dt = callee_abi(md, mut e_dt.memo.abi, 0, fd)
-    let dw = emit_export_wrapper_at(md, mut e_dt, .Aarch64MacOs, fd, abi_dt, "@impl_alloc_dtor", "u", "blood_rt_alloc_tls_dtor", .Shared, [], .Library)?
-    assert dw.contains("define hidden ccc void @blood_rt_alloc_tls_dtor(i64 ")
-    assert dw.contains("call fastcc ") && dw.contains("@impl_alloc_dtor(")
-    assert !dw.contains("setjmp") && !dw.contains("@__blood_export_enter") && !dw.contains("threadlocal")
 }
 
 /// An embedded `@export` wrapper declares the target's own frame intrinsic: MSVC x86-64 reads the

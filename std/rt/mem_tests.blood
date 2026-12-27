@@ -8,7 +8,7 @@ test "the runtime root keeps each subsystem on its own 64-byte line, and both bl
     assert std.mem.size_of<RtRoot>() == 1024u64 && std.mem.size_of<RtTls>() == 512u64
     let lines: Vec<(u64, u64)> = [
         (0u64, ROOT_ENV_SNAPSHOT), (ROOT_PERF_SELF_FDS, ROOT_PAGE_BYTES), (ROOT_RV_STATE, ROOT_RV_FREE),
-        (ROOT_CSTR_STATE, ROOT_CSTR_SHIFT), (ROOT_HOT_TBL_STATE, ROOT_HOT_DLADDR_FP), (ROOT_ALLOC_STATE, ROOT_ALLOC_OS_MOCK),
+        (ROOT_CSTR_STATE, ROOT_CSTR_SHIFT), (ROOT_HOT_TBL_STATE, ROOT_HOT_DLADDR_FP), (ROOT_ALLOC_STATE, ROOT_ALLOC_GLOBAL),
         (ROOT_POOL_PAGE, ROOT_POOL_CPUS), (ROOT_LINUX_SIGACTION_ABI, ROOT_WIN_FLS_IDX),
     ]
     let prev: u64 = 0u64
@@ -28,9 +28,9 @@ test "the runtime root keeps each subsystem on its own 64-byte line, and both bl
 /// `ROOT_NET_TURNS`).
 test "RtRoot slots are aligned, in bounds, and pairwise disjoint" {
     assert ROOT_NET_TURNS == 456 && ROOT_NET_TURNS != ROOT_QPF_FREQ
-    // All 72 pub/priv ROOT_* constants in std/rt/mem.blood as (byte_offset, byte_len).
-    // Free gaps below 512 (48 bytes): 0..4, 76..80, 196..200, 240..256, 288..296, 304..312, and 436..440.
-    // Free tail: 512..1024 (512 bytes). Total free: 560 bytes.
+    // All 71 pub/priv ROOT_* constants in std/rt/mem.blood as (byte_offset, byte_len).
+    // Free gaps below 512 (56 bytes): 0..4, 76..80, 196..200, 240..256, 288..296, 304..312, 336..344, and 436..440.
+    // Free tail: 512..1024 (512 bytes). Total free: 568 bytes.
     let slots: Vec<(u64, u64)> = [
         (ROOT_LOCKDEP_STATE, 4), (ROOT_SAN_ONCE, 4),
         (ROOT_LOCKDEP_HOOKS, 4), (ROOT_TRIM_STATE, 4), (ROOT_LOCKDEP_GRAPH_LO, 4),
@@ -47,7 +47,7 @@ test "RtRoot slots are aligned, in bounds, and pairwise disjoint" {
         (ROOT_HOT_TBL_STATE, 4), (ROOT_LINUX_PIDFD_STATE, 4), (ROOT_HOT_TBL_BASE, 8),
         (ROOT_HOT_TBL_BUMP, 8), (ROOT_HOT_TBL_FREE, 8),
         (ROOT_HOT_DLADDR_FP, 8), (ROOT_WIN_NT_SET_INFO_FILE, 8),
-        (ROOT_ALLOC_STATE, 4), (ROOT_ALLOC_ATFORK, 4), (ROOT_ALLOC_GLOBAL, 8), (ROOT_ALLOC_OS_MOCK, 8),
+        (ROOT_ALLOC_STATE, 4), (ROOT_ALLOC_ATFORK, 4), (ROOT_ALLOC_GLOBAL, 8),
         (ROOT_PROF_ALLOCS, 8), (ROOT_PROF_BYTES, 8), (ROOT_PROF_COPIES, 8), (ROOT_PROF_INFLIGHT, 8),
         (ROOT_PROCESS_SEED, 8), (ROOT_POOL_PAGE, 8), (ROOT_POOL_CPUS, 8), (ROOT_SIGNALS_TABLE, 8),
         (ROOT_POOL_LIMIT, 8), (ROOT_UNIQUE_ID, 8), (ROOT_DEV_X64_TEST_HOST, 4),
@@ -57,7 +57,7 @@ test "RtRoot slots are aligned, in bounds, and pairwise disjoint" {
         (ROOT_WIN_NT_STATE, 4), (ROOT_WSA_INIT, 4), (ROOT_WIN_NT_CREATE_FILE, 8),
         (ROOT_WIN_NT_STATUS_FN, 8), (ROOT_TERM_STATE, 8), (ROOT_WIN_FLS_IDX, 8),
     ]
-    assert slots.len() == 72
+    assert slots.len() == 71
     let total = std.mem.size_of<RtRoot>()
     let covered: u64 = 0
     for i in 0..slots.len() {
@@ -71,16 +71,17 @@ test "RtRoot slots are aligned, in bounds, and pairwise disjoint" {
             assert off + len <= other_off || other_off + other_len <= off
         }
     }
-    assert covered + 560 == total
+    assert covered + 568 == total
 }
 
 test "RtTls is 512 bytes aligned 16 with distinct 8-byte-aligned slots and reserved tail" {
     assert std.mem.size_of<RtTls>() == 64u64 * 8u64 && std.mem.size_of<RtTls>() == TLS_BYTES
     assert TLS_BYTES == 512 && std.mem.align_of<RtTls>() == 16
-    // Words 0..=30: all 29 pub TLS_* offsets plus the two priv std/rt/sync.blood slots
-    // (192 = TLS_WORKER_CTX, 208 = TLS_WIN_THREAD_HANDLE, pinned in std/rt/sync_tests.blood).
+    // Words 0 and 3..=30 (words 1..=2 are free): all 27 pub TLS_* offsets plus the two priv
+    // std/rt/sync.blood slots (192 = TLS_WORKER_CTX, 208 = TLS_WIN_THREAD_HANDLE, pinned in
+    // std/rt/sync_tests.blood).
     let occupied: Vec<u64> = [
-        TLS_FLAGS, TLS_BUF_HEAD_0, TLS_BUF_HEAD_1, TLS_BUF_EXT, TLS_HOST_CPU,
+        TLS_FLAGS, TLS_BUF_EXT, TLS_HOST_CPU,
         TLS_POOL_RUN_HEAD, TLS_POOL_ROOT_TAG, std.sync.TLS_HELD_MUTEX, std.sync.TLS_EXPORT_DEPTH,
         TLS_CANCEL_CELL, TLS_CANCEL_HUB, TLS_POOL_SLOT_PAGE, TLS_POOL_SLOT_HINT,
         TLS_PROF_FLUSHED_ALLOCS, TLS_PROF_FLUSHED_BYTES, TLS_PROF_FLUSHED_COPIES,
@@ -89,22 +90,24 @@ test "RtTls is 512 bytes aligned 16 with distinct 8-byte-aligned slots and reser
         TLS_UNWIND_TRAP_CODE, TLS_UNWIND_BOX_HEAD, 192u64, TLS_UNWIND_CLEANUP_HEAD, 208u64,
         TLS_NATIVE_JOIN_LIVE, TLS_NATIVE_JOIN_CELL, TLS_POLL_CANCEL_WAKE, TLS_LOCKDEP,
     ]
-    assert occupied.len() == 31u64 && TLS_LOCKDEP == 240u64
+    assert occupied.len() == 29u64 && TLS_LOCKDEP == 240u64
     for i in 0u64..occupied.len() {
         let off: u64 = occupied[i]
-        assert off == i * 8 && (off & 7) == 0 && off + 8 <= 256
+        let word: u64 = if i == 0 { 0 } else { i + 2 }
+        assert off == word * 8 && (off & 7) == 0 && off + 8 <= 256
     }
-    // Words 31..=45: occupied/reserved slots below the free gap (words 46..=58).
+    // Words 31..=39 and 42..=45 (words 40..=41 and 46..=58 are free).
     let reserved: Vec<u64> = [
         248, TLS_DET_SCHED, std.hot.TLS_HELD_HOT_LEASE, std.hot.TLS_HOT_LEASE_UNWIND_ABI,
         TLS_MASK_DEPTH, TLS_CONT_STATE, TLS_JOB_ID, TLS_JOB_ID_CUR, TLS_JOB_ID_END,
-        TLS_BOX_HEAD_16, TLS_BOX_DEPTH_16, TLS_CONT_END, TLS_PREEMPT_PTR,
+        TLS_CONT_END, TLS_PREEMPT_PTR,
         TLS_STEPS_RESERVE, TLS_CONTRACT_STEPS,
     ]
-    assert reserved.len() == 15
+    assert reserved.len() == 13
     for i in 0u64..reserved.len() {
         let off: u64 = reserved[i]
-        assert off == TLS_LOCKDEP + (i + 1) * 8
+        let word: u64 = if i < 9 { 31 + i } else { 33 + i }
+        assert off == word * 8
         assert (off & 7) == 0
         assert off + 8 <= TLS_BYTES
         occupied.push(off)

@@ -7,7 +7,7 @@ test "cont: header layout, embedded round alignment, and exact arm bounds" {
     assert std.mem.size_of<ContReadyQueue>() == 64u64
     assert std.mem.align_of<ContReadyQueue>() == 64u64
     assert TLS_CONT_STATE == 288u64 && TLS_CONT_END == 336u64
-    assert TLS_CONT_END > TLS_BOX_DEPTH_16 && TLS_CONT_END + 8u64 <= TLS_BYTES
+    assert TLS_CONT_END > TLS_JOB_ID_END && TLS_CONT_END + 8u64 <= TLS_BYTES
     assert CONT_STATE_RUNNING == 0u64
     assert CONT_STATE_RESUMING == 1u64
     assert CONT_STATE_INTERRUPTED == 0xFFFF_FFFF_FFFF_FFFFu64

@@ -126,7 +126,7 @@ priv fn fits_extent(size: u64, align: u64) -> bool {
 
 /// Pure deterministic, monotonic usable capacity for `size` with default (`<= 16`)
 /// alignment. Exact for Tier 1/2; 4 KiB-rounded lower bound for Tier 3 (actual
-/// `usable_size` rounds up to runtime `os_page_size`). Returns `0` when `size > MAX_ALLOC_SIZE`.
+/// usable payload rounds up to runtime `os_page_size`). Returns `0` when `size > MAX_ALLOC_SIZE`.
 @overflow(wrap)
 priv fn good_size(size: u64) -> u64 {
     if size > MAX_ALLOC_SIZE {

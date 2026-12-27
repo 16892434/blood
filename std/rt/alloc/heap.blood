@@ -1,6 +1,6 @@
 /// `Global` once-init, type-stable `ThreadHeap` directory (no `idle_pool` list),
 /// `drain_delayed`, `LIVE/REAPING -> IDLE` `SeqCst` handshake, eager `try_reap_idle`,
-/// `thread_idle`, `thread_exit`, POSIX TLS destructor, and `trim`.
+/// `thread_park`, `thread_exit`, and `trim`.
 namespace std.rt.alloc
 
 priv const HEAP_CHUNK_BYTES: u64 = 16_384
@@ -59,7 +59,7 @@ priv fn global_ensure() -> u64 {
                 return 0
             }
             let pg_shift = std.u64.trailing_zeros(pg).to_u32()
-            let strict = if os_probe_strict_overcommit() { 1u32 } else { 0u32 }
+            let strict = if os_probe_strict_overcommit() { STRICT_PREFIX } else { STRICT_NONE }
             let root_seed = std.rt.atomic_load_at<u64>(std.rt.root_at(std.rt.ROOT_PROCESS_SEED), std.sync.Ordering.Relaxed)
             let raw_seed = mix64(g ^ root_seed ^ std.rt.monotonic_ns() ^ 0x9E37_79B9_7F4A_7C15)
             let seed = if raw_seed == 0 { 0xA5A5_5A5A_1357_2468 } else { raw_seed }
@@ -73,12 +73,6 @@ priv fn global_ensure() -> u64 {
             std.rt.cell_store_at<u64>(empty_pg + SD_FREE, 0)
             std.rt.cell_store_at<u8>(empty_pg + SD_FLAGS, PAGE_FLAG_NOT_SMALL)
             std.rt.atomic_store_at<u8>(empty_pg + SD_KIND, SLICE_KIND_FREE, std.sync.Ordering.Relaxed)
-
-            let (key, key_ok) = os_tls_key_create()
-            if key_ok {
-                std.rt.cell_store_at<u64>(g + G_TLS_KEY, key)
-                std.rt.atomic_store_at<u32>(g + G_TLS_KEY_READY, 1, std.sync.Ordering.Release)
-            }
 
             stat_add(g, G_STAT_MAPPED, g_len)
             stat_add(g, G_STAT_COMMITTED, g_len)
@@ -314,8 +308,12 @@ priv fn heap_attach() -> u64 {
     std.rt.tls_set(TLS_REAL_HEAP, chosen)
     std.rt.tls_set(TLS_TRIM_EPOCH, std.rt.atomic_load_at<u64>(g + G_TRIM_EPOCH, std.sync.Ordering.Acquire))
 
-    if std.rt.atomic_load_at<u32>(g + G_TLS_KEY_READY, std.sync.Ordering.Acquire) == 1 {
-        os_tls_key_set(std.rt.cell_load_at<u64>(g + G_TLS_KEY), chosen)
+    // Register the canonical native thread-exit hook (`@__blood_arena_thread_attach`:
+    // Darwin `_tlv_atexit`, Linux `pthread_key_create`, Windows `FlsAlloc`) so foreign
+    // threads calling `std.rt.alloc` directly still run `buf_flush()` -> `thread_exit()`
+    // before `RtTls` teardown.
+    if std.rt.tls_get(std.rt.TLS_BUF_EXT) == 0 {
+        std.rt.tls_set_buf_ext(std.rt.ALLOC_TLS_ATTACHED)
     }
 
     // Drain any remote frees that arrived while `chosen` was `IDLE`.
@@ -375,11 +373,9 @@ priv fn heap_notify_remote_free(h: u64, was_delayed_push: bool, is_extent: bool)
 
 @overflow(wrap)
 priv fn heap_notify_remote_free_sized(h: u64, was_delayed_push: bool, is_extent: bool, is_large: bool) {
-    let st = if was_delayed_push {
-        std.rt.atomic_load_at<u32>(h + HEAP_STATE, std.sync.Ordering.SeqCst)
-    } else {
-        std.rt.atomic_load_at<u32>(h + HEAP_STATE, std.sync.Ordering.Relaxed)
-    }
+    // `SeqCst` pairs with `heap_push_delayed` and `page_free_remote`'s `DF_DELAYED`
+    // `SeqCst` CAS against `heap_finish_to_idle`'s `HEAP_STATE = HEAP_REAPING` store.
+    let st = std.rt.atomic_load_at<u32>(h + HEAP_STATE, std.sync.Ordering.SeqCst)
     if st != HEAP_IDLE && st != HEAP_REAPING {
         return
     }
@@ -611,8 +607,9 @@ priv fn heap_check_trim_epoch(h: u64) {
 /// Lightweight quiesce before a persistent worker briefly parks between tasks.
 /// Honors a pending `trim_epoch`, drains `thread_delayed_free` when non-empty,
 /// and runs quiet-window retention decay without purging warm slices or
-/// resetting `retain_cap`. Call `thread_idle()` for an immediate full purge or
-/// `thread_exit()` when retiring the thread.
+/// resetting `retain_cap` (under latched commit pressure, also flushes retained
+/// empty pages and segments immediately). Call `trim()` for an immediate full
+/// purge or `thread_exit()` when retiring the thread.
 @overflow(wrap)
 pub fn thread_park() {
     let h = std.rt.tls_get(TLS_REAL_HEAP)
@@ -623,19 +620,11 @@ pub fn thread_park() {
     if std.rt.atomic_load_at<u64>(h + HEAP_DELAYED_FREE, std.sync.Ordering.Relaxed) != 0 {
         let _ = heap_drain_delayed(h)
     }
-    heap_maybe_decay_slow(h)
-}
-
-/// Drains and purges the calling thread's heap before going idle (keeps heap attached).
-@overflow(wrap)
-pub fn thread_idle() {
-    let h = std.rt.tls_get(TLS_REAL_HEAP)
-    if h == 0 {
-        return
+    let g = std.rt.cell_load_at<u64>(h + HEAP_GLOBAL_PTR)
+    if std.rt.atomic_load_at<u32>(g + G_OVERCOMMIT_STRICT, std.sync.Ordering.Relaxed) == STRICT_PRESSURE {
+        let _ = heap_reclaim_if_strict(g, h, 0)
     }
-    let _ = heap_drain_delayed(h)
-    let _ = heap_collect_all_pages(h, false)
-    let _ = heap_release_empty_and_purge(h, true)
+    heap_maybe_decay_slow(h)
 }
 
 /// Detaches the calling thread's heap, flushes `SCRUB` quarantine, drains/purges
@@ -648,46 +637,21 @@ pub fn thread_exit() {
         tls_disarm()
         return
     }
-    let g = std.rt.cell_load_at<u64>(h + HEAP_GLOBAL_PTR)
     tls_disarm()
-    // Drain quarantine before clearing the TLS key or setting EXITING so a caught
+    let st = std.rt.atomic_load_at<u32>(h + HEAP_STATE, std.sync.Ordering.Acquire)
+    let has_own = std.rt.atomic_load_at<u32>(h + HEAP_HAS_OWNER, std.sync.Ordering.Acquire)
+    if st != HEAP_LIVE || has_own != 1 || !os_tid_eq(std.rt.cell_load_at<u64>(h + HEAP_OWNER_OS_TID), os_self_tid()) {
+        std.rt.tls_set(TLS_REAL_HEAP, 0)
+        std.rt.tls_set(std.rt.TLS_BUF_EXT, 0)
+        return
+    }
+    // Drain quarantine before setting EXITING or clearing TLS_REAL_HEAP so a caught
     // scrub trap (after scrub_evict_one has already popped the corrupt slot) leaves
     // h owned and reclaimable on a repeat thread_exit or thread teardown.
     scrub_flush_quarantine(h)
     std.rt.tls_set(TLS_ALLOC_FLAGS, std.rt.tls_get(TLS_ALLOC_FLAGS) | TLS_FLAG_EXITING)
-    if std.rt.atomic_load_at<u32>(g + G_TLS_KEY_READY, std.sync.Ordering.Acquire) == 1 {
-        os_tls_key_set(std.rt.cell_load_at<u64>(g + G_TLS_KEY), 0)
-    }
     std.rt.tls_set(TLS_REAL_HEAP, 0)
-    let _ = heap_finish_to_idle(h, true, true)
-}
-
-/// POSIX `pthread_key_create` destructor for foreign/unannounced threads.
-/// Receives `ThreadHeap*` directly so it avoids crashing if `RtTls` was already
-/// torn down on macOS (only clears `RtTls` on Linux where ELF TLS outlives key dtors).
-@c_fn("blood_rt_alloc_tls_dtor")
-@overflow(wrap)
-priv fn tls_dtor(h: u64) {
-    if h == 0 {
-        return
-    }
-    let st = std.rt.atomic_load_at<u32>(h + HEAP_STATE, std.sync.Ordering.Acquire)
-    let has_own = std.rt.atomic_load_at<u32>(h + HEAP_HAS_OWNER, std.sync.Ordering.Acquire)
-    if st != HEAP_LIVE || has_own != 1 {
-        return
-    }
-    if !os_tid_eq(std.rt.cell_load_at<u64>(h + HEAP_OWNER_OS_TID), os_self_tid()) {
-        return
-    }
-    if std.os.linux() {
-        tls_disarm()
-        std.rt.tls_set(TLS_REAL_HEAP, 0)
-        std.rt.tls_set(TLS_ALLOC_FLAGS, std.rt.tls_get(TLS_ALLOC_FLAGS) | TLS_FLAG_EXITING)
-    }
-    // Clear `has_owner` before flushing quarantine so `heap_sync_bin_head` never
-    // reads a potentially torn-down `RtTls` on macOS.
-    std.rt.atomic_store_at<u32>(h + HEAP_HAS_OWNER, 0, std.sync.Ordering.Release)
-    scrub_flush_quarantine(h)
+    std.rt.tls_set(std.rt.TLS_BUF_EXT, 0)
     let _ = heap_finish_to_idle(h, true, true)
 }
 

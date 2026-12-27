@@ -73,12 +73,12 @@ priv fn huge_alloc(g: u64, size: u64, align: u64) -> u64 {
             return 0
         }
         if !os_commit(g, b, pg) {
-            os_release(g, ob, ol, 0)
+            os_release(g, ob, ol)
             fork_read_exit(g, fh)
             return 0
         }
         if !os_commit(g, b + payload_off, payload_len) {
-            os_release(g, ob, ol, pg)
+            os_release(g, ob, ol)
             fork_read_exit(g, fh)
             return 0
         }
@@ -107,7 +107,7 @@ priv fn huge_alloc(g: u64, size: u64, align: u64) -> u64 {
 
     // Register in radix AFTER header initialization, BEFORE returning `ptr`.
     if !radix_set(g, base) {
-        os_release(g, os_base, os_len, committed)
+        os_release(g, os_base, os_len)
         fork_read_exit(g, fh)
         return 0
     }
@@ -177,7 +177,7 @@ priv fn huge_free(g: u64, base: u64, ptr: u64, check_size: u64, has_size: bool, 
     // Clear radix BEFORE `os_release` so a `fork()` never leaves a stale bit.
     let fh = fork_read_enter(g)
     radix_clear(g, base)
-    os_release(g, os_base, os_len, committed)
+    os_release(g, os_base, os_len)
     fork_read_exit(g, fh)
     stat_sub(g, G_STAT_MAPPED, map_len)
     stat_sub(g, G_STAT_COMMITTED, committed)
@@ -265,12 +265,12 @@ priv fn huge_try_realloc(g: u64, base: u64, ptr: u64, new_size: u64, align: u64)
         return (0, old_usable)
     }
     if dst_ob != dst || dst_ol != new_len {
-        os_release(g, dst_ob, dst_ol, 0)
+        os_release(g, dst_ob, dst_ol)
         fork_read_exit(g, fh)
         return (0, old_usable)
     }
     if !radix_prepare(g, dst) {
-        os_release(g, dst, new_len, 0)
+        os_release(g, dst, new_len)
         fork_read_exit(g, fh)
         return (0, old_usable)
     }
@@ -295,7 +295,7 @@ priv fn huge_try_realloc(g: u64, base: u64, ptr: u64, new_size: u64, align: u64)
         .FailedDstIntact => {
             // Restore `base` (leaf already allocated; cannot fail) and release `dst`.
             radix_set_prepared(g, base)
-            os_release(g, dst, new_len, 0)
+            os_release(g, dst, new_len)
             (0, old_usable)
         },
         .FailedDstUnknown => {

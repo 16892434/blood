@@ -340,9 +340,9 @@ pub fn alloc_size(k: u64) -> u64 {
 }
 
 /// Non-zero sentinel stored in `TLS_BUF_EXT` once per thread attach so native
-/// `RtMode.Library` registers `@__blood_arena_thread_attach` and `buf_flush` knows
-/// to call `std.rt.alloc.thread_exit`.
-priv const ALLOC_TLS_ATTACHED: u64 = 8u64;
+/// images register `@__blood_arena_thread_attach` and `buf_flush` knows to call
+/// `std.rt.alloc.thread_exit`.
+pub const ALLOC_TLS_ATTACHED: u64 = 8u64;
 
 @cold
 priv fn buf_trap_double_free() { rt_trap(TRAP_DOUBLE_FREE, 0u64) }
@@ -1813,7 +1813,7 @@ pub fn buf_free_sized(addr: u64, cap: u64, elem_size: u64) {
 /// (including verifying and flushing the `SCRUB` quarantine when enabled). Checks
 /// `is_thread_attached()` so a disarmed thread (or a repeat flush after a caught scrub trap)
 /// still detaches and drains; safe to call repeatedly or on an allocation-free thread. Native
-/// `RtMode.Library` calls it from `@__blood_arena_foreign_exit`.
+/// runtime-owning images call it from `@__blood_arena_thread_dtor` (and `blood_thread_leave`).
 @overflow(trap)
 pub fn buf_flush() {
     if std.os.target_os() == 3u8 { return () }

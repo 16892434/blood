@@ -211,12 +211,11 @@ pub const ROOT_HOT_DLADDR_FP: u64 = 296u64;
 /// `std/sys/pal/win/fs.blood`), initialized once under `ROOT_WIN_NT_STATE` (`0` when unavailable).
 pub const ROOT_WIN_NT_SET_INFO_FILE: u64 = 312u64;
 /// Line 5: `std.rt.alloc` once-init state (`u32`, PID-tagged while initializing), POSIX
-/// `pthread_atfork` registration latch (`u32`, PID-tagged while initializing), published
-/// `Global` pointer (`u64`), and test-only fault-injection mock pointer (`u64`, `0` in production).
+/// `pthread_atfork` registration latch (`u32`, PID-tagged while initializing), and published
+/// `Global` pointer (`u64`). Bytes `336..344` are free.
 pub const ROOT_ALLOC_STATE: u64 = 320
 pub const ROOT_ALLOC_ATFORK: u64 = 324
 pub const ROOT_ALLOC_GLOBAL: u64 = 328
-pub const ROOT_ALLOC_OS_MOCK: u64 = 336
 /// Process-wide flushed allocation totals and active unflushed worker-job count when runtime profiling is active.
 pub const ROOT_PROF_ALLOCS: u64 = 344u64;
 pub const ROOT_PROF_BYTES: u64 = 352u64;
@@ -325,14 +324,8 @@ pub const TLS_FLAG_PREEMPT_ACTIVE: u64 = 0x80_0000_0000u64;
 /// so the allocation profiler treats them as managed workers rather than foreign threads while
 /// keeping `POOL_WORKER_BIT` and `BLK_WORKER_BIT` clear.
 pub const DEDICATED_THREAD_BIT: u64 = 1u64 << 41
-/// Reserved unused slot (word 1); direct stores still trigger `@__blood_arena_thread_attach` in
-/// `compiler/llvm/llvm_rt_glue.blood`.
-pub const TLS_BUF_HEAD_0: u64 = 8u64;
-/// Reserved unused slot (word 2); direct stores still trigger `@__blood_arena_thread_attach` in
-/// `compiler/llvm/llvm_rt_glue.blood`.
-pub const TLS_BUF_HEAD_1: u64 = 16u64;
 /// Non-zero sentinel (`8`) written once via [[tls_set_buf_ext]] when this thread attaches to
-/// `std.rt.alloc`, registering the foreign-thread exit hook in native `RtMode.Library`.
+/// `std.rt.alloc`, registering the native thread-exit hook (words 1..2, bytes 8..24, are free).
 pub const TLS_BUF_EXT: u64 = 24u64;
 /// The thread's answer to [[std.os.host_cpu]], which costs a `uname(2)`: the CPU plus one, `0`
 /// until asked.
@@ -355,7 +348,7 @@ pub const TLS_PROF_STATE: u64 = 136u64;
 /// Per-thread opt-in lockdep state pointer (word 30; `std/rt/lockdep.blood`): `0` unsettled,
 /// `1` (`LOCKDEP_TLS_OFF`) disabled, else pointer to a 4 KiB `LockdepThreadState` whose word 0
 /// is `unwind_epoch` and word 1 is `unwind_min_depth` (updated by `@__blood_mutex_unwind`).
-/// Reserved slots in the 512-byte `RtTls` (words 31..45 and 59..63; words 46..58 are free):
+/// Reserved slots in the 512-byte `RtTls` (words 31..39, 42..45, and 59..63; words 1..2, 40..41, and 46..58 are free):
 /// - word 31 (`248u64`): `TLS_TEMP_SIGBLOCK`
 /// - word 32 (`256u64`): [[TLS_DET_SCHED]]
 /// - word 33 (`264u64`): `TLS_HELD_HOT_LEASE`
@@ -365,8 +358,6 @@ pub const TLS_PROF_STATE: u64 = 136u64;
 /// - word 37 (`296u64`): [[TLS_JOB_ID]]
 /// - word 38 (`304u64`): [[TLS_JOB_ID_CUR]]
 /// - word 39 (`312u64`): [[TLS_JOB_ID_END]]
-/// - word 40 (`320u64`): [[TLS_BOX_HEAD_16]]
-/// - word 41 (`328u64`): [[TLS_BOX_DEPTH_16]]
 /// - word 42 (`336u64`): [[TLS_CONT_END]]
 /// - word 43 (`344u64`): [[TLS_PREEMPT_PTR]]
 /// - word 44 (`352`): [[TLS_STEPS_RESERVE]]
@@ -413,11 +404,6 @@ pub const TLS_JOB_ID: u64 = 296u64;
 pub const TLS_JOB_ID_CUR: u64 = 304u64;
 /// One past the last id in this thread's claimed stride (word 39), `0` before the first claim.
 pub const TLS_JOB_ID_END: u64 = 312u64;
-/// Reserved unused slot (word 40); direct stores still trigger `@__blood_arena_thread_attach` in
-/// `compiler/llvm/llvm_rt_glue.blood`.
-pub const TLS_BOX_HEAD_16: u64 = 320u64;
-/// Reserved unused slot (word 41, adjacent to [[TLS_BOX_HEAD_16]]).
-pub const TLS_BOX_DEPTH_16: u64 = 328u64;
 /// Active continuation frame/scratch cursor end in [[RtTls]] (word 42), `0` when no continuation
 /// is unwinding or resuming.
 pub const TLS_CONT_END: u64 = 336u64;

@@ -10,26 +10,6 @@ namespace std.rt.alloc
 // POSIX child isolation and raw pthread bindings
 // ---------------------------------------------------------------------------
 
-/// Opaque pointer-sized carrier matching `std.rt.ThreadPtr` so `pthread_create`
-/// and `pthread_join` share the exact LLVM `ptr` ABI with runtime declarations.
-@derive(Copy)
-priv enum FzPtr {
-    priv Raw { addr: u64 },
-}
-
-@target(os: "linux", os: "macos")
-priv shareable extern service FzChildSys {
-    fn fork() -> i32 = "fork"
-    fn waitpid(pid: i32, mut status: std.sys.SpawnStatus, options: i32) -> i32 fails { std.os.Errno } = "waitpid"
-    fn alarm(seconds: u32) -> u32 = "alarm"
-}
-
-@target(os: "linux", os: "macos")
-priv shareable extern service FzPthread {
-    fn create(mut tid: u64, attr: Option<FzPtr>, start: std.ffi.CFn<u64>, arg: FzPtr) -> i32 = "pthread_create"
-    fn join(tid: FzPtr, ret: Option<FzPtr>) -> i32 = "pthread_join"
-}
-
 @target(os: "linux", os: "macos")
 priv shareable extern service FzPthreadSyms {
     @c_symbol("blood_rt_alloc_fz_worker") fn worker() -> std.ffi.CFn<u64>
@@ -62,59 +42,12 @@ priv const FZ_SLOT_WRITING: u32 = 1
 priv const FZ_SLOT_FULL: u32 = 2
 priv const FZ_SLOT_READING: u32 = 3
 
-priv fn fz_reset_child_alloc() {
-    tls_disarm()
-    std.rt.tls_set(TLS_REAL_HEAP, 0)
-    std.rt.tls_set(TLS_TRIM_EPOCH, 0)
-    std.rt.tls_set(TLS_ALLOC_FLAGS, 0)
-    std.rt.atomic_store_at<u64>(root_slot(ROOT_ALLOC_OS_MOCK), 0, std.sync.Ordering.Release)
-    std.rt.atomic_store_at<u64>(root_slot(ROOT_ALLOC_GLOBAL), 0, std.sync.Ordering.Release)
-    std.rt.atomic_store_at<u32>(root_slot(ROOT_ALLOC_STATE), INIT_UNINIT, std.sync.Ordering.Release)
-}
-
-priv fn fz_wait_child(pid: i32) -> i32 {
-    if std.os.target_os() >= 2 {
-        return 0
-    }
-    let st = std.sys.SpawnStatus { value: 0 }
-    loop {
-        let rc = provide { FzChildSys } {
-            FzChildSys.waitpid(pid, mut st, 0) catch {
-                std.os.Errno { code } => if code == std.os.EINTR { -1 } else { -2 },
-            }
-        }
-        if rc == -1 {
-            continue
-        }
-        if rc < 0 {
-            return -1
-        }
-        return st.value
-    }
-}
-
 priv fn fz_run_in_child(label: str, body: || -> i32) -> i32 {
-    if std.os.target_os() >= 2 {
-        return 0
+    let rc = test_run_child(30, body)
+    if rc != 0 {
+        std.rt.diag_write(0, "fuzz [${label}]: child rc=${rc}")
     }
-    let pid = provide { FzChildSys } { FzChildSys.fork() }
-    if pid < 0 {
-        std.rt.diag_write(0, "fuzz [${label}]: fork failed")
-        return -1
-    }
-    if pid == 0 {
-        let _ = provide { FzChildSys } { FzChildSys.alarm(30) }
-        fz_reset_child_alloc()
-        let code = body()
-        provide { std.sys.ProcSys } { std.sys.ProcSys._exit(code) }
-    }
-    let status = fz_wait_child(pid)
-    if status != 0 {
-        let sig = status & 127
-        let code = (status >> 8) & 255
-        std.rt.diag_write(0, "fuzz [${label}]: child status=${status} sig=${sig} exit=${code}")
-    }
-    status
+    rc
 }
 
 priv fn fz_fail(label: str, seed: u64, op: u64, code: i32, msg: str) -> i32 {
@@ -1522,12 +1455,6 @@ priv fn fz_child_st_mixed() -> i32 {
 // ---------------------------------------------------------------------------
 
 @overflow(wrap)
-priv fn fz_clear_mock_fails(mock: u64) {
-    std.rt.atomic_store_at<u32>(mock + MOCK_FAIL_MAP, 0, std.sync.Ordering.Release)
-    std.rt.atomic_store_at<u32>(mock + MOCK_FAIL_COMMIT, 0, std.sync.Ordering.Release)
-    std.rt.atomic_store_at<u32>(mock + MOCK_FAIL_UNPURGE, 0, std.sync.Ordering.Release)
-}
-
 priv fn fz_pick_ext_size(mut rng: FzRng) -> u64 {
     let r = fz_next(mut rng) % 10
     if r == 0 {
@@ -1546,17 +1473,19 @@ priv fn fz_pick_ext_size(mut rng: FzRng) -> u64 {
 @overflow(wrap)
 priv fn fz_run_ext_phase(
     mut o: FzOracle,
-    mock: u64,
-    flags: u64,
+    sbuf: u64,
+    init_strict: u32,
     seed: u64,
     ops: u64,
-    reusable_first_half: bool,
+    inject_oom: bool,
 ) -> i32 {
     let label = "st-ext-fault"
-    fz_reset_child_alloc()
-    fill_bytes(mock, MOCK_SIZE, 0)
-    std.rt.atomic_store_at<u64>(mock + MOCK_FLAGS, flags, std.sync.Ordering.Release)
-    set_os_mock(mock)
+    test_reset_alloc()
+    let g0 = global_ensure()
+    if g0 == 0 {
+        return 39
+    }
+    std.rt.atomic_store_at<u32>(g0 + G_OVERCOMMIT_STRICT, init_strict, std.sync.Ordering.Release)
 
     let rng = FzRng { state: seed }
     let next_tag: u64 = seed ^ 0x7777_3333_5555_1111
@@ -1566,25 +1495,18 @@ priv fn fz_run_ext_phase(
         let force_alloc = o.len == 0
         let force_free = o.len >= o.cap
 
-        // Arm a deterministic fault roughly every 25 ops. During the first half
-        // of the reusable-purge phase, inject only `MOCK_FAIL_UNPURGE` so strict
-        // overcommit does not latch early and bypass `PurgeOutcome.Reusable`.
+        // On Linux, pin soft `RLIMIT_DATA` to current `VmData` roughly every 25 ops
+        // so net-new RW commits/maps exercise real kernel `ENOMEM` and reclaim paths.
         let armed = false
-        if op > 16 && (op % 25) == 0 {
-            let cd = if (fz_next(mut rng) & 1) == 0 { 1u32 } else { 2u32 }
-            if reusable_first_half && op < ops / 2 {
-                std.rt.atomic_store_at<u32>(mock + MOCK_FAIL_UNPURGE, 1, std.sync.Ordering.Release)
-            } else {
-                let which = fz_next(mut rng) % 3
-                if which == 0 {
-                    std.rt.atomic_store_at<u32>(mock + MOCK_FAIL_COMMIT, cd, std.sync.Ordering.Release)
-                } else if which == 1 {
-                    std.rt.atomic_store_at<u32>(mock + MOCK_FAIL_UNPURGE, 1, std.sync.Ordering.Release)
-                } else {
-                    std.rt.atomic_store_at<u32>(mock + MOCK_FAIL_MAP, cd, std.sync.Ordering.Release)
-                }
+        let rl_cur: u64 = 0
+        let rl_max: u64 = 0
+        if inject_oom && std.os.linux() && op > 16 && (op % 25) == 0 {
+            let (oc, om, ok) = test_rlimit_data_pin(sbuf)
+            if ok {
+                rl_cur = oc
+                rl_max = om
+                armed = true
             }
-            armed = true
         }
 
         if !force_alloc && !force_free && act >= 96 {
@@ -1604,19 +1526,19 @@ priv fn fz_run_ext_phase(
             } else {
                 alloc_aligned(size, align)
             }
+            if armed {
+                test_rlimit_data_restore(rl_cur, rl_max)
+            }
             if p == 0 {
                 if !armed {
-                    fz_clear_mock_fails(mock)
                     return fz_fail(label, seed, op, 40, "unexpected extent alloc OOM")
                 }
             } else {
                 let (u, ok) = fz_check_fresh_ptr(p, size, align)
                 if !ok {
-                    fz_clear_mock_fails(mock)
                     return fz_fail(label, seed, op, 41, "extent alloc failed align/owns/usable")
                 }
                 if zeroed && !fz_check_zeroed(p, size, true) {
-                    fz_clear_mock_fails(mock)
                     return fz_fail(label, seed, op, 42, "extent alloc_zeroed had non-zero byte")
                 }
                 next_tag += 1
@@ -1624,7 +1546,6 @@ priv fn fz_run_ext_phase(
                 fz_fill_payload(p, size, tag)
                 let rec = FzRec { ptr: p, size, usable: u, align, tag, is_16: 0 }
                 if !fz_oracle_insert(mut o, rec) {
-                    fz_clear_mock_fails(mock)
                     return fz_fail(label, seed, op, 43, "extent alloc overlapped live block")
                 }
             }
@@ -1632,7 +1553,7 @@ priv fn fz_run_ext_phase(
             let idx = fz_next(mut rng) % o.len
             let old = fz_rec_load(o.base, idx)
             if !fz_check_payload(old.ptr, old.size, old.tag) {
-                fz_clear_mock_fails(mock)
+                if armed { test_rlimit_data_restore(rl_cur, rl_max) }
                 return fz_fail(label, seed, op, 44, "extent pre-realloc payload corrupted")
             }
             let new_size = fz_pick_ext_size(mut rng)
@@ -1642,24 +1563,23 @@ priv fn fz_run_ext_phase(
                 1u64 << fz_range(mut rng, 4, 16)
             }
             let np = realloc(old.ptr, new_size, new_align)
+            if armed {
+                test_rlimit_data_restore(rl_cur, rl_max)
+            }
             if np == 0 {
                 if !armed {
-                    fz_clear_mock_fails(mock)
                     return fz_fail(label, seed, op, 45, "unexpected extent realloc OOM")
                 }
                 if !owns(old.ptr) || usable_size(old.ptr) != old.usable || !fz_check_payload(old.ptr, old.size, old.tag) {
-                    fz_clear_mock_fails(mock)
                     return fz_fail(label, seed, op, 46, "failed realloc damaged original block")
                 }
             } else {
                 let (nu, ok) = fz_check_fresh_ptr(np, new_size, new_align)
                 if !ok {
-                    fz_clear_mock_fails(mock)
                     return fz_fail(label, seed, op, 47, "extent realloc failed align/owns/usable")
                 }
                 let keep = if old.size < new_size { old.size } else { new_size }
                 if !fz_check_payload_prefix(np, old.size, keep, old.tag) {
-                    fz_clear_mock_fails(mock)
                     return fz_fail(label, seed, op, 48, "extent realloc lost prefix")
                 }
                 let _ = fz_oracle_remove_at(mut o, idx)
@@ -1668,7 +1588,6 @@ priv fn fz_run_ext_phase(
                 fz_fill_payload(np, new_size, ntag)
                 let nrec = FzRec { ptr: np, size: new_size, usable: nu, align: new_align, tag: ntag, is_16: 0 }
                 if !fz_oracle_insert(mut o, nrec) {
-                    fz_clear_mock_fails(mock)
                     return fz_fail(label, seed, op, 49, "extent realloc overlapped live block")
                 }
             }
@@ -1676,7 +1595,7 @@ priv fn fz_run_ext_phase(
             let idx = fz_next(mut rng) % o.len
             let r = fz_oracle_remove_at(mut o, idx)
             if !fz_check_payload(r.ptr, r.size, r.tag) {
-                fz_clear_mock_fails(mock)
+                if armed { test_rlimit_data_restore(rl_cur, rl_max) }
                 return fz_fail(label, seed, op, 50, "extent pre-free payload corrupted")
             }
             if (op & 1) == 0 {
@@ -1687,7 +1606,7 @@ priv fn fz_run_ext_phase(
         }
 
         if armed {
-            fz_clear_mock_fails(mock)
+            test_rlimit_data_restore(rl_cur, rl_max)
         }
         op += 1
         if armed || (op % 200) == 0 {
@@ -1698,7 +1617,6 @@ priv fn fz_run_ext_phase(
         }
     }
 
-    fz_clear_mock_fails(mock)
     let dc = fz_drain_oracle(mut o, label, seed, ops, 52)
     if dc != 0 {
         return dc
@@ -1712,7 +1630,6 @@ priv fn fz_run_ext_phase(
     if sc != 0 {
         return sc
     }
-    set_os_mock(0)
     0
 }
 
@@ -1721,28 +1638,25 @@ priv fn fz_child_st_extent_fault() -> i32 {
     if o.base == 0 {
         return 2
     }
-    let mock = os_alloc_raw(FZ_PAGE_SCRATCH)
-    if mock == 0 {
+    let sbuf = os_alloc_raw(FZ_PAGE_SCRATCH)
+    if sbuf == 0 {
         fz_oracle_drop(o)
         return 3
     }
-    let r0 = fz_run_ext_phase(mut o, mock, 0, 0x2222_4444_6666_8888, 1800, false)
+    let r0 = fz_run_ext_phase(mut o, sbuf, STRICT_NONE, 0x2222_4444_6666_8888, 1800, true)
     if r0 != 0 {
-        set_os_mock(0)
-        os_free_raw(mock, FZ_PAGE_SCRATCH)
+        os_free_raw(sbuf, FZ_PAGE_SCRATCH)
         fz_oracle_drop(o)
         return r0
     }
-    let r1 = fz_run_ext_phase(mut o, mock, MOCK_SIM_REUSABLE_PURGE, 0x3333_5555_7777_9999, 1800, true)
+    let r1 = fz_run_ext_phase(mut o, sbuf, STRICT_PREFIX, 0x3333_5555_7777_9999, 1800, false)
     if r1 != 0 {
-        set_os_mock(0)
-        os_free_raw(mock, FZ_PAGE_SCRATCH)
+        os_free_raw(sbuf, FZ_PAGE_SCRATCH)
         fz_oracle_drop(o)
         return r1
     }
-    let r2 = fz_run_ext_phase(mut o, mock, MOCK_SIM_DECOMMIT_PURGE, 0x4444_6666_8888_AAAA, 1800, false)
-    set_os_mock(0)
-    os_free_raw(mock, FZ_PAGE_SCRATCH)
+    let r2 = fz_run_ext_phase(mut o, sbuf, STRICT_PREFIX, 0x4444_6666_8888_AAAA, 1800, true)
+    os_free_raw(sbuf, FZ_PAGE_SCRATCH)
     fz_oracle_drop(o)
     r2
 }
@@ -2260,7 +2174,7 @@ priv fn fz_mt_worker(arg: u64) -> u64 {
     }
 
     // Even workers call `thread_exit()` explicitly; odd workers rely on the
-    // POSIX `pthread_key_create` TLS destructor (`tls_dtor`).
+    // canonical native thread-exit hook (`@__blood_arena_thread_attach`).
     if (tid & 1) == 0 {
         thread_exit()
     }
@@ -2294,8 +2208,8 @@ priv fn fz_child_mt_handoff() -> i32 {
         std.rt.cell_store_at<u64>(a + 24, FZ_MT_OPS)
         std.rt.cell_store_at<u64>(a + 32, shared + FZ_MT_LOCAL_OFF + (t << 12))
         let pt: u64 = 0
-        let rc = provide { FzPthread } {
-            FzPthread.create(mut pt, .None, sym, FzPtr.Raw { addr: a })
+        let rc = provide { TestPthreadSys } {
+            TestPthreadSys.create(mut pt, 0, sym, a)
         }
         if rc != 0 || pt == 0 {
             fz_mt_record_err(shared, t, 0, 102)
@@ -2312,8 +2226,8 @@ priv fn fz_child_mt_handoff() -> i32 {
 
     let j: u64 = 0
     while j < spawned {
-        let jrc = provide { FzPthread } {
-            FzPthread.join(FzPtr.Raw { addr: tids[j] }, .None)
+        let jrc = provide { TestPthreadSys } {
+            TestPthreadSys.join(tids[j], 0)
         }
         if jrc != 0 {
             fz_mt_record_err(shared, j, FZ_MT_OPS, 103)

@@ -200,9 +200,9 @@ test "worker_enter_pool reuses matching cap and reallocates when cap grows or dr
     rt_state_set(STATE_ARENA_WM, saved_wm)
 }
 
-/// On a plain run, a pool worker's `worker_exit(true)` flushes its thread-local `rt_buf` free lists
-/// back into its own slabs while keeping `%BufCacheExt` and its owned slabs hot for the next wave.
-test "pool worker_exit(true) flushes rt_buf caches without freeing BufCacheExt or abandoning slabs" {
+/// On a plain run, a pool worker's `worker_exit(true)` parks its `std.rt.alloc` heap while keeping
+/// the heap attached and `TLS_BUF_EXT` set for the next wave.
+test "pool worker_exit(true) parks allocator heap while keeping it attached" {
     if (rt_sanitize_flags() & CACHE_SAN_ACTIVE) != 0u64 { return () }
     let saved_flags = tls_get(TLS_FLAGS)
     let b = buf_alloc_exact(3u64, 8u64, 0u64)
@@ -276,9 +276,8 @@ test "pool workers install their own active 64 KiB sigaltstacks via __blood_rt_t
     for sp in sps { assert sp != 0u64 }
 }
 
-/// Pool `worker_exit(true)` abandons `SLAB_FULL` slabs (releasing remote-freed slabs promptly)
-/// while keeping `SLAB_CUR` and `%BufCacheExt` hot; `worker_teardown(true)` abandons all slabs
-/// and releases the worker's cached arena block.
+/// Pool `worker_exit(true)` parks the worker's `std.rt.alloc` heap while keeping it attached;
+/// `worker_teardown(true)` detaches and drains the heap and releases the worker's cached arena block.
 test "pool worker_exit(true) keeps heap attached and worker_teardown releases arena and heap" {
     if (rt_sanitize_flags() & CACHE_SAN_ACTIVE) != 0u64 { return () }
     let saved_flags = tls_get(TLS_FLAGS)

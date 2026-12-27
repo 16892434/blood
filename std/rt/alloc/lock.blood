@@ -358,7 +358,7 @@ priv fn atfork_child() {
 
     std.rt.atomic_store_at<u32>(g + G_SEG_CACHE_RESV, 0, std.sync.Ordering.Relaxed)
     let self_tid = os_self_tid()
-    let strict = std.rt.atomic_load_at<u32>(g + G_OVERCOMMIT_STRICT, std.sync.Ordering.Acquire) != 0
+    let pressure = std.rt.atomic_load_at<u32>(g + G_OVERCOMMIT_STRICT, std.sync.Ordering.Acquire) == STRICT_PRESSURE
     let count = std.rt.atomic_load_at<u32>(g + G_HEAP_COUNT, std.sync.Ordering.Acquire).to_u64()
     let idle_n: u32 = 0
     let first_idle: u32 = 0
@@ -367,7 +367,7 @@ priv fn atfork_child() {
     while i < count {
         let h = heap_dir_get_raw(g, i)
         if h != 0 {
-            if strict {
+            if pressure {
                 // Close any fork() landing mid-sweep in a sibling's global_latch_strict().
                 std.rt.atomic_store_at<u64>(h + HEAP_WARM_PAGE, 0, std.sync.Ordering.Relaxed)
             }

@@ -10,18 +10,15 @@
 namespace std.rt.alloc
 
 // ---------------------------------------------------------------------------
-// POSIX forked-child and raw-pthread test harness
+// Shared POSIX test harness (reused by alloc_tests, fuzz_tests, probes_tests)
 // ---------------------------------------------------------------------------
+//
+// Fork, alarm, and EINTR-retrying waitpid go through `std.test.TrapChild` and
+// `std.test.wait_status` (matching `std/rt/thread_tests.blood`) so each test
+// picks its own alarm without a stderr pipe or widening `std.test`'s pub API.
 
 @target(os: "linux", os: "macos")
-priv shareable extern service AtChildSys {
-    fn fork() -> i32 = "fork"
-    fn waitpid(pid: i32, mut status: std.sys.SpawnStatus, options: i32) -> i32 fails { std.os.Errno } = "waitpid"
-    fn alarm(seconds: u32) -> u32 = "alarm"
-}
-
-@target(os: "linux", os: "macos")
-priv shareable extern service AtPthreadSys {
+priv shareable extern service TestPthreadSys {
     fn attr_init(attr: u64) -> i32 = "pthread_attr_init"
     fn attr_setstacksize(attr: u64, bytes: u64) -> i32 = "pthread_attr_setstacksize"
     fn attr_destroy(attr: u64) -> i32 = "pthread_attr_destroy"
@@ -29,9 +26,309 @@ priv shareable extern service AtPthreadSys {
     fn join(tid: u64, retval: u64) -> i32 = "pthread_join"
 }
 
+@target(os: "linux")
+priv shareable extern service TestLinuxSys {
+    fn setrlimit(resource: i32, mut rlim: RLimit) -> i32 = "setrlimit"
+    fn read_raw(fd: i32, buf: u64, count: u64) -> i64 = "read"
+}
+
+priv const TEST_MAP_FIXED_NOREPLACE_LINUX: i32 = 0x100000
+
 @target(os: "linux", os: "macos")
 priv shareable extern service AtPthreadSyms {
     @c_symbol("blood_rt_alloc_at_heap_dir_worker") fn heap_dir_worker() -> std.ffi.CFn<u64>
+}
+
+/// Resets this forked child's allocator TLS and `RtRoot` slots to uninitialized.
+priv fn test_reset_alloc() {
+    tls_disarm()
+    std.rt.tls_set(TLS_REAL_HEAP, 0)
+    std.rt.tls_set(TLS_TRIM_EPOCH, 0)
+    std.rt.tls_set(TLS_ALLOC_FLAGS, 0)
+    std.rt.tls_set(std.rt.TLS_BUF_EXT, 0)
+    std.rt.atomic_store_at<u64>(root_slot(ROOT_ALLOC_GLOBAL), 0, std.sync.Ordering.Release)
+    std.rt.atomic_store_at<u32>(root_slot(ROOT_ALLOC_STATE), INIT_UNINIT, std.sync.Ordering.Release)
+}
+
+priv fn test_fork() -> i32 {
+    if std.os.target_os() >= 2 {
+        return -200
+    }
+    provide { std.test.TrapChild } {
+        std.test.TrapChild.fork() catch {
+            std.os.Errno { .. } => -200,
+        }
+    }
+}
+
+priv fn test_alarm(seconds: u32) {
+    if std.os.target_os() < 2 {
+        let _ = provide { std.test.TrapChild } { std.test.TrapChild.alarm(seconds) }
+    }
+}
+
+/// Waits for `pid` via `std.test.wait_status`: returns exit code `0..=255`,
+/// `-sig` when killed by a signal, or `-201` on wait error.
+priv fn test_wait_child(pid: i32) -> i32 {
+    if std.os.target_os() >= 2 {
+        return 0
+    }
+    let raw = provide { std.test.TrapChild } {
+        std.test.wait_status(pid) catch {
+            std.os.Errno { .. } => -1,
+        }
+    }
+    if raw < 0 {
+        return -201
+    }
+    let sig = raw & 127
+    if sig != 0 {
+        return 0 - sig
+    }
+    (raw >> 8) & 255
+}
+
+/// Runs `body` inside an isolated forked POSIX child with a freshly reset
+/// allocator root and `alarm(alarm_sec)`.
+priv fn test_run_child(alarm_sec: u32, body: || -> i32) -> i32 {
+    if std.os.target_os() >= 2 {
+        return 0
+    }
+    let pid = test_fork()
+    if pid < 0 {
+        return pid
+    }
+    if pid == 0 {
+        test_alarm(alarm_sec)
+        test_reset_alloc()
+        let code = body()
+        provide { std.sys.ProcSys } { std.sys.ProcSys._exit(code) }
+        return code
+    }
+    test_wait_child(pid)
+}
+
+/// Maps a non-clobbering 1-page reservation at `addr` (returns `addr` if newly
+/// placed, or `0` if `addr` is already occupied or unsupported).
+@overflow(wrap)
+priv fn test_place_blocker(addr: u64, pg: u64) -> u64 {
+    if std.os.linux() {
+        std.rt.rt_mmap_anon(
+            addr, pg, std.rt.PROT_NONE,
+            std.rt.MAP_PRIVATE | std.rt.MAP_ANON | TEST_MAP_FIXED_NOREPLACE_LINUX,
+        )
+    } else if std.os.target_os() == 1 {
+        let task = std.rt.rt_mach_task_self()
+        if task == 0 {
+            return 0
+        }
+        let ba = addr
+        let kr = provide { AllocDarwinVm } {
+            AllocDarwinVm.mach_vm_allocate(task, mut ba, pg, VM_FLAGS_FIXED_DARWIN)
+        }
+        let _ = std.rt.rt_mach_port_deallocate(task, task)
+        if kr == 0 && ba == addr {
+            ba
+        } else {
+            if kr == 0 {
+                let _ = std.rt.rt_munmap(ba, pg)
+            }
+            0
+        }
+    } else {
+        0
+    }
+}
+
+priv fn test_drop_blocker(blk: u64, pg: u64) {
+    if blk != 0 {
+        let _ = std.rt.rt_munmap(blk, pg)
+    }
+}
+
+/// Reads a `KiB` numeric field from `/proc/self/status` on Linux (returns 0 if absent).
+@overflow(wrap)
+priv fn test_read_proc_status_kib(buf: u64, key: [u8; 8], key_len: u64) -> u64 {
+    if !std.os.linux() {
+        return 0
+    }
+    // "/proc/self/status\0"
+    let path = ProcPathBuf {
+        bytes: [
+            47, 112, 114, 111, 99, 47, 115, 101, 108, 102, 47, 115, 116, 97, 116, 117,
+            115, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ],
+    }
+    let fd = provide { AllocLinuxVm } { AllocLinuxVm.open_ro(mut path, O_RDONLY_CLOEXEC_LINUX) }
+    if fd < 0 {
+        return 0
+    }
+    let n_raw = provide { TestLinuxSys } { TestLinuxSys.read_raw(fd, buf, 4096) }
+    let _ = provide { AllocLinuxVm } { AllocLinuxVm.close_fd(fd) }
+    if n_raw <= 0 {
+        return 0
+    }
+    let n = n_raw.to_u64()
+    let i: u64 = 0
+    while i + key_len < n {
+        if i == 0 || std.rt.cell_load_at<u8>(buf + i - 1) == 10 {
+            let matched = true
+            let j: u64 = 0
+            while j < key_len {
+                if std.rt.cell_load_at<u8>(buf + i + j) != key[j] {
+                    matched = false
+                    break
+                }
+                j += 1
+            }
+            if matched {
+                let p = i + key_len
+                while p < n {
+                    let c = std.rt.cell_load_at<u8>(buf + p)
+                    if c >= 48 && c <= 57 {
+                        break
+                    }
+                    if c == 10 {
+                        return 0
+                    }
+                    p += 1
+                }
+                let val: u64 = 0
+                while p < n {
+                    let c = std.rt.cell_load_at<u8>(buf + p)
+                    if c < 48 || c > 57 {
+                        break
+                    }
+                    val = val * 10 + (c - 48).to_u64()
+                    p += 1
+                }
+                return val
+            }
+        }
+        i += 1
+    }
+    0
+}
+
+/// Pins Linux soft `RLIMIT_DATA` to the child's exact current `VmData` so any
+/// net-new RW `mmap`, `mprotect`, or growing `mremap` fails with real `ENOMEM`
+/// until existing RW pages are unmapped or decommitted. Returns `(old_cur, old_max, ok)`.
+@overflow(wrap)
+priv fn test_rlimit_data_pin(sbuf: u64) -> (u64, u64, bool) {
+    if !std.os.linux() {
+        return (0, 0, false)
+    }
+    let key: [u8; 8] = [86, 109, 68, 97, 116, 97, 58, 0] // "VmData:"
+    let kib = test_read_proc_status_kib(sbuf, key, 7)
+    if kib == 0 {
+        return (0, 0, false)
+    }
+    let old = RLimit { cur: std.u64.MAX, max: std.u64.MAX }
+    if provide { AllocLinuxVm } { AllocLinuxVm.getrlimit(RLIMIT_DATA_LINUX, mut old) } != 0 {
+        return (0, 0, false)
+    }
+    let want = kib * 1024
+    if want > old.max {
+        return (0, 0, false)
+    }
+    let nrl = RLimit { cur: want, max: old.max }
+    let rc = provide { TestLinuxSys } { TestLinuxSys.setrlimit(RLIMIT_DATA_LINUX, mut nrl) }
+    (old.cur, old.max, rc == 0)
+}
+
+priv fn test_rlimit_data_restore(old_cur: u64, old_max: u64) {
+    if std.os.linux() {
+        let nrl = RLimit { cur: old_cur, max: old_max }
+        let _ = provide { TestLinuxSys } { TestLinuxSys.setrlimit(RLIMIT_DATA_LINUX, mut nrl) }
+    }
+}
+
+/// Test-only helper: returns usable payload bytes of a live allocation (`0` for
+/// `0` or unowned), synchronizing header reads against `radix_clear` under `G_LOCK`.
+@overflow(wrap)
+priv fn usable_size(ptr: u64) -> u64 {
+    if ptr == 0 {
+        return 0
+    }
+    let g = global_peek()
+    if g == 0 {
+        return 0
+    }
+    let base = seg_of_ptr(ptr)
+    if !radix_get(g, base) {
+        return 0
+    }
+    let fh = fork_read_enter(g)
+    raw_lock_acquire(g + G_LOCK)
+    let is_ext = false
+    let seed: u64 = 0
+    let out: u64 = 0
+    if radix_get(g, base) {
+        let owner = std.rt.atomic_load_at<u64>(base + SEG_OWNER, std.sync.Ordering.Acquire)
+        if owner == HUGE_OWNER {
+            if huge_matches_ptr(g, base, ptr) {
+                out = std.rt.cell_load_at<u64>(base + HUGE_USABLE)
+            }
+        } else {
+            let off = ptr & SEG_OFF_MASK
+            if owner != 0 && off >= SLICE_SIZE {
+                let desc = slice_desc_at(base, off >> SLICE_SHIFT)
+                let kind = std.rt.atomic_load_at<u8>(desc + SD_KIND, std.sync.Ordering.Acquire)
+                if kind == SLICE_KIND_SMALL {
+                    out = std.rt.cell_load_at<u32>(desc + SD_BLOCK_SIZE).to_u64()
+                } else if kind == SLICE_KIND_EXTENT {
+                    is_ext = true
+                    seed = std.rt.cell_load_at<u64>(g + G_SEED)
+                }
+            }
+        }
+    }
+    raw_lock_release(g + G_LOCK)
+    fork_read_exit(g, fh)
+    if is_ext {
+        extent_usable(base, ptr, seed)
+    } else {
+        out
+    }
+}
+
+/// Test-only helper: drains and purges the calling thread's heap while keeping it attached.
+@overflow(wrap)
+priv fn thread_idle() {
+    let h = std.rt.tls_get(TLS_REAL_HEAP)
+    if h == 0 {
+        return
+    }
+    let _ = heap_drain_delayed(h)
+    let _ = heap_collect_all_pages(h, false)
+    let _ = heap_release_empty_and_purge(h, true)
+}
+
+/// Test-only helper: verifies every quarantined block on the calling thread is intact `0xDD`.
+@overflow(wrap)
+priv fn scrub_verify_quarantine() -> bool {
+    let h = std.rt.tls_get(TLS_REAL_HEAP)
+    if h == 0 {
+        return true
+    }
+    let ring = std.rt.cell_load_at<u64>(h + HEAP_QUAR_PTR)
+    let len = std.rt.cell_load_at<u32>(h + HEAP_QUAR_LEN).to_u64()
+    if ring == 0 || len == 0 {
+        return true
+    }
+    let head = std.rt.cell_load_at<u32>(h + HEAP_QUAR_HEAD).to_u64()
+    let i: u64 = 0
+    while i < len {
+        let slot = ring + (((head + i) & (QUAR_CAP_ENTRIES - 1)) << 4)
+        let ptr = std.rt.cell_load_at<u64>(slot)
+        let usable = std.rt.cell_load_at<u64>(slot + 8)
+        if !check_filled(ptr, usable, SCRUB_BYTE, SCRUB_WORD) {
+            trap_use_after_free()
+            return false
+        }
+        i += 1
+    }
+    true
 }
 
 priv const AT_CASE_RADIX: u32 = 1
@@ -69,16 +366,6 @@ priv const AT_TAG_XOR: u64 = 0x5A5A_0000_0000_1234
 priv const AT_DIRTY_AB: u8 = 0xAB
 priv const AT_DIRTY_CD: u8 = 0xCD
 
-priv fn at_reset_child_alloc() {
-    tls_disarm()
-    std.rt.tls_set(TLS_REAL_HEAP, 0)
-    std.rt.tls_set(TLS_TRIM_EPOCH, 0)
-    std.rt.tls_set(TLS_ALLOC_FLAGS, 0)
-    std.rt.atomic_store_at<u64>(root_slot(ROOT_ALLOC_OS_MOCK), 0, std.sync.Ordering.Release)
-    std.rt.atomic_store_at<u64>(root_slot(ROOT_ALLOC_GLOBAL), 0, std.sync.Ordering.Release)
-    std.rt.atomic_store_at<u32>(root_slot(ROOT_ALLOC_STATE), INIT_UNINIT, std.sync.Ordering.Release)
-}
-
 priv fn at_dispatch_case(case_id: u32) -> i32 {
     if case_id == AT_CASE_RADIX { return at_case_radix() }
     if case_id == AT_CASE_TIER1_BASIC { return at_case_tier1_basic() }
@@ -101,41 +388,8 @@ priv fn at_dispatch_case(case_id: u32) -> i32 {
     250
 }
 
-@overflow(wrap)
 priv fn at_run_in_child(case_id: u32) -> i32 {
-    if std.os.target_os() >= 2 {
-        return 0
-    }
-    let pid = provide { AtChildSys } { AtChildSys.fork() }
-    if pid < 0 {
-        return -1
-    }
-    if pid == 0 {
-        let _ = provide { AtChildSys } { AtChildSys.alarm(15) }
-        at_reset_child_alloc()
-        let code = at_dispatch_case(case_id)
-        provide { std.sys.ProcSys } { std.sys.ProcSys._exit(code) }
-    }
-    let st = std.sys.SpawnStatus { value: 0 }
-    loop {
-        let r = provide { AtChildSys } {
-            AtChildSys.waitpid(pid, mut st, 0) catch {
-                std.os.Errno { code } => if code == std.os.EINTR { -4 } else { -2 },
-            }
-        }
-        if r == -4 {
-            continue
-        }
-        if r < 0 {
-            return -2
-        }
-        break
-    }
-    let sig = st.value & 127
-    if sig != 0 {
-        return 1000 + sig
-    }
-    (st.value >> 8) & 255
+    test_run_child(15, || { at_dispatch_case(case_id) })
 }
 
 @overflow(wrap)
@@ -386,9 +640,7 @@ test "alloc layout: ThreadHeap, Global, RtTls, and RtRoot offsets" {
 
     assert G_HEAP_DIR_EXT == 128
     assert G_HEAP_DIR_EXT + 8 <= G_TRIM_EPOCH
-    assert G_TRIM_EPOCH + 8 <= G_TLS_KEY
-    assert G_TLS_KEY + 8 <= G_TLS_KEY_READY
-    assert G_TLS_KEY_READY + 4 <= G_STAT_MAPPED
+    assert G_TRIM_EPOCH + 8 <= G_STAT_MAPPED
     assert G_STAT_UNPURGE_CALLS + 8 <= G_FORK_RW
     assert (G_FORK_RW & 63) == 0
     assert G_FORK_RW + 4 <= G_FORK_LOCK
@@ -430,15 +682,13 @@ test "alloc layout: ThreadHeap, Global, RtTls, and RtRoot offsets" {
     assert TLS_ALLOC_FLAGS == std.rt.TLS_ALLOC_FLAGS && TLS_ALLOC_FLAGS == 504
     assert TLS_ALLOC_FLAGS + 8 == 512
 
-    // RtRoot slots 320/324/328/336 on line 5, matching std/rt/mem.blood.
+    // RtRoot slots 320/324/328 on line 5, matching std/rt/mem.blood.
     assert ROOT_ALLOC_STATE == std.rt.ROOT_ALLOC_STATE && ROOT_ALLOC_STATE == 320
     assert ROOT_ALLOC_ATFORK == std.rt.ROOT_ALLOC_ATFORK && ROOT_ALLOC_ATFORK == 324
     assert ROOT_ALLOC_GLOBAL == std.rt.ROOT_ALLOC_GLOBAL && ROOT_ALLOC_GLOBAL == 328
-    assert ROOT_ALLOC_OS_MOCK == std.rt.ROOT_ALLOC_OS_MOCK && ROOT_ALLOC_OS_MOCK == 336
     assert ROOT_ALLOC_STATE + 4 == ROOT_ALLOC_ATFORK
     assert ROOT_ALLOC_ATFORK + 4 == ROOT_ALLOC_GLOBAL
-    assert ROOT_ALLOC_GLOBAL + 8 == ROOT_ALLOC_OS_MOCK
-    assert ROOT_ALLOC_OS_MOCK + 8 <= std.rt.ROOT_PROF_ALLOCS
+    assert ROOT_ALLOC_GLOBAL + 8 <= std.rt.ROOT_PROF_ALLOCS
 }
 
 test "alloc layout: slice_run_mask edge cases" {
@@ -1622,9 +1872,9 @@ priv fn at_case_heap_dir() -> i32 {
     std.rt.cell_store_at<u32>(ctx + AT_DIR_TARGET, AT_DIR_THREADS.to_u32())
 
     let attr = ctx + AT_DIR_ATTR_OFF
-    if provide { AtPthreadSys } { AtPthreadSys.attr_init(attr) } != 0 { return 3 }
-    if provide { AtPthreadSys } { AtPthreadSys.attr_setstacksize(attr, AT_DIR_STACK_BYTES) } != 0 {
-        let _ = provide { AtPthreadSys } { AtPthreadSys.attr_destroy(attr) }
+    if provide { TestPthreadSys } { TestPthreadSys.attr_init(attr) } != 0 { return 3 }
+    if provide { TestPthreadSys } { TestPthreadSys.attr_setstacksize(attr, AT_DIR_STACK_BYTES) } != 0 {
+        let _ = provide { TestPthreadSys } { TestPthreadSys.attr_destroy(attr) }
         return 4
     }
 
@@ -1636,7 +1886,7 @@ priv fn at_case_heap_dir() -> i32 {
         std.rt.cell_store_at<u64>(slot, ctx)
         std.rt.cell_store_at<u64>(slot + 8, spawned + 1)
         let tid: u64 = 0
-        let rc = provide { AtPthreadSys } { AtPthreadSys.create(mut tid, attr, sym, slot) }
+        let rc = provide { TestPthreadSys } { TestPthreadSys.create(mut tid, attr, sym, slot) }
         if rc != 0 {
             spawn_failed = true
             break
@@ -1644,7 +1894,7 @@ priv fn at_case_heap_dir() -> i32 {
         std.rt.cell_store_at<u64>(ctx + AT_DIR_TIDS_OFF + (spawned << 3), tid)
         spawned += 1
     }
-    let _ = provide { AtPthreadSys } { AtPthreadSys.attr_destroy(attr) }
+    let _ = provide { TestPthreadSys } { TestPthreadSys.attr_destroy(attr) }
 
     if spawn_failed {
         std.rt.atomic_store_at<u32>(ctx + AT_DIR_RELEASE, 1, std.sync.Ordering.Release)
@@ -1652,7 +1902,7 @@ priv fn at_case_heap_dir() -> i32 {
         let k: u64 = 0
         while k < spawned {
             let tid = std.rt.cell_load_at<u64>(ctx + AT_DIR_TIDS_OFF + (k << 3))
-            let _ = provide { AtPthreadSys } { AtPthreadSys.join(tid, 0) }
+            let _ = provide { TestPthreadSys } { TestPthreadSys.join(tid, 0) }
             k += 1
         }
         os_free_raw(ctx, AT_DIR_SCRATCH_BYTES)
@@ -1714,7 +1964,7 @@ priv fn at_case_heap_dir() -> i32 {
     let k: u64 = 0
     while k < AT_DIR_THREADS {
         let tid = std.rt.cell_load_at<u64>(ctx + AT_DIR_TIDS_OFF + (k << 3))
-        if provide { AtPthreadSys } { AtPthreadSys.join(tid, 0) } != 0 && check_err == 0 {
+        if provide { TestPthreadSys } { TestPthreadSys.join(tid, 0) } != 0 && check_err == 0 {
             check_err = 13
         }
         k += 1
@@ -1869,22 +2119,10 @@ priv fn at_case_m1_regress() -> i32 {
     free(hb_lo)
     let _ = trim()
 
-    // 2. `seg_retire_detached` unmaps instead of caching when `os_purge` fails.
     let g = global_ensure()
     if g == 0 { return 8 }
-    let mock = os_alloc_raw(4096)
-    if mock == 0 { return 9 }
-    set_os_mock(mock)
-    std.rt.atomic_store_at<u32>(g + G_OVERCOMMIT_STRICT, 0, std.sync.Ordering.Release)
-    let sp = alloc(65_536)
-    if sp == 0 { return 10 }
-    let sbase = sp & SEG_MASK
-    free(sp)
-    std.rt.atomic_store_at<u32>(mock + MOCK_FAIL_PURGE, 1, std.sync.Ordering.Release)
-    thread_idle()
-    if std.rt.atomic_load_at<u32>(g + G_SEG_CACHE_COUNT, std.sync.Ordering.Relaxed) != 0 { return 11 }
-    if radix_get(g, sbase) || stats().seg_count != 0 { return 12 }
-    if stats().retained_idle_bytes != 0 { return 13 }
+    let sbuf = os_alloc_raw(4096)
+    if sbuf == 0 { return 9 }
 
     // 3. `stat_sub` saturates at 0 from both zero and non-zero `cur < delta`.
     stat_sub(g, G_STAT_HUGE_LIVE, 123_456)
@@ -1893,24 +2131,28 @@ priv fn at_case_m1_regress() -> i32 {
     stat_sub(g, G_STAT_HUGE_LIVE, 123_456)
     if stats().huge_live_bytes != 0 { return 33 }
 
-    // 4. `os_commit` failure skips redundant retry when `want_len == rl && purged == 0`.
-    global_latch_strict(g)
-    std.rt.atomic_store_at<u32>(mock + MOCK_FAIL_COMMIT, 1, std.sync.Ordering.Release)
-    let cf = alloc(64)
-    if cf != 0 { return 15 }
-    // Also verify `seg_prepare_mask_locked` skips retry when `want_len == rl && purged == 0`.
-    let cf_pin = alloc(64)
-    if cf_pin == 0 { return 31 }
-    std.rt.atomic_store_at<u32>(mock + MOCK_FAIL_COMMIT, 1, std.sync.Ordering.Release)
-    let cf2 = alloc(128)
-    if cf2 != 0 { return 32 }
-    free(cf_pin)
-    let _ = trim()
-    std.rt.atomic_store_at<u32>(g + G_OVERCOMMIT_STRICT, 0, std.sync.Ordering.Release)
+    // 4. Real `RLIMIT_DATA` `os_commit` failure returns `0` cleanly under `STRICT_PRESSURE`.
+    if std.os.linux() {
+        global_latch_strict(g)
+        let (rc0, rm0, ok0) = test_rlimit_data_pin(sbuf)
+        if !ok0 { return 10 }
+        let cf = alloc(64)
+        test_rlimit_data_restore(rc0, rm0)
+        if cf != 0 { return 15 }
+        let cf_pin = alloc(64)
+        if cf_pin == 0 { return 31 }
+        let (rc1, rm1, ok1) = test_rlimit_data_pin(sbuf)
+        if !ok1 { return 11 }
+        let cf2 = alloc(128)
+        test_rlimit_data_restore(rc1, rm1)
+        if cf2 != 0 { return 32 }
+        free(cf_pin)
+        let _ = trim()
+        std.rt.atomic_store_at<u32>(g + G_OVERCOMMIT_STRICT, STRICT_NONE, std.sync.Ordering.Release)
+    }
 
     // 5. `scrub` quarantine ring is accounted in `mapped_bytes` and `committed_bytes`,
     //    and toggling `scrub` on -> off -> reuse slice -> on has no stale bitmap bits.
-    set_os_mock(0)
     set_scrub(true)
     let qpin = alloc(256)
     let q1 = alloc(64)
@@ -1964,28 +2206,30 @@ priv fn at_case_m1_regress() -> i32 {
     let _ = try_reap_idle(h_cur, true)
     if std.rt.atomic_load_at<u64>(h_cur + HEAP_IDLE_FREES, std.sync.Ordering.Acquire) != 0 { return 20 }
 
-    // 7. `heap_attach` rolls back `G_HEAP_CHUNK_CUR` when `heap_dir_put_locked` fails at idx 128.
-    let chunk = os_alloc_raw(16_384)
-    if chunk == 0 { return 21 }
-    std.rt.atomic_store_at<u32>(g + G_IDLE_COUNT, 0, std.sync.Ordering.Release)
-    std.rt.cell_store_at<u32>(g + G_HEAP0_USED, 1)
-    std.rt.cell_store_at<u64>(g + G_HEAP_CHUNK_CUR, chunk)
-    std.rt.cell_store_at<u64>(g + G_HEAP_CHUNK_END, chunk + 16_384)
-    std.rt.cell_store_at<u64>(g + G_RADIX_SLAB_CUR, 0)
-    std.rt.cell_store_at<u64>(g + G_RADIX_SLAB_END, 0)
-    std.rt.atomic_store_at<u32>(g + G_HEAP_COUNT, HEAP_DIR_INLINE_CAP.to_u32(), std.sync.Ordering.Release)
-    set_os_mock(mock)
-    std.rt.atomic_store_at<u32>(mock + MOCK_FAIL_MAP, 1, std.sync.Ordering.Release)
-    let hf = heap_attach()
-    if hf != 0 { return 22 }
-    if std.rt.cell_load_at<u64>(g + G_HEAP_CHUNK_CUR) != chunk { return 23 }
-    if std.rt.atomic_load_at<u32>(g + G_HEAP_COUNT, std.sync.Ordering.Acquire).to_u64() != HEAP_DIR_INLINE_CAP {
-        return 24
+    // 7. `heap_attach` rolls back `G_HEAP_CHUNK_CUR` when `heap_dir_put_locked` hits real ENOMEM at idx 128.
+    if std.os.linux() {
+        let chunk = os_alloc_raw(16_384)
+        if chunk == 0 { return 21 }
+        std.rt.atomic_store_at<u32>(g + G_IDLE_COUNT, 0, std.sync.Ordering.Release)
+        std.rt.cell_store_at<u32>(g + G_HEAP0_USED, 1)
+        std.rt.cell_store_at<u64>(g + G_HEAP_CHUNK_CUR, chunk)
+        std.rt.cell_store_at<u64>(g + G_HEAP_CHUNK_END, chunk + 16_384)
+        std.rt.cell_store_at<u64>(g + G_RADIX_SLAB_CUR, 0)
+        std.rt.cell_store_at<u64>(g + G_RADIX_SLAB_END, 0)
+        std.rt.atomic_store_at<u32>(g + G_HEAP_COUNT, HEAP_DIR_INLINE_CAP.to_u32(), std.sync.Ordering.Release)
+        let (rc7, rm7, ok7) = test_rlimit_data_pin(sbuf)
+        if !ok7 { return 12 }
+        let hf = heap_attach()
+        test_rlimit_data_restore(rc7, rm7)
+        if hf != 0 { return 22 }
+        if std.rt.cell_load_at<u64>(g + G_HEAP_CHUNK_CUR) != chunk { return 23 }
+        if std.rt.atomic_load_at<u32>(g + G_HEAP_COUNT, std.sync.Ordering.Acquire).to_u64() != HEAP_DIR_INLINE_CAP {
+            return 24
+        }
+        // Next attach reuses the exact rolled-back slot `chunk`.
+        let hs = heap_attach()
+        if hs != chunk { return 25 }
     }
-    set_os_mock(0)
-    // Next attach reuses the exact rolled-back slot `chunk`.
-    let hs = heap_attach()
-    if hs != chunk { return 25 }
 
     // 8. macOS `atfork_prepare`/`atfork_parent` self-reentrancy and depth pairing.
     if std.os.target_os() == 1 {
@@ -2002,24 +2246,23 @@ priv fn at_case_m1_regress() -> i32 {
     }
 
     // 9. Huge shrink into Tier 1/2 returns `ptr` on OOM when alignment holds (and `0` if not).
-    let hp = alloc(5 * 1_048_576)
-    if hp == 0 { return 40 }
-    std.rt.cell_store_at<u64>(hp, 0xCAFE_BABE_1234_5678)
-    std.rt.cell_store_at<u64>(hp + 4088, 0x0102_0304_0506_0708)
-    set_os_mock(mock)
-    std.rt.atomic_store_at<u64>(mock + MOCK_COMMIT_LIMIT, 1, std.sync.Ordering.Release)
-    std.rt.atomic_store_at<u32>(mock + MOCK_FAIL_MAP, 1, std.sync.Ordering.Release)
-    let hp_shrunk = realloc(hp, 4096, 16)
-    if hp_shrunk != hp { return 41 }
-    if std.rt.cell_load_at<u64>(hp) != 0xCAFE_BABE_1234_5678 { return 42 }
-    if std.rt.cell_load_at<u64>(hp + 4088) != 0x0102_0304_0506_0708 { return 43 }
-    std.rt.atomic_store_at<u32>(mock + MOCK_FAIL_MAP, 1, std.sync.Ordering.Release)
-    let hp_mis = realloc(hp, 4096, 1_048_576)
-    if hp_mis != 0 { return 44 }
-    std.rt.atomic_store_at<u32>(mock + MOCK_FAIL_MAP, 0, std.sync.Ordering.Release)
-    std.rt.atomic_store_at<u64>(mock + MOCK_COMMIT_LIMIT, 0, std.sync.Ordering.Release)
-    set_os_mock(0)
-    free(hp)
+    if std.os.linux() {
+        let hp = alloc(5 * 1_048_576)
+        if hp == 0 { return 40 }
+        std.rt.cell_store_at<u64>(hp, 0xCAFE_BABE_1234_5678)
+        std.rt.cell_store_at<u64>(hp + 4088, 0x0102_0304_0506_0708)
+        let (rc9, rm9, ok9) = test_rlimit_data_pin(sbuf)
+        if !ok9 { return 13 }
+        let hp_shrunk = realloc(hp, 4096, 16)
+        let hp_mis = realloc(hp, 4096, 1_048_576)
+        test_rlimit_data_restore(rc9, rm9)
+        if hp_shrunk != hp { return 41 }
+        if std.rt.cell_load_at<u64>(hp) != 0xCAFE_BABE_1234_5678 { return 42 }
+        if std.rt.cell_load_at<u64>(hp + 4088) != 0x0102_0304_0506_0708 { return 43 }
+        if hp_mis != 0 { return 44 }
+        free(hp)
+        std.rt.atomic_store_at<u32>(g + G_OVERCOMMIT_STRICT, STRICT_NONE, std.sync.Ordering.Release)
+    }
 
     // 10. `ext_try_claim_in_seg_locked` `min_avail = g >> 10` accepts a 1-slice hole
     //     when `slice[s - 1]`'s free tail supplies the remainder (600g + 1024g >= 1500g).
@@ -2040,7 +2283,7 @@ priv fn at_case_m1_regress() -> i32 {
     free(t_c)
     free(t_d)
 
-    os_free_raw(mock, 4096)
+    os_free_raw(sbuf, 4096)
     0
 }
 
@@ -2089,7 +2332,7 @@ priv fn at_case_trap_plain_dup_head() -> i32 {
 
 test "alloc regressions: edge cases and double-free guards" {
     let rc = at_run_in_child(AT_CASE_M1_REGRESS)
-    std.test.assert_msg(rc == 0, "M1 regress failed: rc=${rc}")
+    std.test.assert_msg(rc == 0, "regress failed: rc=${rc}")
     if std.os.target_os() < 2 {
         let t1 = at_run_in_child(AT_CASE_TRAP_SCRUB_UNEXT)
         std.test.assert_msg(t1 != 0, "expected trap on unextended scrub free, got rc=${t1}")
@@ -2142,92 +2385,88 @@ priv fn at_case_m2_regress() -> i32 {
     if std.rt.atomic_load_at<u64>(h + HEAP_WARM_PAGE, std.sync.Ordering.Relaxed) != 0 { return 8 }
     let _ = trim()
 
-    // 2. Strict-overcommit commit failure in `seg_alloc_one_slice` reclaims retained
-    //    empty Tier 1 pages instead of returning premature OOM (with a live pin).
-    let mock = os_alloc_raw(4096)
-    if mock == 0 { return 9 }
-    set_os_mock(mock)
-    // Prefix commit: pin(16) commits slices 0..1 (step=1); 32 commits slice 2 (step=4);
-    // 48 commits slices 3..6; 64/80/96 fill slices 4..6; slices 7..63 remain uncommitted.
-    let pin = alloc(16)
-    let e1 = alloc(32); free(e1)
-    let e2 = alloc(48); free(e2)
-    let e3 = alloc(64); free(e3)
-    let e4 = alloc(80); free(e4)
-    let e5 = alloc(96); free(e5)
-    if pin == 0 || e1 == 0 || e2 == 0 || e3 == 0 || e4 == 0 || e5 == 0 { return 10 }
-    if at_count_empty_bin_heads(h) != 5 { return 11 }
-    let seg = pin & SEG_MASK
-    if (std.rt.cell_load_at<u64>(seg + SEG_COMMIT_MASK) & (1u64 << 7)) != 0 { return 12 }
-    let cur_c = std.rt.atomic_load_at<u64>(mock + MOCK_COMMITTED_BYTES, std.sync.Ordering.Acquire)
-    std.rt.atomic_store_at<u64>(mock + MOCK_COMMIT_LIMIT, cur_c, std.sync.Ordering.Release)
-    let p_new = alloc(112)
-    if p_new == 0 { return 13 }
-    if std.rt.atomic_load_at<u32>(g + G_OVERCOMMIT_STRICT, std.sync.Ordering.Acquire) != 1 { return 14 }
-    if at_count_empty_bin_heads(h) != 0 { return 15 }
-    std.rt.atomic_store_at<u64>(mock + MOCK_COMMIT_LIMIT, 0, std.sync.Ordering.Release)
-    free(p_new)
-    free(pin)
-    let _ = trim()
-    std.rt.atomic_store_at<u32>(g + G_OVERCOMMIT_STRICT, 0, std.sync.Ordering.Release)
-    std.rt.atomic_store_at<u64>(mock + MOCK_COMMITTED_BYTES, 0, std.sync.Ordering.Release)
+    // 2..5. Real Linux `RLIMIT_DATA` commit-failure reclaim of retained empty Tier 1 pages.
+    let sbuf = os_alloc_raw(4096)
+    if sbuf == 0 { return 9 }
+    if std.os.linux() {
+        // 2. `seg_alloc_one_slice` reclaims retained empty Tier 1 pages instead of premature OOM.
+        // Prefix commit: pin(16) commits slices 0..1 (step=1); 32 commits slice 2 (step=4);
+        // 48 commits slices 3..6; 64/80/96 fill slices 4..6; slices 7..63 remain uncommitted.
+        let pin = alloc(16)
+        let e1 = alloc(32); free(e1)
+        let e2 = alloc(48); free(e2)
+        let e3 = alloc(64); free(e3)
+        let e4 = alloc(80); free(e4)
+        let e5 = alloc(96); free(e5)
+        if pin == 0 || e1 == 0 || e2 == 0 || e3 == 0 || e4 == 0 || e5 == 0 { return 10 }
+        if at_count_empty_bin_heads(h) != 5 { return 11 }
+        let seg = pin & SEG_MASK
+        if (std.rt.cell_load_at<u64>(seg + SEG_COMMIT_MASK) & (1u64 << 7)) != 0 { return 12 }
+        let (rc1, rm1, ok1) = test_rlimit_data_pin(sbuf)
+        if !ok1 { return 35 }
+        let p_new = alloc(112)
+        test_rlimit_data_restore(rc1, rm1)
+        if p_new == 0 { return 13 }
+        if std.rt.atomic_load_at<u32>(g + G_OVERCOMMIT_STRICT, std.sync.Ordering.Acquire) != STRICT_PRESSURE { return 14 }
+        if at_count_empty_bin_heads(h) != 0 { return 15 }
+        free(p_new)
+        free(pin)
+        let _ = trim()
+        std.rt.atomic_store_at<u32>(g + G_OVERCOMMIT_STRICT, STRICT_NONE, std.sync.Ordering.Release)
 
-    // 3. `extent_alloc` strict-overcommit failure decommits non-contiguous retained
-    //    empty Tier 1 pages (slices 2, 4, 6) to commit a 2-slice extent (slices 7..8).
-    let pin2 = alloc(16)
-    let x1 = alloc(32); free(x1)
-    let pin3 = alloc(48)
-    let x2 = alloc(64); free(x2)
-    let pin4 = alloc(80)
-    let x3 = alloc(96); free(x3)
-    if pin2 == 0 || pin3 == 0 || pin4 == 0 || x1 == 0 || x2 == 0 || x3 == 0 { return 16 }
-    if at_count_empty_bin_heads(h) != 3 { return 17 }
-    let cur_c2 = std.rt.atomic_load_at<u64>(mock + MOCK_COMMITTED_BYTES, std.sync.Ordering.Acquire)
-    std.rt.atomic_store_at<u64>(mock + MOCK_COMMIT_LIMIT, cur_c2, std.sync.Ordering.Release)
-    let ext = alloc(120_000)
-    if ext == 0 { return 18 }
-    if std.rt.atomic_load_at<u32>(g + G_OVERCOMMIT_STRICT, std.sync.Ordering.Acquire) != 1 { return 19 }
-    if at_count_empty_bin_heads(h) != 0 { return 20 }
-    std.rt.atomic_store_at<u64>(mock + MOCK_COMMIT_LIMIT, 0, std.sync.Ordering.Release)
-    free(ext); free(pin2); free(pin3); free(pin4)
-    let _ = trim()
-    std.rt.atomic_store_at<u32>(g + G_OVERCOMMIT_STRICT, 0, std.sync.Ordering.Release)
-    std.rt.atomic_store_at<u64>(mock + MOCK_COMMITTED_BYTES, 0, std.sync.Ordering.Release)
+        // 3. `extent_alloc` commit failure decommits non-contiguous retained empty
+        //    Tier 1 pages (slices 2, 4, 6) to commit a 2-slice extent (slices 7..8).
+        let pin2 = alloc(16)
+        let x1 = alloc(32); free(x1)
+        let pin3 = alloc(48)
+        let x2 = alloc(64); free(x2)
+        let pin4 = alloc(80)
+        let x3 = alloc(96); free(x3)
+        if pin2 == 0 || pin3 == 0 || pin4 == 0 || x1 == 0 || x2 == 0 || x3 == 0 { return 16 }
+        if at_count_empty_bin_heads(h) != 3 { return 17 }
+        let (rc2, rm2, ok2) = test_rlimit_data_pin(sbuf)
+        if !ok2 { return 36 }
+        let ext = alloc(120_000)
+        test_rlimit_data_restore(rc2, rm2)
+        if ext == 0 { return 18 }
+        if std.rt.atomic_load_at<u32>(g + G_OVERCOMMIT_STRICT, std.sync.Ordering.Acquire) != STRICT_PRESSURE { return 19 }
+        if at_count_empty_bin_heads(h) != 0 { return 20 }
+        free(ext); free(pin2); free(pin3); free(pin4)
+        let _ = trim()
+        std.rt.atomic_store_at<u32>(g + G_OVERCOMMIT_STRICT, STRICT_NONE, std.sync.Ordering.Release)
 
-    // 4. All-empty 1-segment heap: flushing retires the sole segment (refunding 3 slices)
-    //    and `seg_alloc_one_slice` falls through to `seg_acquire` (2 slices) cleanly.
-    let y1 = alloc(16); free(y1)
-    let y2 = alloc(32); free(y2)
-    if y1 == 0 || y2 == 0 || at_count_empty_bin_heads(h) != 2 { return 21 }
-    let cur_c3 = std.rt.atomic_load_at<u64>(mock + MOCK_COMMITTED_BYTES, std.sync.Ordering.Acquire)
-    std.rt.atomic_store_at<u64>(mock + MOCK_COMMIT_LIMIT, cur_c3, std.sync.Ordering.Release)
-    let p_all = alloc(64)
-    if p_all == 0 { return 22 }
-    if at_count_empty_bin_heads(h) != 0 { return 23 }
-    std.rt.atomic_store_at<u64>(mock + MOCK_COMMIT_LIMIT, 0, std.sync.Ordering.Release)
-    free(p_all)
-    let _ = trim()
-    std.rt.atomic_store_at<u32>(g + G_OVERCOMMIT_STRICT, 0, std.sync.Ordering.Release)
-    std.rt.atomic_store_at<u64>(mock + MOCK_COMMITTED_BYTES, 0, std.sync.Ordering.Release)
+        // 4. All-empty 1-segment heap: flushing retires the sole segment (refunding 3 slices)
+        //    and `seg_alloc_one_slice` falls through to `seg_acquire` (2 slices) cleanly.
+        let y1 = alloc(16); free(y1)
+        let y2 = alloc(32); free(y2)
+        if y1 == 0 || y2 == 0 || at_count_empty_bin_heads(h) != 2 { return 21 }
+        let (rc3, rm3, ok3) = test_rlimit_data_pin(sbuf)
+        if !ok3 { return 37 }
+        let p_all = alloc(64)
+        test_rlimit_data_restore(rc3, rm3)
+        if p_all == 0 { return 22 }
+        if at_count_empty_bin_heads(h) != 0 { return 23 }
+        free(p_all)
+        let _ = trim()
+        std.rt.atomic_store_at<u32>(g + G_OVERCOMMIT_STRICT, STRICT_NONE, std.sync.Ordering.Release)
+    }
 
     // 5. `seg_try_claim_exact` in-place extent realloc reclaims an adjacent retained empty page.
     let ex = alloc(60_000)
     let z1 = alloc(16); free(z1)
     if ex == 0 || z1 == 0 || at_count_empty_bin_heads(h) != 1 { return 24 }
-    let cur_c4 = std.rt.atomic_load_at<u64>(mock + MOCK_COMMITTED_BYTES, std.sync.Ordering.Acquire)
-    std.rt.atomic_store_at<u64>(mock + MOCK_COMMIT_LIMIT, cur_c4, std.sync.Ordering.Release)
+    let (rc4, rm4, ok4) = test_rlimit_data_pin(sbuf)
     global_latch_strict(g)
     let ex2 = realloc(ex, 120_000, 16)
+    if ok4 { test_rlimit_data_restore(rc4, rm4) }
     if ex2 != ex { return 25 }
     if at_count_empty_bin_heads(h) != 0 { return 26 }
-    std.rt.atomic_store_at<u64>(mock + MOCK_COMMIT_LIMIT, 0, std.sync.Ordering.Release)
     free(ex2)
     let _ = trim()
-    std.rt.atomic_store_at<u32>(g + G_OVERCOMMIT_STRICT, 0, std.sync.Ordering.Release)
+    std.rt.atomic_store_at<u32>(g + G_OVERCOMMIT_STRICT, STRICT_NONE, std.sync.Ordering.Release)
 
-    // 6. 1-segment `free_slow_empty` stops retaining `prev_warm` once a sibling latches strict,
-    //    and `alloc_slow` flushes pre-existing retained empty pages on strict mode.
-    set_os_mock(0)
+    // 6. 1-segment `free_slow_empty` stops retaining `prev_warm` once a sibling latches
+    //    `STRICT_PRESSURE`, and `alloc_slow` flushes pre-existing retained empty pages.
     let w1 = alloc(16); free(w1)
     let w2 = alloc(16)
     let w3 = alloc(32); free(w3)
@@ -2238,7 +2477,7 @@ priv fn at_case_m2_regress() -> i32 {
     if std.rt.cell_load_at<u64>(bin_first_addr(h, 0)) != 0 { return 29 }
     if at_count_empty_bin_heads(h) != 0 { return 30 }
     // Also verify `alloc_slow` directly flushes a retained empty page with no intervening `free`.
-    std.rt.atomic_store_at<u32>(g + G_OVERCOMMIT_STRICT, 0, std.sync.Ordering.Release)
+    std.rt.atomic_store_at<u32>(g + G_OVERCOMMIT_STRICT, STRICT_NONE, std.sync.Ordering.Release)
     let w5 = alloc(32); free(w5)
     if w5 == 0 || at_count_empty_bin_heads(h) != 1 { return 32 }
     global_latch_strict(g)
@@ -2248,7 +2487,89 @@ priv fn at_case_m2_regress() -> i32 {
     free(w4)
     let _ = trim()
 
-    os_free_raw(mock, 4096)
+    // 7. Baseline `STRICT_PREFIX` (Windows / overcommit_memory=2 / finite RLIMIT_DATA)
+    //    retains at most 1 warm empty Tier 1 page and 1 empty prefix-committed segment
+    //    on normal `free` (zero map/unmap thrash), and releases both on quiet-window
+    //    decay, `thread_exit()`, or `STRICT_PRESSURE` + `thread_park()`.
+    std.rt.atomic_store_at<u32>(g + G_OVERCOMMIT_STRICT, STRICT_PREFIX, std.sync.Ordering.Release)
+    let sp0 = alloc(32)
+    if sp0 == 0 { return 40 }
+    free(sp0)
+    let st_s0 = stats()
+    let li: u64 = 0
+    while li < 2000 {
+        let p = alloc(32)
+        if p == 0 { return 41 }
+        free(p)
+        li += 1
+    }
+    let st_s1 = stats()
+    if st_s1.map_calls != st_s0.map_calls || st_s1.unmap_calls != st_s0.unmap_calls || st_s1.commit_calls != st_s0.commit_calls {
+        return 42
+    }
+    // Switching bins keeps at most 1 warm empty page total (never one per bin).
+    let sb1 = alloc(16); free(sb1)
+    let sb2 = alloc(64); free(sb2)
+    let sb3 = alloc(128); free(sb3)
+    if sb1 == 0 || sb2 == 0 || sb3 == 0 { return 43 }
+    if at_count_empty_bin_heads(h) != 1 { return 44 }
+    if stats().map_calls != st_s0.map_calls || stats().unmap_calls != st_s0.unmap_calls { return 45 }
+    // Quiet-window decay via `thread_park()` drops both the warm page and the sole empty segment.
+    thread_park()
+    let now_s = std.rt.cell_load_at<u64>(h + HEAP_LAST_PURGE_NS)
+    if now_s <= PURGE_DECAY_NS + 10 { return 46 }
+    std.rt.cell_store_at<u64>(h + HEAP_LAST_PURGE_NS, now_s - PURGE_DECAY_NS - 10)
+    std.rt.cell_store_at<u32>(h + HEAP_PURGE_REUSE_HITS, 0)
+    thread_park()
+    if at_count_empty_bin_heads(h) != 0 || std.rt.atomic_load_at<u64>(h + HEAP_WARM_PAGE, std.sync.Ordering.Relaxed) != 0 {
+        return 47
+    }
+    if std.rt.cell_load_at<u32>(h + HEAP_SEG_COUNT) != 0 || stats().seg_count != 0 { return 48 }
+    // Tier 2 alloc/free loop reuses the sole empty segment without map/unmap thrash.
+    let se0 = alloc(65_536)
+    if se0 == 0 { return 49 }
+    free(se0)
+    if std.rt.cell_load_at<u32>(h + HEAP_EMPTY_SEG_COUNT) != 1 { return 50 }
+    let st_e0 = stats()
+    let ei: u64 = 0
+    while ei < 200 {
+        let e = alloc(65_536)
+        if e == 0 { return 51 }
+        free(e)
+        ei += 1
+    }
+    let st_e1 = stats()
+    if st_e1.map_calls != st_e0.map_calls || st_e1.unmap_calls != st_e0.unmap_calls { return 52 }
+    // A second empty segment (`ec > 1`) is retired immediately and bypasses `seg_cache`.
+    let big1 = alloc(4_100_000)
+    let big2 = alloc(4_100_000)
+    if big1 == 0 || big2 == 0 { return 53 }
+    free(big1); free(big2)
+    if std.rt.cell_load_at<u32>(h + HEAP_EMPTY_SEG_COUNT) != 1 { return 54 }
+    if std.rt.atomic_load_at<u32>(g + G_SEG_CACHE_COUNT, std.sync.Ordering.Acquire) != 0 { return 55 }
+    // `thread_exit()` releases the sole empty segment.
+    thread_exit()
+    if std.rt.cell_load_at<u32>(h + HEAP_SEG_COUNT) != 0 || stats().seg_count != 0 { return 56 }
+    // 8. `thread_exit()` ignores a stale `TLS_REAL_HEAP` pointing at an already-IDLE heap.
+    let idle_before = std.rt.atomic_load_at<u32>(g + G_IDLE_COUNT, std.sync.Ordering.Acquire)
+    std.rt.tls_set(TLS_REAL_HEAP, h)
+    thread_exit()
+    if std.rt.tls_get(TLS_REAL_HEAP) != 0 { return 57 }
+    if std.rt.atomic_load_at<u32>(g + G_IDLE_COUNT, std.sync.Ordering.Acquire) != idle_before { return 58 }
+    if std.rt.atomic_load_at<u32>(h + HEAP_STATE, std.sync.Ordering.Acquire) != HEAP_IDLE { return 59 }
+    // `STRICT_PREFIX -> STRICT_PRESSURE` via `global_latch_strict` + `thread_park()` reclaims immediately.
+    let sp1 = alloc(32)
+    if sp1 == 0 { return 60 }
+    let h2 = std.rt.tls_get(TLS_REAL_HEAP)
+    free(sp1)
+    if std.rt.atomic_load_at<u64>(h2 + HEAP_WARM_PAGE, std.sync.Ordering.Relaxed) == 0 { return 61 }
+    global_latch_strict(g)
+    if std.rt.atomic_load_at<u32>(g + G_OVERCOMMIT_STRICT, std.sync.Ordering.Acquire) != STRICT_PRESSURE { return 62 }
+    if std.rt.atomic_load_at<u64>(h2 + HEAP_WARM_PAGE, std.sync.Ordering.Relaxed) != 0 { return 63 }
+    thread_park()
+    if std.rt.cell_load_at<u32>(h2 + HEAP_SEG_COUNT) != 0 || stats().seg_count != 0 { return 64 }
+
+    os_free_raw(sbuf, 4096)
     0
 }
 
@@ -2269,9 +2590,9 @@ priv fn at_phys_footprint_bytes(scratch: u64) -> u64 {
         return 0
     }
     let cnt: u32 = 44
-    let port = provide { AllocDarwinVm } { AllocDarwinVm.mach_task_self() }
+    let port = std.rt.rt_mach_task_self()
     let kr = provide { AtDarwinMach } { AtDarwinMach.task_info(port, 22, scratch, mut cnt) }
-    let _ = provide { AllocDarwinVm } { AllocDarwinVm.mach_port_deallocate(port, port) }
+    let _ = std.rt.rt_mach_port_deallocate(port, port)
     if kr == 0 && cnt >= 38 {
         std.rt.cell_load_at<u64>(scratch + 144)
     } else {
@@ -2284,10 +2605,10 @@ priv fn at_task_send_refs() -> u32 {
         return 0
     }
     let refs: u32 = 0
-    let port = provide { AllocDarwinVm } { AllocDarwinVm.mach_task_self() }
+    let port = std.rt.rt_mach_task_self()
     // MACH_PORT_RIGHT_SEND = 0; includes our temporary +1 until deallocate below.
     let kr = provide { AtDarwinMach } { AtDarwinMach.mach_port_get_refs(port, port, 0, mut refs) }
-    let _ = provide { AllocDarwinVm } { AllocDarwinVm.mach_port_deallocate(port, port) }
+    let _ = std.rt.rt_mach_port_deallocate(port, port)
     if kr == 0 { refs } else { 0 }
 }
 
@@ -2397,13 +2718,13 @@ priv fn at_case_m3_regress() -> i32 {
         i += 1
     }
 
-    // 3. `atfork_child` resets `G_SEG_CACHE_RESV` and clears `HEAP_WARM_PAGE` in strict mode.
+    // 3. `atfork_child` resets `G_SEG_CACHE_RESV` and clears `HEAP_WARM_PAGE` under `STRICT_PRESSURE`.
     let wp = alloc(16); free(wp)
     let h = std.rt.tls_get(TLS_REAL_HEAP)
     if wp == 0 || h == 0 { return 30 }
     if std.rt.atomic_load_at<u64>(h + HEAP_WARM_PAGE, std.sync.Ordering.Relaxed) == 0 { return 31 }
     std.rt.atomic_store_at<u32>(g + G_SEG_CACHE_RESV, 7, std.sync.Ordering.Relaxed)
-    std.rt.atomic_store_at<u32>(g + G_OVERCOMMIT_STRICT, 1, std.sync.Ordering.Release)
+    std.rt.atomic_store_at<u32>(g + G_OVERCOMMIT_STRICT, STRICT_PRESSURE, std.sync.Ordering.Release)
     atfork_child()
     if std.rt.atomic_load_at<u32>(g + G_SEG_CACHE_RESV, std.sync.Ordering.Relaxed) != 0 { return 32 }
     if std.rt.atomic_load_at<u64>(h + HEAP_WARM_PAGE, std.sync.Ordering.Relaxed) != 0 { return 33 }
@@ -2416,14 +2737,13 @@ priv fn at_case_m3_regress() -> i32 {
     if std.rt.atomic_load_at<u32>(g + G_SEG_CACHE_COUNT, std.sync.Ordering.Acquire) != 1 { return 34 }
     if !heap_strict_reclaim(g, h) { return 35 }
     if std.rt.atomic_load_at<u32>(g + G_SEG_CACHE_COUNT, std.sync.Ordering.Acquire) != 0 { return 36 }
-    if std.rt.atomic_load_at<u32>(g + G_OVERCOMMIT_STRICT, std.sync.Ordering.Acquire) != 1 { return 37 }
+    if std.rt.atomic_load_at<u32>(g + G_OVERCOMMIT_STRICT, std.sync.Ordering.Acquire) != STRICT_PRESSURE { return 37 }
     std.rt.atomic_store_at<u32>(g + G_OVERCOMMIT_STRICT, 0, std.sync.Ordering.Release)
 
     // 5. Huge grow (in-place when free) -> blocked moving remap (sparse + dirty)
     //    -> `fork()` COW isolation (child mutates + forced-move remaps) -> in-place shrink.
     let scratch = os_alloc_raw(4096)
-    let mock = os_alloc_raw(4096)
-    if scratch == 0 || mock == 0 { return 40 }
+    if scratch == 0 { return 40 }
     let urefs0 = at_task_send_refs()
     if std.os.target_os() == 1 && (urefs0 == 0 || urefs0 >= 65535) { return 65 }
     let fp0 = at_phys_footprint_bytes(scratch)
@@ -2445,26 +2765,12 @@ priv fn at_case_m3_regress() -> i32 {
     // (on macOS this spans the `mmap` + `mach_vm_allocate` entries if `p1 == p0`).
     let b1 = seg_of_ptr(p1)
     let l_b1 = std.rt.cell_load_at<u64>(b1 + SEG_MAP_LEN)
-    let blk = if std.os.linux() {
-        posix_mmap(b1 + l_b1, pg, std.rt.PROT_NONE, std.rt.MAP_PRIVATE | std.rt.MAP_ANON | 0x100000)
-    } else {
-        let ba = b1 + l_b1
-        let kr = provide { AllocDarwinVm } {
-            let task = AllocDarwinVm.mach_task_self()
-            let r = AllocDarwinVm.mach_vm_allocate(task, mut ba, pg, VM_FLAGS_FIXED_DARWIN)
-            let _ = AllocDarwinVm.mach_port_deallocate(task, task)
-            r
-        }
-        if kr == 0 && ba == b1 + l_b1 { ba } else { 0 }
-    }
-    set_os_mock(mock)
+    let blk = test_place_blocker(b1 + l_b1, pg)
+    let rm1 = stats().remap_calls
     let p2 = realloc(p1, 11 * mib, 16)
-    let moved = std.rt.atomic_load_at<u64>(mock + MOCK_REMAP_MOVE_COUNT, std.sync.Ordering.Acquire)
-    set_os_mock(0)
-    if blk != 0 {
-        let _ = provide { AllocPosixVm } { AllocPosixVm.munmap(blk, pg) }
-    }
-    if p2 == 0 || p2 == p1 || moved == 0 { return 45 }
+    let rm2 = stats().remap_calls
+    test_drop_blocker(blk, pg)
+    if p2 == 0 || p2 == p1 || rm2 <= rm1 { return 45 }
     if radix_get(g, b1) || !radix_get(g, seg_of_ptr(p2)) { return 46 }
     if !check_filled(p2, mib, 0x71, 0x7171_7171_7171_7171) { return 47 }
     if std.rt.cell_load_at<u64>(p2 + 2 * mib) != 0 { return 48 }
@@ -2475,18 +2781,19 @@ priv fn at_case_m3_regress() -> i32 {
 
     // Fork COW isolation (verifies `VM_INHERIT_COPY` after `mach_vm_remap(copy = 0)`
     // and moving remap of a post-fork COW mapping in the child).
-    let cpid = provide { AtChildSys } { AtChildSys.fork() }
+    let cpid = test_fork()
     if cpid < 0 { return 52 }
     if cpid == 0 {
-        let _ = provide { AtChildSys } { AtChildSys.alarm(10) }
+        test_alarm(10)
         std.rt.cell_store_at<u64>(p2, 0xBAD0_BAD0_BAD0_BAD0)
         std.rt.cell_store_at<u64>(p2 + 6 * mib, 0xBAD1_BAD1_BAD1_BAD1)
-        let cm0 = std.rt.atomic_load_at<u64>(mock + MOCK_REMAP_MOVE_COUNT, std.sync.Ordering.Acquire)
-        std.rt.atomic_store_at<u64>(mock + MOCK_FLAGS, MOCK_SIM_FORCE_REMAP_MOVE, std.sync.Ordering.Release)
-        set_os_mock(mock)
+        let cb2 = seg_of_ptr(p2)
+        let cl2 = std.rt.cell_load_at<u64>(cb2 + SEG_MAP_LEN)
+        let cblk = test_place_blocker(cb2 + cl2, pg)
+        let cm0 = stats().remap_calls
         let cp3 = realloc(p2, 15 * mib, 16)
-        let cm1 = std.rt.atomic_load_at<u64>(mock + MOCK_REMAP_MOVE_COUNT, std.sync.Ordering.Acquire)
-        set_os_mock(0)
+        let cm1 = stats().remap_calls
+        test_drop_blocker(cblk, pg)
         if cp3 == 0 || cp3 == p2 || cm1 <= cm0 {
             provide { std.sys.ProcSys } { std.sys.ProcSys._exit(1) }
         }
@@ -2501,18 +2808,9 @@ priv fn at_case_m3_regress() -> i32 {
         free(cp3)
         provide { std.sys.ProcSys } { std.sys.ProcSys._exit(0) }
     }
-    let cst = std.sys.SpawnStatus { value: 0 }
-    loop {
-        let wr = provide { AtChildSys } {
-            AtChildSys.waitpid(cpid, mut cst, 0) catch {
-                std.os.Errno { code } => if code == std.os.EINTR { -4 } else { -2 },
-            }
-        }
-        if wr == -4 { continue }
-        if wr < 0 { return 53 }
-        break
-    }
-    if cst.value != 0 { return 54 }
+    let crc = test_wait_child(cpid)
+    if crc == -201 { return 53 }
+    if crc != 0 { return 54 }
     if std.rt.cell_load_at<u64>(p2) != 0x7171_7171_7171_7171 { return 55 }
     if std.rt.cell_load_at<u64>(p2 + 5 * mib - 8) != 0xDEAD_BEEF_1234_5678 { return 56 }
     if std.rt.cell_load_at<u64>(p2 + 6 * mib) != 0xCAFE_BABE_0000_0001 { return 57 }
@@ -2533,108 +2831,108 @@ priv fn at_case_m3_regress() -> i32 {
     if std.os.target_os() == 1 && at_task_send_refs() != urefs0 { return 66 }
 
     // 6. Strict-OOM commit failure in `seg_prepare_mask_locked` callers flushes
-    //    `Global.seg_cache` and retires empty segments (Tier 1, Tier 2, and popped-fresh).
+    //    `Global.seg_cache` and retires empty segments (Tier 1, Tier 2, and popped-fresh)
+    //    under real Linux `RLIMIT_DATA`.
     let _ = trim()
-    fill_bytes(mock, MOCK_SIZE, 0)
-    set_os_mock(mock)
-    // 6a. Tier 1 (`seg_alloc_one_slice`): prefix-committed seg1 + 4 cached RW segments.
-    let pin = alloc(16)
-    if pin == 0 { set_os_mock(0); return 70 }
-    let bigs: [u64; 4] = [0; 4]
-    i = 0
-    while i < 4 {
-        bigs[i] = alloc(4_100_000)
-        if bigs[i] == 0 { set_os_mock(0); return 71 }
-        i += 1
-    }
-    i = 0
-    while i < 4 { free(bigs[i]); i += 1 }
-    thread_idle()
-    if std.rt.atomic_load_at<u32>(g + G_SEG_CACHE_COUNT, std.sync.Ordering.Acquire) != 4 {
-        set_os_mock(0); return 72
-    }
-    let comm_now = std.rt.atomic_load_at<u64>(mock + MOCK_COMMITTED_BYTES, std.sync.Ordering.Acquire)
-    std.rt.atomic_store_at<u64>(mock + MOCK_COMMIT_LIMIT, comm_now, std.sync.Ordering.Release)
-    let t1 = alloc(32)
-    if t1 == 0 { set_os_mock(0); return 73 }
-    if std.rt.atomic_load_at<u32>(g + G_SEG_CACHE_COUNT, std.sync.Ordering.Acquire) != 0 {
-        set_os_mock(0); return 74
-    }
-    if std.rt.atomic_load_at<u32>(g + G_OVERCOMMIT_STRICT, std.sync.Ordering.Acquire) != 1 {
-        set_os_mock(0); return 75
-    }
-    free(t1); free(pin)
-    std.rt.atomic_store_at<u64>(mock + MOCK_COMMIT_LIMIT, 0, std.sync.Ordering.Release)
-    std.rt.atomic_store_at<u32>(g + G_OVERCOMMIT_STRICT, 0, std.sync.Ordering.Release)
-    let _ = trim()
+    if std.os.linux() {
+        // 6a. Tier 1 (`seg_alloc_one_slice`): prefix-committed seg1 + 4 cached RW segments.
+        let pin = alloc(16)
+        if pin == 0 { return 70 }
+        let bigs: [u64; 4] = [0; 4]
+        i = 0
+        while i < 4 {
+            bigs[i] = alloc(4_100_000)
+            if bigs[i] == 0 { return 71 }
+            i += 1
+        }
+        i = 0
+        while i < 4 { free(bigs[i]); i += 1 }
+        thread_idle()
+        if std.rt.atomic_load_at<u32>(g + G_SEG_CACHE_COUNT, std.sync.Ordering.Acquire) != 4 {
+            return 72
+        }
+        let (rc_a, rm_a, ok_a) = test_rlimit_data_pin(scratch)
+        if !ok_a { return 85 }
+        let t1 = alloc(32)
+        test_rlimit_data_restore(rc_a, rm_a)
+        if t1 == 0 { return 73 }
+        if std.rt.atomic_load_at<u32>(g + G_SEG_CACHE_COUNT, std.sync.Ordering.Acquire) != 0 {
+            return 74
+        }
+        if std.rt.atomic_load_at<u32>(g + G_OVERCOMMIT_STRICT, std.sync.Ordering.Acquire) != STRICT_PRESSURE {
+            return 75
+        }
+        free(t1); free(pin)
+        std.rt.atomic_store_at<u32>(g + G_OVERCOMMIT_STRICT, STRICT_NONE, std.sync.Ordering.Release)
+        let _ = trim()
 
-    // 6b. Tier 2 (`extent_alloc`): prefix-committed seg1 + 2 cached RW segments.
-    let pin2 = alloc(16)
-    let b0 = alloc(4_100_000)
-    let b1x = alloc(4_100_000)
-    if pin2 == 0 || b0 == 0 || b1x == 0 { set_os_mock(0); return 76 }
-    free(b0); free(b1x)
-    thread_idle()
-    if std.rt.atomic_load_at<u32>(g + G_SEG_CACHE_COUNT, std.sync.Ordering.Acquire) != 2 {
-        set_os_mock(0); return 77
-    }
-    let comm2 = std.rt.atomic_load_at<u64>(mock + MOCK_COMMITTED_BYTES, std.sync.Ordering.Acquire)
-    std.rt.atomic_store_at<u64>(mock + MOCK_COMMIT_LIMIT, comm2, std.sync.Ordering.Release)
-    let t2 = alloc(3_500_000)
-    if t2 == 0 || std.rt.atomic_load_at<u32>(g + G_SEG_CACHE_COUNT, std.sync.Ordering.Acquire) != 0 {
-        set_os_mock(0); return 78
-    }
-    free(t2); free(pin2)
-    std.rt.atomic_store_at<u64>(mock + MOCK_COMMIT_LIMIT, 0, std.sync.Ordering.Release)
-    std.rt.atomic_store_at<u32>(g + G_OVERCOMMIT_STRICT, 0, std.sync.Ordering.Release)
-    let _ = trim()
+        // 6b. Tier 2 (`extent_alloc`): prefix-committed seg1 + 2 cached RW segments.
+        let pin2 = alloc(16)
+        let b0 = alloc(4_100_000)
+        let b1x = alloc(4_100_000)
+        if pin2 == 0 || b0 == 0 || b1x == 0 { return 76 }
+        free(b0); free(b1x)
+        thread_idle()
+        if std.rt.atomic_load_at<u32>(g + G_SEG_CACHE_COUNT, std.sync.Ordering.Acquire) != 2 {
+            return 77
+        }
+        let (rc_b, rm_b, ok_b) = test_rlimit_data_pin(scratch)
+        if !ok_b { return 86 }
+        let t2 = alloc(3_500_000)
+        test_rlimit_data_restore(rc_b, rm_b)
+        if t2 == 0 || std.rt.atomic_load_at<u32>(g + G_SEG_CACHE_COUNT, std.sync.Ordering.Acquire) != 0 {
+            return 78
+        }
+        free(t2); free(pin2)
+        std.rt.atomic_store_at<u32>(g + G_OVERCOMMIT_STRICT, STRICT_NONE, std.sync.Ordering.Release)
+        let _ = trim()
 
-    // 6c. Empty-segment slice-0 retirement: seg1 (live slice 1, uncommitted slice 2) +
-    //     1 empty seg2 (decommitted slices 1..63, only 64 KiB slice 0 committed).
-    let pin3 = alloc(16)
-    let b2 = alloc(4_100_000)
-    if pin3 == 0 || b2 == 0 { set_os_mock(0); return 79 }
-    free(b2) // kept as h's 1 warm empty segment (not in seg_cache)
-    if std.rt.cell_load_at<u32>(h + HEAP_EMPTY_SEG_COUNT) != 1 { set_os_mock(0); return 80 }
-    // Decommit seg2's 63 data slices under strict purge, leaving only seg1 (2 slices) + seg2 slice 0 (1 slice).
-    raw_lock_acquire(h + HEAP_SLICE_LOCK)
-    let _ = heap_purge_locked(g, h, 0, true)
-    raw_lock_release(h + HEAP_SLICE_LOCK)
-    let comm3 = std.rt.atomic_load_at<u64>(mock + MOCK_COMMITTED_BYTES, std.sync.Ordering.Acquire)
-    std.rt.atomic_store_at<u64>(mock + MOCK_COMMIT_LIMIT, comm3, std.sync.Ordering.Release)
-    let t3 = alloc(32)
-    if t3 == 0 || std.rt.cell_load_at<u32>(h + HEAP_EMPTY_SEG_COUNT) != 0 {
-        set_os_mock(0); return 81
-    }
-    free(t3); free(pin3)
-    std.rt.atomic_store_at<u64>(mock + MOCK_COMMIT_LIMIT, 0, std.sync.Ordering.Release)
-    std.rt.atomic_store_at<u32>(g + G_OVERCOMMIT_STRICT, 0, std.sync.Ordering.Release)
-    let _ = trim()
+        // 6c. Empty-segment slice-0 retirement: seg1 (live slice 1, uncommitted slice 2) +
+        //     1 empty seg2 (decommitted slices 1..63, only 64 KiB slice 0 committed).
+        let pin3 = alloc(16)
+        let b2 = alloc(4_100_000)
+        if pin3 == 0 || b2 == 0 { return 79 }
+        free(b2) // kept as h's 1 warm empty segment (not in seg_cache)
+        if std.rt.cell_load_at<u32>(h + HEAP_EMPTY_SEG_COUNT) != 1 { return 80 }
+        // Decommit seg2's 63 data slices under strict purge, leaving only seg1 (2 slices) + seg2 slice 0 (1 slice).
+        raw_lock_acquire(h + HEAP_SLICE_LOCK)
+        let _ = heap_purge_locked(g, h, 0, true)
+        raw_lock_release(h + HEAP_SLICE_LOCK)
+        let (rc_c, rm_c, ok_c) = test_rlimit_data_pin(scratch)
+        if !ok_c { return 87 }
+        let t3 = alloc(32)
+        test_rlimit_data_restore(rc_c, rm_c)
+        if t3 == 0 || std.rt.cell_load_at<u32>(h + HEAP_EMPTY_SEG_COUNT) != 0 {
+            return 81
+        }
+        free(t3); free(pin3)
+        std.rt.atomic_store_at<u32>(g + G_OVERCOMMIT_STRICT, STRICT_NONE, std.sync.Ordering.Release)
+        let _ = trim()
 
-    // 6d. Popped prefix-committed segment from `seg_cache` (LIFO head) while 1 RW segment stays cached:
-    //     `keep_seg = fresh` retains `fresh` while flushing the RW segment so rescan succeeds.
-    let p_pre = alloc(16) // seg_pre: prefix-committed (2 slices)
-    let p_rw = alloc(4_100_000) // seg_rw: full 4 MiB RW
-    if p_pre == 0 || p_rw == 0 { set_os_mock(0); return 82 }
-    free(p_rw)
-    thread_idle() // pushes seg_rw to seg_cache
-    free(p_pre)
-    thread_idle() // pushes seg_pre on top of seg_rw (LIFO)
-    if std.rt.atomic_load_at<u32>(g + G_SEG_CACHE_COUNT, std.sync.Ordering.Acquire) != 2 {
-        set_os_mock(0); return 83
+        // 6d. Popped prefix-committed segment from `seg_cache` (LIFO head) while 1 RW segment stays cached:
+        //     `keep_seg = fresh` retains `fresh` while flushing the RW segment so rescan succeeds.
+        let p_pre = alloc(16) // seg_pre: prefix-committed (2 slices)
+        let p_rw = alloc(4_100_000) // seg_rw: full 4 MiB RW
+        if p_pre == 0 || p_rw == 0 { return 82 }
+        free(p_rw)
+        thread_idle() // pushes seg_rw to seg_cache
+        free(p_pre)
+        thread_idle() // pushes seg_pre on top of seg_rw (LIFO)
+        if std.rt.atomic_load_at<u32>(g + G_SEG_CACHE_COUNT, std.sync.Ordering.Acquire) != 2 {
+            return 83
+        }
+        let (rc_d, rm_d, ok_d) = test_rlimit_data_pin(scratch)
+        if !ok_d { return 88 }
+        let t4 = alloc(3_500_000) // pops seg_pre, fails commit of slices 2..54, flushes seg_rw, keeps seg_pre, rescans!
+        test_rlimit_data_restore(rc_d, rm_d)
+        if t4 == 0 || std.rt.atomic_load_at<u32>(g + G_SEG_CACHE_COUNT, std.sync.Ordering.Acquire) != 0 {
+            return 84
+        }
+        free(t4)
+        std.rt.atomic_store_at<u32>(g + G_OVERCOMMIT_STRICT, STRICT_NONE, std.sync.Ordering.Release)
+        let _ = trim()
     }
-    let comm4 = std.rt.atomic_load_at<u64>(mock + MOCK_COMMITTED_BYTES, std.sync.Ordering.Acquire)
-    std.rt.atomic_store_at<u64>(mock + MOCK_COMMIT_LIMIT, comm4, std.sync.Ordering.Release)
-    let t4 = alloc(3_500_000) // pops seg_pre, fails commit of slices 2..54, flushes seg_rw, keeps seg_pre, rescans!
-    if t4 == 0 || std.rt.atomic_load_at<u32>(g + G_SEG_CACHE_COUNT, std.sync.Ordering.Acquire) != 0 {
-        set_os_mock(0); return 84
-    }
-    free(t4)
-    set_os_mock(0)
-    std.rt.atomic_store_at<u32>(g + G_OVERCOMMIT_STRICT, 0, std.sync.Ordering.Release)
-    let _ = trim()
 
-    os_free_raw(mock, 4096)
     os_free_raw(scratch, 4096)
     0
 }
@@ -2648,12 +2946,10 @@ test "scrub_evict_one pops and clears quarantine slot before use_after_free trap
     if std.os.target_os() >= 2 { return }
     let cap: u64 = 16_384
     assert HEAP_SIZE + 512 <= cap
-    let shared = provide { AllocPosixVm } {
-        AllocPosixVm.mmap(0, cap, std.rt.PROT_READ | std.rt.PROT_WRITE, std.rt.MAP_SHARED | std.rt.MAP_ANON, -1, 0)
-    }
-    assert shared != 0 && shared != std.rt.MAP_FAILED
+    let shared = std.rt.rt_mmap_anon(0, cap, std.rt.PROT_READ | std.rt.PROT_WRITE, std.rt.MAP_SHARED | std.rt.MAP_ANON)
+    assert shared != 0
     defer {
-        let _ = provide { AllocPosixVm } { AllocPosixVm.munmap(shared, cap) }
+        let _ = std.rt.rt_munmap(shared, cap)
     }
     let ring = shared + HEAP_SIZE
     let blk = ring + 128

@@ -165,6 +165,9 @@ priv fn page_init(h: u64, seg: u64, slice_idx: u64, bin: u64, was_zero: bool, sc
 @cold
 @overflow(wrap)
 priv fn page_extend_scrub(seg: u64, slice_idx: u64, first: u64, cap: u64, count: u64, bsz: u64) {
+    if (std.rt.atomic_load_at<u32>(seg + SEG_FLAGS, std.sync.Ordering.Relaxed) & SEG_FLAG_SCRUB_USED) == 0 {
+        let _ = std.rt.atomic_fetch_or_at<u32>(seg + SEG_FLAGS, SEG_FLAG_SCRUB_USED, std.sync.Ordering.Relaxed)
+    }
     let i: u64 = 0
     while i < count {
         let blk = first + i * bsz
@@ -314,7 +317,10 @@ priv fn page_rearm_delayed(page: u64) -> (bool, u64) {
     let xt_at = page + SD_XTHREAD_FREE
     let drained: u64 = 0
     loop {
-        let old = std.rt.atomic_load_at<u64>(xt_at, std.sync.Ordering.Acquire)
+        // `SeqCst` pairs with `heap_finish_to_idle`'s `HEAP_STATE = HEAP_REAPING` store
+        // and `page_free_remote`'s `SeqCst` `DF_DELAYED` CAS + `HEAP_STATE` load so a
+        // non-trigger remote free cannot be missed by both the drain and `idle_frees`.
+        let old = std.rt.atomic_load_at<u64>(xt_at, std.sync.Ordering.SeqCst)
         let head = old & DF_PTR_MASK
         let st = old & DF_TAG_MASK
         if head != 0 {
@@ -504,10 +510,19 @@ priv fn page_free_remote(owner_heap: u64, page: u64, blk: u64) {
         let st = old & DF_TAG_MASK
         if st != DF_USE_DELAYED {
             std.rt.cell_store_at<u64>(blk, old & DF_PTR_MASK)
-            let (cur, ok) = std.rt.atomic_cas_at<u64>(
-                xt_at, old, blk | st,
-                std.sync.Ordering.Release, std.sync.Ordering.Relaxed,
-            )
+            // Use `SeqCst` on `DF_DELAYED` pages to complete the Dekker handshake
+            // against `heap_finish_to_idle` / `page_rearm_delayed` before reading `HEAP_STATE`.
+            let (cur, ok) = if st == DF_DELAYED {
+                std.rt.atomic_cas_at<u64>(
+                    xt_at, old, blk | st,
+                    std.sync.Ordering.SeqCst, std.sync.Ordering.Relaxed,
+                )
+            } else {
+                std.rt.atomic_cas_at<u64>(
+                    xt_at, old, blk | st,
+                    std.sync.Ordering.Release, std.sync.Ordering.Relaxed,
+                )
+            }
             if ok {
                 // `blk`, `page`, and `seg` are NO LONGER pinned! Touch only `owner_heap`.
                 heap_notify_remote_free(owner_heap, false, false)
