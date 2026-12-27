@@ -204,6 +204,10 @@ priv enum K2ChoiceVerdict {
 
 priv fn k2_classify_choice(r: K2Receipt, c: K2Choice, blocked: bool, stopped_after_fail: bool) -> K2ChoiceVerdict {
     if c.refusal is .Some(why) { return .Refused { why: why.clone() } }
+    if r.listing {
+        if c.observation is .Some { return .Refused { why: "execution during listing" } }
+        return if blocked { .BlockedUnprepared } else { .Listed }
+    }
     let .Some(engine) = c.engine else {
         return if stopped_after_fail { .Unrun } else if blocked { .BlockedUnprepared } else { .Refused { why: "test was not prepared" } }
     }
@@ -212,9 +216,6 @@ priv fn k2_classify_choice(r: K2Receipt, c: K2Choice, blocked: bool, stopped_aft
     }
     if c.cases == 0 {
         return if stopped_after_fail { .Unrun } else if blocked { .BlockedUnprepared } else { .Refused { why: "test was not prepared" } }
-    }
-    if r.listing {
-        return if c.observation is .Some { .Refused { why: "execution during listing" } } else { .Listed }
     }
     let .Some(o) = c.observation else {
         return if stopped_after_fail { .Unrun } else { .Refused { why: "missing execution result" } }
@@ -388,7 +389,7 @@ fn k2_case_source(cases: TestCases) -> blood.runner.CaseSource {
 fn k2_symbols_cache(h: K2TestHost) -> Option<(str, blood.Hash)> needs { std.os.Libc } {
     if h.frozen || h.mode is .Cold { return .None }
     let verify = !(blood.drive_core.VerifyMode.from_env() is .Remember)
-    blood.drive_core.pkg_symbols_cache(h.db, blood.drive_core.StageId.digest(h.identity.stages.emit), verify)
+    blood.drive_core.pkg_symbols_cache(h.db, h.identity.image, verify)
 }
 
 fn k2_native_inputs(mut disk: blood.drive_core.Disk, root: str, target: str, entry: str, cache: Option<(str, blood.Hash)>) -> blood.emit.NativeLinkSpec needs { std.os.Libc } fails { HostRefusal } {
@@ -428,7 +429,7 @@ fn k2_pkg_home_key(pkgs: view Vec<blood.PkgMeta>, skip: u64, path: str) -> str {
 fn k2_native_pkg_key(mut disk: blood.drive_core.Disk, mut h: K2TestHost, path: str) -> Option<str> needs { std.os.Libc } {
     if h.program is .None && h.root != "" {
         let clean = blood.drive_core.pkg_root_above(mut disk, h.root) ?? h.root.clone()
-        if query_v2_discover(mut disk, clean) is .Ok(discovered) {
+        if query_v2_discover(mut disk, clean, qv2_discover_image(h.identity, h.frozen, h.mode)) is .Ok(discovered) {
             h.program = .Some(move discovered)
         }
     }

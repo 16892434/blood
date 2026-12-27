@@ -87,7 +87,7 @@ jobs:
         run: sh tools/install/install_sh_test.sh
       - name: Public shell tool self-tests
         run: |
-          for t in tools/kaizen-check-test.sh tools/ci-select-compiler-tests-test.sh tools/release-readme-test.sh tools/smoke-real-pkg-test.sh; do
+          for t in tools/kaizen-check-test.sh tools/release-readme-test.sh tools/smoke-real-pkg-test.sh; do
             sh "$t"
           done
 
@@ -122,7 +122,6 @@ jobs:
           sparse-checkout: |
             /.github/
             /tools/ci-host-test-inputs.tsv
-            /tools/ci-select-compiler-tests.sh
           persist-credentials: false
       - id: scope
         env:
@@ -262,7 +261,7 @@ jobs:
           # Keep the bootstrap closure (tools/bootstrap-members.txt) plus pkg/toml/ (exercised by
           # compiler-build's smoke-real-pkg.sh gate), but route PR-only test files under
           # selector-supported roots (compiler/, std/, pkg/verify/ — excluding
-          # compiler/eval/interp_test.blood and tools/ci-select-compiler-tests.sh's covered() set)
+          # compiler/eval/interp_test.blood and blood-dev ci select-tests' covered() set)
           # and compiler/drive/guide_data.blood to OUT_PR_TESTS instead of triggering full Linux +
           # macOS k2-stage2 self-builds. Production std/sys/pal/win/* stays in OUT_COMPILER because
           # std compiles it on Linux/macOS behind runtime target checks.
@@ -290,13 +289,40 @@ jobs:
           # compiler-tests (pr) without triggering k2-stage2, compiler-build, or the focused
           # compiler shards.
           if match_scope "$CHANGED_FILE" -e '^editors/'; then OUT_PR_TESTS=true; fi
-          # Route tools/ci-host-test-inputs.tsv and every Linux/any host input declared in it
-          # (for example site/vendor/landing-base/src/highlight.ts for editor_drift_tests.blood)
-          # to compiler-tests (pr) via the selector's single manifest validator and glob compiler.
-          if match_scope "$CHANGED_FILE" -e '^tools/ci-host-test-inputs\.tsv$'; then
+          # Route tools/ci-host-test-inputs.tsv, selector sources, and every Linux/any host input
+          # declared in tools/ci-host-test-inputs.tsv to compiler-tests (pr). `scope` stays blobless
+          # (no Blood compiler), so this minimal fail-closed awk filter compiles manifest globs to EREs.
+          if match_scope "$CHANGED_FILE" -e '^(tools/ci-host-test-inputs\.tsv|apps/bdev/ci/(test_select|host_manifest)\.blood)$'; then
             OUT_PR_TESTS=true
           elif [ "$OUT_PR_TESTS" != true ] && [ "$OUT_COMPILER" != true ]; then
-            if ! sh tools/ci-select-compiler-tests.sh --os linux --host-input-eres > "$SCOPE_TMP/host-inputs.ere" 2>/dev/null; then
+            if ! LC_ALL=C awk -F '\t' '
+              function glob_to_ere(g,   n, i, c, re) {
+                n = length(g); i = 1; re = "^"
+                while (i <= n) {
+                  if (substr(g, i, 3) == "**/") { re = re "(.*/)?"; i += 3 }
+                  else if (substr(g, i, 2) == "**") { re = re ".*"; i += 2 }
+                  else {
+                    c = substr(g, i, 1)
+                    if (c == "*") re = re "[^/]*"
+                    else if (index(".+()[]{}^$|\\", c) > 0) re = re "\\" c
+                    else re = re c
+                    i++
+                  }
+                }
+                return re "$"
+              }
+              /\r/ { exit 1 }
+              /^[ \t]*($|#)/ { next }
+              NF != 3 || ($2 != "any" && $2 != "linux" && $2 != "macos" && $2 != "windows") || $3 == "" { exit 1 }
+              $2 == "any" || $2 == "linux" {
+                nr = split($3, roots, ",")
+                for (r = 1; r <= nr; r++) {
+                  if (roots[r] == "" || roots[r] ~ /[^A-Za-z0-9._\/*-]/ || roots[r] ~ /(^|\/)\.\.?(\/|$)/ || roots[r] ~ /^\/|\/$|\/\//) exit 1
+                  re = glob_to_ere(roots[r])
+                  if (!(re in seen)) { seen[re] = 1; print re }
+                }
+              }
+            ' tools/ci-host-test-inputs.tsv > "$SCOPE_TMP/host-inputs.ere" 2>/dev/null; then
               fail_closed "Unable to compile host input EREs from tools/ci-host-test-inputs.tsv"
             fi
             if [ -s "$SCOPE_TMP/host-inputs.ere" ] && match_scope "$CHANGED_FILE" -f "$SCOPE_TMP/host-inputs.ere"; then
@@ -880,7 +906,7 @@ jobs:
   # The PR's compiler tests, compiled and run by the PR's Stage-1 compiler from `stage1-build`:
   # query engine, store v2, the arm64 dev backend, query v2, the ownership spec, core std, the std
   # service-wiring regression, and the compiler and std test files the PR touches
-  # (tools/ci-select-compiler-tests.sh).
+  # (`blood-dev ci select-tests`).
   compiler-tests:
     name: compiler-tests (Stage-1 runs PR tests, Linux)
     needs: [scope, stage1-build]
@@ -900,6 +926,7 @@ jobs:
           sparse-checkout: |
             /*
             !/apps/
+            /apps/bdev/
       - name: Download Stage-1 compiler (from stage1-build)
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -946,7 +973,7 @@ jobs:
           set -euo pipefail
           mapfile -t own_tests < <(
             find compiler/own -type f \
-              \( -name '*_tests.blood' -o -name '*_test.blood' -o -name '*_spec.blood' -o -name 'tests.blood' \) | sort
+              \( -name '*_tests.blood' -o -name '*_test.blood' -o -name '*_spec.blood' -o -name 'tests.blood' -o -path '*/tests/*.blood' \) | sort
           )
           [ "${#own_tests[@]}" -gt 0 ] || { echo "::error::no test files found under compiler/own/"; exit 2; }
           echo "compiler/own: running ${#own_tests[@]} test file(s)"
@@ -963,6 +990,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           MERGE_BASE: ${{ github.event.merge_group.base_sha }}
+          OWN_FULL: ${{ needs.scope.outputs.own_full }}
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = "merge_group" ]; then
@@ -996,7 +1024,11 @@ jobs:
             GIT_TERMINAL_PROMPT=0 git fetch --no-tags --quiet --depth=1 origin "$base"
           fi
           git diff --name-only "$base" HEAD > "$RUNNER_TEMP/pr-all-changed.txt"
-          sh tools/ci-select-compiler-tests.sh "$base" HEAD > "$RUNNER_TEMP/pr-tests.txt"
+          blood --read-only-store build --dev bdev.main -o "$RUNNER_TEMP/bdev"
+          chmod +x "$RUNNER_TEMP/bdev"
+          sel_args=(--os linux --blood "$RUNNER_TEMP/stage1/blood" --max-files 150)
+          if [ "$OWN_FULL" = "true" ]; then sel_args+=(--own-full-covered); fi
+          "$RUNNER_TEMP/bdev" ci select-tests "${sel_args[@]}" "$base" HEAD > "$RUNNER_TEMP/pr-tests.txt"
           if [ ! -s "$RUNNER_TEMP/pr-tests.txt" ]; then
             echo "No PR-touched compiler or std test files beyond the focused set."
             exit 0

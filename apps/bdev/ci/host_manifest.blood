@@ -1,10 +1,9 @@
-/// Pure-Blood parser, validator, precompiled glob matcher, ERE emitter, and host-helper call
-/// scanner for `tools/ci-host-test-inputs.tsv`. Shared by `blood-dev ci select-tests
-/// --host-input-eres` (blobless CI `scope` job) and full `blood-dev ci select-tests` runs.
+/// Pure-Blood parser, validator, precompiled glob matcher, and host-helper call scanner for
+/// `tools/ci-host-test-inputs.tsv`, used by `blood-dev ci select-tests`.
 ///
 /// Note: `apps/bdev/package.blood` stays within CI's minimal staged workspace (`std`, `pkg/binfmt`,
 /// `pkg/tar`, `apps/bdev`) and cannot import `pkg/regex` or `pkg/walk`, so glob matching uses a
-/// compact two-buffer DP matcher matching `ci_host_glob_to_ere` semantics.
+/// compact two-buffer DP matcher over compiled `CiGlobOp`s.
 namespace bdev;
 
 /// Target host OS selector for `tools/ci-host-test-inputs.tsv` filtering.
@@ -134,59 +133,6 @@ priv fn ci_host_parse_manifest(text: str, label: str) -> Result<Vec<CiHostRule>,
     .Ok(out)
 }
 
-priv fn ci_host_is_ere_meta(b: u8) -> bool {
-    b == '.' || b == '+' || b == '(' || b == ')' || b == '[' || b == ']'
-        || b == '{' || b == '}' || b == '^' || b == '$' || b == '|' || b == '\\'
-}
-
-/// Converts a manifest glob (`*` = one path segment, `**/` = zero or more directories, `**` = any
-/// bytes) into an anchored POSIX ERE.
-priv fn ci_host_glob_to_ere(glob: str) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_byte('^')
-    let n: u64 = glob.len()
-    let i: u64 = 0u64
-    while i < n {
-        if i + 3u64 <= n && glob.byte(i) == '*' && glob.byte(i + 1u64) == '*' && glob.byte(i + 2u64) == '/' {
-            out.push_str("(.*/)?")
-            i += 3u64
-        } else if i + 2u64 <= n && glob.byte(i) == '*' && glob.byte(i + 1u64) == '*' {
-            out.push_str(".*")
-            i += 2u64
-        } else {
-            let b: u8 = glob.byte(i)
-            if b == '*' {
-                out.push_str("[^/]*")
-            } else if ci_host_is_ere_meta(b) {
-                out.push_byte('\\')
-                out.push_byte(b)
-            } else {
-                out.push_byte(b)
-            }
-            i += 1u64
-        }
-    }
-    out.push_byte('$')
-    std.text.from_utf8_lossy(out.view_of())
-}
-
-/// Emits deduplicated anchored ERE patterns for all manifest rules matching `target_os`, preserving
-/// first-seen order.
-priv fn ci_host_emit_eres(rules: [CiHostRule], target_os: CiHostOs) -> Vec<str> {
-    let out: Vec<str> = []
-    let seen: std.BTreeSet<str> = std.BTreeSet.new()
-    for r in rules {
-        if !ci_host_os_matches(r.required_os, target_os) { continue }
-        for root in r.roots {
-            let re: str = ci_host_glob_to_ere(root)
-            if seen.insert(re.clone()) {
-                out.push(move re)
-            }
-        }
-    }
-    out
-}
-
 priv fn ci_host_compile_glob(glob: str) -> Vec<CiGlobOp> {
     let gn: u64 = glob.len()
     let ops: Vec<CiGlobOp> = Vec.with_capacity(gn)
@@ -255,14 +201,6 @@ priv fn ci_host_glob_exec(ops: [CiGlobOp], path: str, mut dp: Vec<bool>, mut nex
         for j in 0u64..(pn + 1u64) { dp[j] = next[j] }
     }
     dp[pn]
-}
-
-/// Iterative two-buffer DP matcher for manifest globs (`*` = `[^/]*`, `**/` = `(.*/)?`, `**` = `.*`).
-priv fn ci_host_glob_match(glob: str, path: str) -> bool {
-    let ops: Vec<CiGlobOp> = ci_host_compile_glob(glob)
-    let dp: Vec<bool> = []
-    let next: Vec<bool> = []
-    ci_host_glob_exec(ops.view_of(), path, mut dp, mut next)
 }
 
 /// Returns all manifest test paths whose `required_os` matches `target_os` and at least one
