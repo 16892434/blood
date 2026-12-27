@@ -424,6 +424,60 @@ priv fn child_dml_raw_width(child: Query, uses: [SlotUse]) -> (u64, bool) fails 
     (child.cols.len(), false)
 }
 
+/// Unexpanded vector width of a superseded, un-collated `.ScalarValue` subquery
+/// operand (outside empty `IN ()`), or `1` for any other operand.
+priv fn dead_scalar_raw_width(
+    q: Query, e: ExprId, in_filter: [bool], in_write: [bool], raw_widths: [u64],
+) -> u64 {
+    if e.raw.to_u64() >= q.exprs.len() || q.exprs[e.raw].collate is .Some { return 1 }
+    let .Some(si) = find_sub_by_target(q, e) else { return 1 }
+    if in_filter[si] || in_write[si] { return 1 }
+    let sub = q.subqueries[si]
+    if sub.row_pair != 0 || sub.row_count >= 2 || !(sub.kind is .ScalarValue) { return 1 }
+    let w = raw_widths[si]
+    if w == 1 || sub_only_in_empty_row_in(q, e) { return 1 }
+    w
+}
+
+/// Reject superseded `.ScalarValue` subqueries whose unexpanded vector width
+/// mismatches a direct comparison or `BETWEEN` sibling (matching SQLite 3.55.0's
+/// `row value misused` check during name resolution, skipping `IS [NOT] TRUE/FALSE`
+/// which SQLite lowers to `TK_TRUTH`). Scans unbound `q.exprs` so `col = (SELECT ...)`
+/// is still visible before `CmpCol` folding, and reads `check` only for bound
+/// `TRUE`/`FALSE` literals. Fails closed with `Error.Unsupported` on 1-element
+/// `IN (...)` with a non-scalar operand (SQLite folds statement-constant
+/// singletons without `COLLATE` to `==`/`!=`).
+priv fn check_dead_scalar_arity(
+    q: Query, check: Query, in_filter: [bool], in_write: [bool], raw_widths: [u64],
+) fails { Error } {
+    for node in q.exprs {
+        match node.kind {
+            .Bin(b) if b.op >= CMP_EQ && b.op <= CMP_IS_NOT => {
+                if (b.op == CMP_IS || b.op == CMP_IS_NOT) &&
+                    b.rhs.raw.to_u64() < check.exprs.len() &&
+                    expr_truth_literal(check, b.rhs) is .Some {
+                    continue
+                }
+                let lw = dead_scalar_raw_width(q, b.lhs, in_filter, in_write, raw_widths)
+                let rw = dead_scalar_raw_width(q, b.rhs, in_filter, in_write, raw_widths)
+                if lw != rw { fail Error.Sql { at: 0 } }
+            }
+            .Between(b) => {
+                let vw = dead_scalar_raw_width(q, b.operand, in_filter, in_write, raw_widths)
+                let lw = dead_scalar_raw_width(q, b.lo, in_filter, in_write, raw_widths)
+                let hw = dead_scalar_raw_width(q, b.hi, in_filter, in_write, raw_widths)
+                if vw != lw || vw != hw { fail Error.Sql { at: 0 } }
+            }
+            .InList(x) if x.count == 1 => {
+                if dead_scalar_raw_width(q, x.operand, in_filter, in_write, raw_widths) != 1 {
+                    fail Error.Unsupported
+                }
+            }
+            _ => (),
+        }
+    }
+}
+
 /// Validate every table and column name in a deferred change before any row
 /// runs, including empty tables and outer target references inside children.
 /// The returned flags mark children that bind an outer column.
@@ -436,6 +490,7 @@ priv fn validate_deferred_query(mut p: Pager, cat: Catalog, t: Table, alias: Opt
     let in_filter = filter_mask(q)
     let in_write = write_mask(q)
     let has_empty_in_sub: bool = false
+    let has_dead_multi_scalar: bool = false
     for i in 0..q.subqueries.len() {
         let sub = q.subqueries[i]
         let live = in_filter[i] || in_write[i]
@@ -447,7 +502,10 @@ priv fn validate_deferred_query(mut p: Pager, cat: Catalog, t: Table, alias: Opt
             sub.row_op != ROW_OP_CASE && sub.row_op != ROW_OP_ASSIGN) ||
             (sub.row_pair == 2 && sub.row_op != 0) ||
             (sub.row_pair == 1 && pair_partner_is_cmp(q, sub.target))
-        let (raw_cols, check_val_tail): (u64, bool) = if is_row_cmp { child_dml_raw_width(child, sub.uses.view_of())? } else { (0, false) }
+        let is_dead_scalar: bool = !live && sub.row_pair == 0 && sub.row_count < 2 && (sub.kind is .ScalarValue)
+        let (raw_cols, check_val_tail): (u64, bool) = if is_row_cmp || is_dead_scalar {
+            child_dml_raw_width(child, sub.uses.view_of())?
+        } else { (0, false) }
         child.outer = .Some(validation_outer(t, alias))
         let uses: [SlotUse] = sub.uses.view_of()
         let env = Scope { tables: [], retained: 0, statements: 0, params: [], pass: .Describe(uses), no_values_merge: sub.after_with, outer: .Some(validation_outer(t, alias)), hash_key: cat.schema.hash_key }
@@ -455,27 +513,32 @@ priv fn validate_deferred_query(mut p: Pager, cat: Catalog, t: Table, alias: Opt
         let sink = Output.memory()
         let out = run_query(mut p, mut child, cat.schema, mut env, Run { destination: .Typed }, mut rel, mut sink)?
         let raw_w: u64 = if check_val_tail && (rel.values_shape is .SingleRun | .MultiArmTailRun) { 1 } else { raw_cols }
+        if is_dead_scalar && raw_w != 1 { has_dead_multi_scalar = true }
         // SQLite 3.55.0 still resolves names in superseded SET subqueries and
-        // checks row-value comparison/BETWEEN arity, but skips scalar, IN,
-        // CASE, and ROW_OP_ASSIGN arity checks when no target survives.
+        // checks unexpanded comparison/BETWEEN vector widths, while deferring
+        // expanded-width, bare scalar, IN, CASE, and ROW_OP_ASSIGN checks to
+        // live targets.
         if live || is_row_cmp {
             if sub.row_pair == 2 {
                 let .Some(j) = find_sub_by_target(q, ExprId { raw: sub.row_first }) else { fail Error.Corrupt }
                 if j >= widths.len() { fail Error.Corrupt }
-                if (is_row_cmp && raw_w != raw_widths[j]) || rel.cols.len() != widths[j] {
+                if (is_row_cmp && raw_w != raw_widths[j]) || (live && rel.cols.len() != widths[j]) {
                     fail Error.Sql { at: sub.row_at.to_u64() }
                 }
             } else if sub.row_pair == 0 {
                 if sub.row_count >= 2 {
-                    if (is_row_cmp && raw_w != sub.row_count.to_u64()) || rel.cols.len() != sub.row_count.to_u64() {
+                    if (is_row_cmp && raw_w != sub.row_count.to_u64()) || (live && rel.cols.len() != sub.row_count.to_u64()) {
                         fail Error.Sql { at: sub.row_at.to_u64() }
                     }
-                } else if !(sub.kind is .Exists) && rel.cols.len() != 1 { fail Error.Unsupported }
+                } else if live && !(sub.kind is .Exists) && rel.cols.len() != 1 { fail Error.Unsupported }
             }
         }
         widths.push(rel.cols.len())
         raw_widths.push(raw_w)
         flags.push(live && (out.used_outer || env.used_outer))
+    }
+    if has_dead_multi_scalar {
+        check_dead_scalar_arity(q, check, in_filter.view_of(), in_write.view_of(), raw_widths.view_of())?
     }
     if has_empty_in_sub { fail Error.Unsupported }
     reject_indexed_between(writable_ref(t), check)?

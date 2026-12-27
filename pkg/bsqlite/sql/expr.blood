@@ -289,17 +289,13 @@ priv fn parse_primary(mut p: Parser, mut q: Query) -> ExprId fails { Error } {
     let name: str = span_text(b, t)
     if p.punct('.') {
         p.pos += 1
-        let second_tok: Token = p.peek()
         let second: str = p.ident()?
         if p.punct('.') {
-            // `.Direct` skips the earlier keyword checks; the schema token follows
-            // expression-head rules, while table and column tokens follow identifier rules.
+            // `.Direct` skips the earlier head-token keyword check; `p.ident()`
+            // enforces `DDL_NAME_WORDS` on the table and column tokens.
             stored_reference(p.b, t, false)?
-            if ddl_word_in(p.b, second_tok, DDL_NAME_WORDS) { fail .Sql { at: second_tok.off } }
             p.pos += 1
-            let third_tok: Token = p.peek()
             let third: str = p.ident()?
-            if ddl_word_in(p.b, third_tok, DDL_NAME_WORDS) { fail .Sql { at: third_tok.off } }
             if !name_eq(name, "main") { fail Error.NotFound }
             let qualifier: StrSpan = intern(mut q, second)
             let span: StrSpan = intern(mut q, third)
@@ -643,14 +639,12 @@ priv fn push_row_sub(mut q: Query, move raw: RawSub, first_probe: ExprId, spec: 
 priv fn parse_bare_in_table(mut p: Parser) -> (str, Option<u64>, u32) fails { Error } {
     let first: Token = p.peek()
     let name: str = p.ident()?
-    if first.kind == TK_IDENT && ddl_word_in(p.b, first, DDL_NAME_WORDS) { fail Error.Sql { at: first.off } }
     let last: Token = first
     if p.punct('.') {
         if !name_eq(name, "main") { fail Error.Unsupported }
         p.pos += 1
         last = p.peek()
         let _ = p.ident()?
-        if last.kind == TK_IDENT && ddl_word_in(p.b, last, DDL_NAME_WORDS) { fail Error.Sql { at: last.off } }
     }
     if p.punct('(') { fail Error.Unsupported }
     let raw: str = raw_text(p.b, Token { kind: TK_IDENT, off: first.off, len: tok_after(last) - first.off })

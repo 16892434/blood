@@ -624,7 +624,7 @@ fn Parser.expect(mut p: Parser, name: str) fails { Error } {
 
 fn Parser.ident(mut p: Parser) -> str fails { Error } {
     let t: Token = p.take()
-    if !is_ident_token(t) || (p.syntax != .Direct && ddl_word_in(p.b, t, DDL_NAME_WORDS)) { fail Error.Sql { at: t.off } }
+    if !is_ident_token(t) || ddl_word_in(p.b, t, DDL_NAME_WORDS) { fail Error.Sql { at: t.off } }
     span_text(p.b, t)
 }
 

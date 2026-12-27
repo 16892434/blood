@@ -216,6 +216,29 @@ test "UPDATE SET skips superseded subqueries and preserves SQLite 3.55.0 validat
             ("UPDATE t SET (a, b) = (SELECT 1), a = 34, b = 35 WHERE id = 1", 34, 35),
             ("UPDATE t SET (a, b) = (SELECT 1, 2, 3), a = 36, b = 37 WHERE id = 1", 36, 37),
             ("UPDATE t SET (a, b) = (SELECT * FROM t), a = 38, b = 39 WHERE id = 1", 38, 39),
+            // Superseded comparisons with matching unexpanded raw width (or non-vector operators) pass.
+            ("UPDATE t SET a = ((SELECT * FROM s) = (SELECT * FROM t)), a = 60 WHERE id = 1", 60, 39),
+            ("UPDATE t SET a = ((1, 2) = (SELECT 1, * FROM s)), a = 61 WHERE id = 1", 61, 39),
+            ("UPDATE t SET a = ((1, 2) = (SELECT *, 1 FROM s)), a = 62 WHERE id = 1", 62, 39),
+            ("UPDATE t SET a = ((SELECT 1, * FROM s) BETWEEN (1, 2) AND (3, 4)), a = 63 WHERE id = 1", 63, 39),
+            ("UPDATE t SET a = ((SELECT 1) = (VALUES (1, 2), (3, 4))), a = 64 WHERE id = 1", 64, 39),
+            ("UPDATE t SET a = (1 = (SELECT * FROM s)), a = 65 WHERE id = 1", 65, 39),
+            ("UPDATE t SET a = (1 = (VALUES (1, 2), (3, 4))), a = 66 WHERE id = 1", 66, 39),
+            ("UPDATE t SET a = (1 = (SELECT 1, 2 UNION SELECT * FROM s)), a = 67 WHERE id = 1", 67, 39),
+            ("UPDATE t SET a = ((SELECT * FROM s UNION SELECT 1, 2) = (SELECT * FROM s UNION SELECT 3, 4)), a = 68 WHERE id = 1", 68, 39),
+            ("UPDATE t SET a = (1 = (SELECT 1, 2) COLLATE BINARY), a = 69 WHERE id = 1", 69, 39),
+            ("UPDATE t SET a = (1 BETWEEN (SELECT 1, 2) COLLATE BINARY AND 3), a = 70 WHERE id = 1", 70, 39),
+            ("UPDATE t SET a = ((SELECT 1, 2) IS NULL), a = 71 WHERE id = 1", 71, 39),
+            ("UPDATE t SET a = ((SELECT 1, 2) IS (NULL)), a = 72 WHERE id = 1", 72, 39),
+            ("UPDATE t SET a = ((SELECT 1, 2) IS TRUE), a = 73 WHERE id = 1", 73, 39),
+            ("UPDATE t SET a = ((SELECT 1, 2) IS NOT FALSE), a = 74 WHERE id = 1", 74, 39),
+            ("UPDATE t SET a = ((SELECT 1, 2) IS TRUE COLLATE BINARY), a = 75 WHERE id = 1", 75, 39),
+            ("UPDATE t SET a = (EXISTS (SELECT 1, 2) = 1), a = 76 WHERE id = 1", 76, 39),
+            ("UPDATE t SET a = ((SELECT 1, 2) IN (1, 2)), a = 77 WHERE id = 1", 77, 39),
+            ("UPDATE t SET a = ((SELECT 1, 2) COLLATE BINARY IN (1)), a = 78 WHERE id = 1", 78, 39),
+            ("UPDATE t SET a = (1 IN ((SELECT 1, 2))), a = 79 WHERE id = 1", 79, 39),
+            ("UPDATE t SET a = ((1 = (SELECT 1, 2)) IN ()), a = 80 WHERE id = 1", 80, 39),
+            ("UPDATE t SET a = ((1, 1 = (SELECT 1, 2)) IN ()), a = 81 WHERE id = 1", 81, 39),
             // Live nested row-value and membership operands still execute, and partial overwrite keeps live slot.
             ("UPDATE t SET a = ((1, (SELECT 2)) = (SELECT 1, 2)) WHERE id = 1", 1, 39),
             ("UPDATE t SET a = ((SELECT 1) IN (SELECT 1)) WHERE id = 1", 1, 39),
@@ -229,7 +252,7 @@ test "UPDATE SET skips superseded subqueries and preserves SQLite 3.55.0 validat
             assert integer_cell(r.rows[0].vals[1])? == wb
         }
 
-        // Rowid alias superseding, multi-row correlated skip (resolved_write reuse), and FTS5.
+        // Rowid alias superseding, multi-row correlated skip, and FTS5.
         let _ = db.exec("UPDATE t SET (id, a) = (SELECT abs(-9223372036854775808), 5), rowid = 7, a = 8 WHERE id = 1")?
         let rr = db.query("SELECT id, a, b FROM t WHERE id = 7")?
         assert integer_cell(rr.rows[0].vals[0])? == 7
@@ -269,9 +292,62 @@ test "UPDATE SET skips superseded subqueries and preserves SQLite 3.55.0 validat
             "UPDATE t SET a = ((SELECT 1, 2) = (SELECT 1, 2, 3)), a = 9",
             "UPDATE t SET a = ((1, 2) = (SELECT * FROM s)), a = 9",
             "UPDATE t SET a = ((SELECT 1, 2, 3) BETWEEN (1, 2) AND (3, 4)), a = 9",
+            "UPDATE t SET a = ((SELECT 1, 2) = (VALUES (1, 2), (3, 4))), a = 9",
+            // Superseded .ScalarValue operands with mismatched unexpanded vector width fail.
+            "UPDATE t SET a = (1 = (SELECT 1, 2)), a = 9 WHERE id = 2",
+            "UPDATE t SET a = (1 = (SELECT 1, 2)), a = 9 WHERE 0",
+            "UPDATE t SET a = (a = (SELECT 1, 2)), a = 9 WHERE id = 2",
+            "UPDATE t SET a = ((SELECT 1, 2) = 1), a = 9 WHERE id = 2",
+            "UPDATE t SET a = (1 = ((SELECT 1, 2))), a = 9 WHERE id = 2",
+            "UPDATE t SET a = (1 != (SELECT 1, 2)), a = 9 WHERE id = 2",
+            "UPDATE t SET a = (1 < (SELECT 1, 2)), a = 9 WHERE id = 2",
+            "UPDATE t SET a = (NULL IS (SELECT 1, 2)), a = 9 WHERE id = 2",
+            "UPDATE t SET a = (NULL IS DISTINCT FROM (SELECT 1, 2)), a = 9 WHERE id = 2",
+            "UPDATE t SET a = (TRUE IS (SELECT 1, 2)), a = 9 WHERE id = 2",
+            "UPDATE t SET a = ((SELECT 1, 2) = TRUE), a = 9 WHERE id = 2",
+            "UPDATE t SET a = ((SELECT 1, 2) IS NULL COLLATE BINARY), a = 9 WHERE id = 2",
+            "UPDATE t SET a = (1 = (VALUES (1, 2))), a = 9 WHERE id = 2",
+            "UPDATE t SET a = (1 = (WITH c AS (SELECT 1) VALUES (1, 2), (3, 4))), a = 9 WHERE id = 2",
+            "UPDATE t SET a = (1 = (SELECT *, 1 FROM s)), a = 9 WHERE id = 2",
+            "UPDATE t SET a = ((SELECT 1) = (SELECT * FROM s UNION SELECT 1, 2)), a = 9 WHERE id = 2",
+            "UPDATE t SET a = ((SELECT * FROM s WHERE 1) = (SELECT * FROM s UNION SELECT 1, 2)), a = 9 WHERE id = 2",
+            "UPDATE t SET a = ((SELECT 1, 2) = ((SELECT 1, 2) COLLATE BINARY)), a = 9 WHERE id = 2",
+            "UPDATE t SET a = (1 BETWEEN (SELECT 1, 2) AND 3), a = 9 WHERE id = 2",
+            "UPDATE t SET a = ((SELECT 1, 2) BETWEEN 1 AND 3), a = 9 WHERE id = 2",
+            "UPDATE t SET a = (1 NOT BETWEEN 0 AND (SELECT 1, 2)), a = 9 WHERE id = 2",
+            "UPDATE t SET (a, b) = (1, 1 = (SELECT 1, 2)), b = 9 WHERE id = 2",
+            "UPDATE t SET a = (((SELECT 1, 2) = 1) IN (SELECT 1)), a = 9 WHERE id = 2",
         ] {
             assert (try db.exec(sql)) is .Err(.Sql { .. })
         }
+        // Superseded 1-element IN (...) with a non-scalar un-collated LHS fails closed.
+        for sql in [
+            "UPDATE t SET a = ((SELECT 1, 2) IN (1)), a = 9 WHERE id = 2",
+            "UPDATE t SET a = ((SELECT 1, 2) NOT IN (1)), a = 9 WHERE id = 2",
+            "UPDATE t SET a = ((SELECT 1, 2) IN (NULL)), a = 9 WHERE id = 2",
+            "UPDATE t SET a = ((SELECT 1, 2) IN (1 + 0)), a = 9 WHERE id = 2",
+            "UPDATE t SET a = ((SELECT 1, 2) IN (a)), a = 9 WHERE id = 2",
+            "UPDATE t SET a = ((SELECT 1, 2) IN (1) COLLATE BINARY), a = 9 WHERE id = 2",
+        ] {
+            assert (try db.exec(sql)) is .Err(.Unsupported)
+        }
+        match try db.prepare("UPDATE t SET a = ((SELECT 1, 2) IN (?)), a = 9 WHERE id = 2") {
+            .Ok(st) => {
+                checked_finish(move st, mut db)?
+                fail Error.Corrupt
+            }
+            .Err(e) => assert e is .Unsupported,
+        }
+        // A column named "true" shadows the TRUE literal, so IS true remains a comparison.
+        let _ = db.exec("CREATE TABLE tt(a INT, \"true\" INT); INSERT INTO tt VALUES (1, 1)")?
+        assert (try db.exec("UPDATE tt SET a = ((SELECT 1, 2) IS true), a = 9")) is .Err(.Sql { .. })
+        let _ = db.exec("UPDATE tt SET a = ((SELECT 1, 2) IS FALSE), a = 9")?
+        // Rejected updates leave existing rows unchanged.
+        let ru = db.query("SELECT a, b FROM t ORDER BY id")?
+        assert integer_cell(ru.rows[0].vals[0])? == 50
+        assert integer_cell(ru.rows[0].vals[1])? == 4
+        assert integer_cell(ru.rows[1].vals[0])? == 50
+        assert integer_cell(ru.rows[1].vals[1])? == 41
     }
 }
 
@@ -287,8 +363,28 @@ test "UPDATE SET rejects unquoted DDL_NAME_WORDS in target identifiers" {
             assert (try db.exec("UPDATE k SET (a, $w) = (1, 2)")) is .Err(.Sql { .. })
             assert (try db.exec("INSERT INTO k(id, a) VALUES (1, 0) ON CONFLICT(id) DO UPDATE SET $w = 2")) is .Err(.Sql { .. })
         }
-        // Trigger bodies already run check_trigger_command with .StoredRead.
-        assert (try db.exec("CREATE TRIGGER tr_kw AFTER INSERT ON k BEGIN UPDATE k SET (select, a) = (1, 2); END")) is .Err(.Sql { .. })
+        // Trigger bodies and sibling .Direct Parser.ident sites share the same check.
+        for sql in [
+            "CREATE TRIGGER tr_kw AFTER INSERT ON k BEGIN UPDATE k SET (select, a) = (1, 2); END",
+            "UPDATE k AS select SET a = 1",
+            "INSERT INTO k(select) VALUES (1)",
+            "INSERT INTO k AS where VALUES (2, 0, 0, 0)",
+            "SAVEPOINT select",
+            "RELEASE select",
+            "RELEASE SAVEPOINT select",
+            "ROLLBACK TO select",
+            "ROLLBACK TO SAVEPOINT select",
+        ] {
+            assert (try db.exec(sql)) is .Err(.Sql { .. })
+        }
+        for sql in [
+            "SELECT k.select FROM k",
+            "SELECT * FROM select",
+            "WITH select AS (SELECT 1) SELECT 1",
+            "SELECT 1 IN select",
+        ] {
+            assert (try db.query(sql)) is .Err(.Sql { .. })
+        }
 
         // Quoted reserved names and non-reserved keywords remain valid SET targets.
         let _ = db.exec("UPDATE k SET \"select\" = 3, key = 4 WHERE id = 1")?

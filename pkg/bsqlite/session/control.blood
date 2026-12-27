@@ -795,9 +795,13 @@ priv fn ctl_word_eq(b: [u8], start: u64, end: u64, upper_word: str) -> bool {
     true
 }
 
+/// Returns the trailing unquoted savepoint name, or `.None` to fall through to
+/// `parse_control` / `Parser.ident` (including for `DDL_NAME_WORDS`).
 @inline
-priv fn ctl_word_str(b: [u8], start: u64, end: u64) -> str {
-    std.text.from_utf8_slice(b[start..end]) ?? ""
+priv fn ctl_savepoint_name(b: [u8], start: u64, end: u64) -> Option<str> {
+    if start == end || !ctl_at_end(b, end) { return .None }
+    if ddl_word_in(b, Token { kind: TK_IDENT, off: start, len: end - start }, DDL_NAME_WORDS) { return .None }
+    .Some(std.text.from_utf8_slice(b[start..end]) ?? "")
 }
 
 priv fn parse_control_fast(b: [u8]) -> Option<Control> {
@@ -808,20 +812,18 @@ priv fn parse_control_fast(b: [u8]) -> Option<Control> {
         'S' => {
             if !ctl_word_eq(b, s0, e0, "SAVEPOINT") { return .None }
             let .Some((s1, e1)) = ctl_scan_word(b, e0) else { return .None }
-            if s1 == e1 || !ctl_at_end(b, e1) { return .None }
-            .Some(.Save(ctl_word_str(b, s1, e1)))
+            let .Some(name) = ctl_savepoint_name(b, s1, e1) else { return .None }
+            .Some(.Save(name))
         }
         'R' => {
             if ctl_word_eq(b, s0, e0, "RELEASE") {
                 let .Some((s1, e1)) = ctl_scan_word(b, e0) else { return .None }
-                if s1 == e1 { return .None }
-                if ctl_word_eq(b, s1, e1, "SAVEPOINT") {
-                    let .Some((s2, e2)) = ctl_scan_word(b, e1) else { return .None }
-                    if s2 == e2 || !ctl_at_end(b, e2) { return .None }
-                    return .Some(.Release(ctl_word_str(b, s2, e2)))
-                }
-                if !ctl_at_end(b, e1) { return .None }
-                return .Some(.Release(ctl_word_str(b, s1, e1)))
+                let (ns, ne) = if ctl_word_eq(b, s1, e1, "SAVEPOINT") {
+                    let .Some(pair) = ctl_scan_word(b, e1) else { return .None }
+                    pair
+                } else { (s1, e1) }
+                let .Some(name) = ctl_savepoint_name(b, ns, ne) else { return .None }
+                return .Some(.Release(name))
             }
             if !ctl_word_eq(b, s0, e0, "ROLLBACK") { return .None }
             let .Some((s1, e1)) = ctl_scan_word(b, e0) else { return .None }
@@ -832,15 +834,13 @@ priv fn parse_control_fast(b: [u8]) -> Option<Control> {
                 (s2, e2)
             } else { (s1, e1) }
             if !ctl_word_eq(b, ts, te, "TO") { return .None }
-            let .Some((ns, ne)) = ctl_scan_word(b, te) else { return .None }
-            if ns == ne { return .None }
-            if ctl_word_eq(b, ns, ne, "SAVEPOINT") {
-                let .Some((s3, e3)) = ctl_scan_word(b, ne) else { return .None }
-                if s3 == e3 || !ctl_at_end(b, e3) { return .None }
-                return .Some(.RollbackTo(ctl_word_str(b, s3, e3)))
-            }
-            if !ctl_at_end(b, ne) { return .None }
-            .Some(.RollbackTo(ctl_word_str(b, ns, ne)))
+            let .Some((s2, e2)) = ctl_scan_word(b, te) else { return .None }
+            let (ns, ne) = if ctl_word_eq(b, s2, e2, "SAVEPOINT") {
+                let .Some(pair) = ctl_scan_word(b, e2) else { return .None }
+                pair
+            } else { (s2, e2) }
+            let .Some(name) = ctl_savepoint_name(b, ns, ne) else { return .None }
+            .Some(.RollbackTo(name))
         }
         'B' => {
             if !ctl_word_eq(b, s0, e0, "BEGIN") { return .None }
