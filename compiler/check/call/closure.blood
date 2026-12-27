@@ -516,13 +516,6 @@ priv fn call_closure_run_in(
         elab_defer_coerce(mut s, n, settled_ret, .View, .Plain, r.expr)?
     } else { n }
     let val = v_end_body(env, mut s, id, ret_n, settled_ret, r.expr)?
-    // `check_scoped_expr` restores enclosing `raises`; count a forwarded inline-block failure in
-    // the caller only when `v_end_body` emitted a reachable fail stub (skipped for `Unused`).
-    if (mode is .Once | .Loop) && !s.b.is_dead() {
-        if s.bodies[id.to_u64()].kind is BodyKind.Inline { stubs, .. } && stubs.len() != 0 {
-            note_frame_raise(mut s)
-        }
-    }
     match move pre_slots {
         Option.Some(ps) => {
             if slots.len() != 0 {

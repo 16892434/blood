@@ -101,30 +101,51 @@ priv fn cfg_term_matches_exit(term: blood.cfg.Term, want: CfgExitWant) -> bool {
     }
 }
 
-/// Whether any block reachable from `seeds` within `first_block..` reaches a block in `targets` or
-/// a terminator matching `want`. Under `Any`, `block_calls` leave chains and `DeferExpansion.outer`
-/// are followed and edges outside `first_block..b.blocks.len()` count as exits; under all other
-/// modes, those splice-only leave chains are skipped (`SuccEdges.Direct`) and out-of-range edges
-/// are ignored after checking `targets` (so an enclosing `ret_scope` join still hits).
+/// Whether any block reachable from `seeds` within `first_block..` reaches a block in `targets`, a
+/// terminator matching `want`, or (under `Raise`/`ReturnOrRaise`) a surviving unsettled failure in
+/// `b.pending_raises` leaving the current handler stack. Under `Any`, `SuccEdges.All` is followed
+/// and edges outside `first_block..b.blocks.len()` count as exits. Under all other modes,
+/// `SuccEdges.Direct` is used; edges before `first_block` are checked against `targets` and, when
+/// seeking a raise, followed only through shared unwind pads (`is_unwind_pad`) and their cleanup
+/// continuations so reused pads reach `Term.Raise` while diverging cleanups stay rejected.
 priv fn cfg_reaches_exit(b: CfgBuilder, seeds: Vec<blood.cfg.BlockId>, first_block: u64, targets: Vec<blood.cfg.BlockId>, want: CfgExitWant) -> bool {
     let n_blocks = b.blocks.len()
     let first = if first_block < n_blocks { first_block } else { n_blocks }
     let edges: SuccEdges = if want is .Any { .All } else { .Direct }
+    let wants_raise = want is .Raise | .ReturnOrRaise
+    let target_set: Set<u64> = Set.new()
+    for t in targets { let _ = target_set.insert(blood.Ordinal.index(t)) }
+    let outer_open: Set<u32> = Set.new()
+    if wants_raise && b.pending_raises.len() != 0 {
+        for h in b.handlers {
+            if h.open is .Some(id) { let _ = outer_open.insert(id) }
+        }
+    }
     let seen: Vec<bool> = Vec.filled(n_blocks - first, false)
-    let work: Vec<blood.cfg.BlockId> = seeds.clone()
+    let pad_seen: Set<u64> = Set.new()
+    let work: Vec<(blood.cfg.BlockId, bool)> = [(sd, false) for sd in seeds]
     loop {
-        let to = work.pop() ?? break
-        if targets.contains(to) { return true }
+        let (to, in_pad) = work.pop() ?? break
         let ti = blood.Ordinal.index(to)
-        if ti >= n_blocks || ti < first_block {
+        if target_set.len() != 0 && target_set.contains(ti) { return true }
+        if ti >= n_blocks {
             if want is .Any { return true }
+            continue
+        }
+        if ti < first_block {
+            if want is .Any { return true }
+            if wants_raise && (in_pad || is_unwind_pad(b, to)) && pad_seen.insert(ti) {
+                if b.blocks[ti].term is blood.cfg.Term.Raise { return true }
+                for nxt in emit_successors_in(b, ti, .Direct) { work.push((nxt, true)) }
+            }
             continue
         }
         let si = ti - first
         if seen[si] { continue }
         seen[si] = true
         if cfg_term_matches_exit(b.blocks[ti].term, want) { return true }
-        work.append_move(b.successors_in(ti, edges))
+        if wants_raise && emit_pending_raise_exits(b, ti, outer_open) { return true }
+        for nxt in emit_successors_in(b, ti, edges) { work.push((nxt, false)) }
     }
     false
 }

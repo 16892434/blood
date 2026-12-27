@@ -444,6 +444,10 @@ priv fn elab_finish_dot_in(env: Env, mut s: State, mut pd: PendingDot, chosen: u
             let ret_cty = import_inst(env, mut s, t.sig.types, t.path, ret, args_subst(args_cty), pd.at)?
             elab_unify_cty(env, mut s, pd.result_cty, ret_cty, Rel.Read, ExpectOrigin.Slot { site: pd.at }, blood.Code.TypeMismatch)?
             let body = s.cur
+            if !s.b.is_dead() && !v_any_dead_arg(s, checked) {
+                let call_bb = s.b.open()
+                v_note_pending_call_exits(env, mut s, call_bb, checked, raised)
+            }
             let gap = v_suspend(env, mut s, move fill)?
             let intr = intrinsic.clone()
             s.elab.calls.push(PendingCall { node: pd.node, req, target: t, args_cty, checked, ret, raised, intrinsic: intr, at: pd.at, gap, body, blocked: std.mem.take(mut s.elab.blocked), suppress_patches: pd.suppress_patches || s.elab.suppress_patches > 0 })

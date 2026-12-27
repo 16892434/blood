@@ -267,6 +267,9 @@ pub fn v_end_body(env: Env, mut s: State, id: u32, n: u32, ret: blood.TyId, orig
         // The literal's Op.Closure fills its gap only as the bodies close: until then the gap
         // reaches the stubs, so a defer action holding the literal raises what they raise.
         for st in stubs { s.b.epoch += 1; s.b.gap_stubs.push((entry_bb, st.to)) }
+        if stubs.len() != 0 || exits.unknown_raise {
+            let _ = s.b.inline_lit_stubs.insert(blood.Ordinal.index(dst_temp), ([st.to for st in stubs], exits.unknown_raise))
+        }
         s.bodies[bi_id].kind = BodyKind.Inline { stubs, use_kind }
     }
     v_temp(mut s, dst_temp, body_ty, origin)
@@ -699,13 +702,20 @@ pub fn v_retype_temp(mut s: State, body: u32, temp: blood.cfg.TempId, t: blood.T
 
 /// What a finished body leaves by besides its own end: each Nonlocal kind (with its value's type)
 /// and each row it raises (with the error's type).
-pub struct VExits { kinds: Vec<(blood.cfg.NonlocalKind, Option<blood.TyId>)> = [], raises: Vec<(u64, blood.TyId)> = [], fails: Vec<blood.SlotPath> = [] }
+pub struct VExits {
+    kinds: Vec<(blood.cfg.NonlocalKind, Option<blood.TyId>)> = []
+    raises: Vec<(u64, blood.TyId)> = []
+    fails: Vec<blood.SlotPath> = []
+    priv pending_fails: Vec<blood.SlotPath> = []
+    priv unknown_raise: bool = false
+}
 
 pub fn v_exits(b: CfgBuilder) -> VExits {
     let out = VExits { fails: b.g.header.fails.clone() }
     if b.blocks.len() == 0 { return out }
-    for bb in b.reach_from(b.g.entry) {
-        let blk = b.blocks[blood.Ordinal.index(bb)]
+    for bb in emit_reach_from_in(b, b.g.entry, .Direct) {
+        let bi = blood.Ordinal.index(bb)
+        let blk = b.blocks[bi]
         match blk.term {
             blood.cfg.Term.Nonlocal { kind, value } => {
                 let seen = for k in out.kinds { if k.0 == kind { break true } } else { false }
@@ -717,6 +727,20 @@ pub fn v_exits(b: CfgBuilder) -> VExits {
                 if !seen { out.raises.push((r, b.g.temp_ty(value))) }
             }
             _ => ()
+        }
+        if b.pending_raises.len() != 0 && b.pending_raises.get_view(bi) is .Some(prs) {
+            let is_open = blk.term is blood.cfg.Term.Open
+            for pr in prs {
+                if pr.open_only && !is_open { continue }
+                if pr.dest is .Body { error } {
+                    match error {
+                        .Some(e) if !blood.SlotPath.is_forward_marker(e) => {
+                            if !out.pending_fails.contains(e) { out.pending_fails.push(e.clone()) }
+                        }
+                        _ => out.unknown_raise = true
+                    }
+                }
+            }
         }
     }
     out
@@ -740,6 +764,12 @@ priv fn v_body_stubs_inner(env: Env, mut s: State, exits: VExits, origin: std.me
         // which a block literal never raises.
         if row == 0 || row > exits.fails.len() { fail missing(site(origin), blood.Construct.Malformed) }
         stubs.push(s.b.fail_stub(env.sigs, exits.fails[row - 1], t)?)
+    }
+    for e in exits.pending_fails {
+        if stubs.any(|st| st.error is .Some(se) && infer_same_nominal(env.sigs, se, e)) { continue }
+        let unit_ty = ty(mut s, blood.TyNode.Unit, site(origin))?
+        let et = v_error_ty(env, mut s, e, unit_ty, origin)?
+        stubs.push(s.b.fail_stub(env.sigs, e, et)?)
     }
     stubs
 }
