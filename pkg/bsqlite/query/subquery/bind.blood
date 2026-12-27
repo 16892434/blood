@@ -231,22 +231,35 @@ priv fn enclosing_sub_target(q: Query, target: ExprId) -> ExprId {
 @derive(Copy, Eq)
 priv enum EmptyInScope { Any, Folded }
 
-/// True when `target` sits inside an empty `IN ()`; `.Folded` requires an
-/// enclosing empty `IN ()` without `EP_HasFunc` (the ones SQLite 3.55.0 folds).
+/// True when `target` sits inside an empty `IN ()`; `.Folded` checks each
+/// enclosing subquery-operand level for a folded empty `IN ()` (no `EP_HasFunc`)
+/// or a `.LitZero` `AND` node (matching SQLite 3.55.0's parse-time folding).
 priv fn sub_in_empty_row_in(q: Query, target: ExprId, scope: EmptyInScope) -> bool {
-    let root: ExprId = enclosing_sub_target(q, target)
-    for i in 0..q.exprs.len() {
-        let node = q.exprs[i]
-        let hit: bool = if node.kind is .InList(x) && x.count == 0 {
-            expr_reaches(q, x.operand, root, 0)
-        } else if node.kind is .SetTest(st) && st.kind is .RowListIn(_, 0) {
-            if set_test_children(q, st) is .Some((base, n, _)) {
-                for k in 0..n {
-                    if expr_reaches(q, q.args[base + k], root, 0) { break true }
+    let cur: ExprId = if scope is .Any { enclosing_sub_target(q, target) } else { target }
+    let steps: u64 = 0
+    loop {
+        for i in 0..q.exprs.len() {
+            let node = q.exprs[i]
+            if scope is .Folded && node.kind is .And(_, _) &&
+                expr_reaches(q, expr_id(i), cur, 0) &&
+                expr_eval_class(q, expr_id(i), true, false, 0) is .LitZero {
+                return true
+            }
+            let hit: bool = if node.kind is .InList(x) && x.count == 0 {
+                expr_reaches(q, x.operand, cur, 0)
+            } else if node.kind is .SetTest(st) && st.kind is .RowListIn(_, 0) {
+                if set_test_children(q, st) is .Some((base, n, _)) {
+                    for k in 0..n {
+                        if expr_reaches(q, q.args[base + k], cur, 0) { break true }
+                    } else { false }
                 } else { false }
             } else { false }
-        } else { false }
-        if hit && (scope is .Any || !empty_in_has_ep_func(q, expr_id(i))) { return true }
+            if hit && (scope is .Any || !empty_in_has_ep_func(q, expr_id(i))) { return true }
+        }
+        if scope is .Any || steps >= q.subqueries.len() { break }
+        let .Some((nt, _)) = enclosing_sub_step(q, cur) else { break }
+        cur = nt
+        steps += 1
     }
     false
 }
@@ -1296,6 +1309,7 @@ priv fn expr_has_col_ref(q: Query, e: ExprId, depth: u32) -> bool {
         .Col(_) | .Rowid | .Agg(_) | .Win(_) => true,
         .Lit(_) | .Truth(_) | .Star | .CmpCol(_) | .Name(_) | .Extension(_) => false,
         .Call(c) if scalar_is_nonconst(c.func) => true,
+        .And(_, _) if expr_eval_class(q, e, true, false, depth) is .LitZero => false,
         .Bin(x) if x.op == CMP_IS || x.op == CMP_IS_NOT => true,
         .InList(x) if x.count == 0 => expr_has_ep_func(q, x.operand, 0) && expr_has_col_ref(q, x.operand, depth + 1),
         .SetTest(x) => {

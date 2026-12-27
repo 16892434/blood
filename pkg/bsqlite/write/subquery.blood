@@ -425,7 +425,7 @@ priv fn child_dml_raw_width(child: Query, uses: [SlotUse]) -> (u64, bool) fails 
 }
 
 /// Unexpanded vector width of a superseded, un-collated `.ScalarValue` subquery
-/// operand (outside empty `IN ()`), or `1` for any other operand.
+/// operand (outside folded empty `IN ()` and `.LitZero` `AND`), or `1` otherwise.
 priv fn dead_scalar_raw_width(
     q: Query, e: ExprId, in_filter: [bool], in_write: [bool], raw_widths: [u64],
 ) -> u64 {

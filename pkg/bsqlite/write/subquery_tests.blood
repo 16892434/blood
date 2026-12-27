@@ -240,6 +240,11 @@ test "UPDATE SET skips superseded subqueries and preserves SQLite 3.55.0 validat
             ("UPDATE t SET a = ((1 = (SELECT 1, 2)) IN ()), a = 80 WHERE id = 1", 80, 39),
             ("UPDATE t SET a = ((1, 1 = (SELECT 1, 2)) IN ()), a = 81 WHERE id = 1", 81, 39),
             ("UPDATE t SET a = ((abs(1) + ((1 = (SELECT 1, 2)) IN ())) IN ()), a = 82 WHERE id = 1", 82, 39),
+            ("UPDATE t SET a = ((abs(1), 0 AND (1 = (SELECT 1, 2))) IN ()), a = 91 WHERE id = 1", 91, 39),
+            ("UPDATE t SET a = ((abs(1), (0 AND (1 = (SELECT 1, 2))) IN (SELECT 1)) IN ()), a = 92 WHERE id = 1", 92, 39),
+            ("UPDATE t SET a = (0 AND (1 = (SELECT 1, 2))), a = 93 WHERE id = 1", 93, 39),
+            ("UPDATE t SET a = (1 = (VALUES (1, 2), ((abs(1), 0 AND (1 IS 1)) IN (), 4))), a = 94 WHERE id = 1", 94, 39),
+            ("UPDATE t SET a = (1 = (VALUES (1, 2), (0 AND t.a, 4))), a = 95 WHERE id = 1", 95, 39),
             ("UPDATE t SET a = ((((1, 2) IN ((1, abs(1)))) + (1 = (SELECT 1, 2))) IN ()), a = 83 WHERE id = 1", 83, 39),
             ("UPDATE t SET a = (1 = (VALUES (1, 2), (abs(1) IN (), 4))), a = 84 WHERE id = 1", 84, 39),
             ("UPDATE t SET a = (1 = (VALUES (1, 2), (t.a IN (), 4))), a = 85 WHERE id = 1", 85, 39),
@@ -330,6 +335,12 @@ test "UPDATE SET skips superseded subqueries and preserves SQLite 3.55.0 validat
             // Unfolded empty IN () (EP_HasFunc) still validates superseded comparisons.
             "UPDATE t SET a = ((abs(1) + (1 = (SELECT 1, 2))) IN ()), a = 9 WHERE id = 2",
             "UPDATE t SET a = ((abs(1), 1 = (SELECT 1, 2)) IN ()), a = 9 WHERE id = 2",
+            "UPDATE t SET a = ((abs(1), 0 AND (abs(1) + (1 = (SELECT 1, 2)))) IN ()), a = 9 WHERE id = 2",
+            "UPDATE t SET a = ((abs(1), FALSE AND (1 = (SELECT 1, 2))) IN ()), a = 9 WHERE id = 2",
+            "UPDATE t SET a = (NULL AND (1 = (SELECT 1, 2))), a = 9 WHERE id = 2",
+            "UPDATE t SET a = (1 OR (1 = (SELECT 1, 2))), a = 9 WHERE id = 2",
+            "UPDATE t SET a = (1 = (VALUES (1, 2), ((abs(1), 0 AND random()) IN (), 4))), a = 9 WHERE id = 2",
+            "UPDATE t SET a = (1 = (VALUES (1, 2), (-0 AND (1 IS 1), 4))), a = 9 WHERE id = 2",
             // Non-constant calls and unfolded empty IN () prevent VALUES run merging (raw width stays 2).
             "UPDATE t SET a = ((SELECT 1) = (VALUES (1, 2), (3, random()))), a = 9 WHERE id = 2",
             "UPDATE t SET a = (1 = (VALUES (1, 2), (3, random()))), a = 9 WHERE id = 2",
@@ -373,8 +384,17 @@ test "UPDATE SET skips superseded subqueries and preserves SQLite 3.55.0 validat
         let rtt = db.query("SELECT a FROM tt")?
         assert integer_cell(rtt.rows[0].vals[0])? == 1
         let _ = db.exec("UPDATE tt SET a = ((SELECT 1, 2) IS FALSE), a = 9")?
-        let rvi = db.query("SELECT (1, 0) IN (VALUES ('01', 0), (random(), 0), (CAST(2 AS INT), 0))")?
-        assert integer_cell(rvi.rows[0].vals[0])? == 1
+        for (sql, want) in [
+            ("SELECT (1, 0) IN (VALUES ('01', 0), (random(), 0), (CAST(2 AS INT), 0))", 1i64),
+            ("SELECT (1, 0) IN (VALUES ('01', 0), ((abs(1), 0 AND (1 IS 1)) IN (), 0), (CAST(2 AS INT), 0))", 0i64),
+            ("SELECT (1, 0) IN (VALUES ('01', 0), ((abs(1), 0 AND (SELECT 1)) IN (), 0), (CAST(2 AS INT), 0))", 0i64),
+            ("SELECT (1, 0) IN (VALUES ('01', 0), ((abs(1), 0 AND random()) IN (), 0), (CAST(2 AS INT), 0))", 1i64),
+            ("SELECT (1, 0) IN (VALUES ('01', 0), ((abs(1), 1 OR (1 IS 1)) IN (), 0), (CAST(2 AS INT), 0))", 1i64),
+            ("SELECT (1, 0) IN (VALUES ('01', 0), (0 AND (1 IS 1), 0), (CAST(2 AS INT), 0))", 0i64),
+        ] {
+            let rvi = db.query(sql)?
+            assert integer_cell(rvi.rows[0].vals[0])? == want
+        }
         // Rejected updates leave existing rows unchanged.
         let ru = db.query("SELECT a, b FROM t ORDER BY id")?
         assert integer_cell(ru.rows[0].vals[0])? == 50
