@@ -605,6 +605,64 @@ test "rewrite bytes-to-vec fails closed atomically with exact offsets and compos
         let r20_ok = run_bytes_to_vec_pass(mut disk, ws20, db, .Commit, ["app/api"], .Compact)
         assert r20_ok.code == 0 && std.sys.Fs.read_text("$ws20/app/api/lib.blood")?.contains("Vec<u8>")
 
+        // 12b. Unselected `Bytes`/`Writer` trait `impl`s cannot silently flip under `--in` (outside,
+        //      edited/unedited selected, composite, bounded-generic forwarding, distinct same-named
+        //      trait, implicit `std.Eq` via `==`, `Writer`, and non-allowlisted `.Std` `impl`);
+        //      unrelated callers and equivalent `.Std` `std.Default` stay allowed.
+        let ws22 = "${tmp.path}/ws22"
+        write_synthetic_bytes_std(ws22)
+        b2b_put(ws22, "std/traits.blood", """
+            namespace std
+            pub trait Eq { fn eq(a: Self, b: Self) -> bool }
+            pub trait Default { fn default() -> Self }
+            impl Default for std.bytes.Bytes { fn default() -> Self { std.bytes.Bytes.new() } }
+            impl<T> Default for std.Vec<T> { fn default() -> Self { std.Vec.new<T>() } }
+            pub trait Custom { fn code(x: Self) -> u64 }
+            impl Custom for std.bytes.Bytes { fn code(x: Self) -> u64 { let _ = x; 1 } }
+            impl Custom for std.Vec<u8> { fn code(x: Self) -> u64 { let _ = x; 2 } }
+            """)
+        let tag_impls = "namespace app\npub trait Tag { fn mark(x: Self) -> u64 }\nimpl Tag for std.bytes.Bytes { fn mark(x: Self) -> u64 { let _ = x; 1 } }\nimpl Tag for Vec<u8> { fn mark(x: Self) -> u64 { let _ = x; 2 } }\n"
+        let api_w = "namespace app\npub fn mk_w() -> std.bytes.Writer { std.bytes.Writer.new() }\n"
+        let ws22_cases: [(str, str, str, str); 7] = [
+            (api15.clone(), "${tag_impls}pub fn read() -> u64 { app.mk().mark() }\n", "app/other/use.blood:5:", "app.Tag"),
+            (api15.clone(), "namespace app\npub trait WrapT { fn id(x: Self) -> u64 }\nimpl WrapT for Option<std.bytes.Bytes> { fn id(x: Self) -> u64 { let _ = x; 1 } }\nimpl WrapT for Option<Vec<u8>> { fn id(x: Self) -> u64 { let _ = x; 2 } }\npub fn read() -> u64 { Option.Some(app.mk()).id() }\n", "app/other/use.blood:5:", "app.WrapT"),
+            (api15.clone(), "${tag_impls}pub struct Wrap<T> { pub x: T }\npub trait Other { fn go(x: Self) -> u64 }\nimpl<T: Tag> Other for Wrap<T> { fn go(x: Self) -> u64 { Tag.mark(x.x) } }\npub fn read() -> u64 { (Wrap { x: app.mk() }).go() }\n", "app/other/use.blood:8:", "app.Tag"),
+            (api15.clone(), "namespace app\npub trait TagA { fn mark(x: Self) -> u64 }\npub trait TagB { fn mark(x: Self) -> u64 }\nimpl TagA for std.bytes.Bytes { fn mark(x: Self) -> u64 { let _ = x; 1 } }\nimpl TagB for Vec<u8> { fn mark(x: Self) -> u64 { let _ = x; 2 } }\npub fn read() -> u64 { app.mk().mark() }\n", "app/other/use.blood:6:", "app.TagA"),
+            (api15.clone(), "namespace app\npub struct Box1<T> { pub x: T }\nimpl std.Eq for Box1<std.bytes.Bytes> { fn eq(a: Self, b: Self) -> bool { let _ = a; let _ = b; true } }\nimpl std.Eq for Box1<Vec<u8>> { fn eq(a: Self, b: Self) -> bool { let _ = a; let _ = b; false } }\npub fn same() -> bool { Box1 { x: app.mk() } == Box1 { x: app.mk() } }\n", "app/other/use.blood:5:", "std.Eq"),
+            (api15.clone(), "namespace app\npub fn read() -> u64 { app.mk().code() }\n", "app/other/use.blood:2:", "std.Custom"),
+            (api_w, "namespace app\npub trait WTag { fn mark(x: Self) -> u64 }\nimpl WTag for std.bytes.Writer { fn mark(x: Self) -> u64 { let _ = x; 1 } }\nimpl WTag for Vec<u8> { fn mark(x: Self) -> u64 { let _ = x; 2 } }\npub fn read() -> u64 { app.mk_w().mark() }\n", "app/other/use.blood:5:", "app.WTag"),
+        ]
+        for (api_src, use_src, want_loc, want_sym) in ws22_cases {
+            b2b_put(ws22, "app/api/lib.blood", api_src)
+            b2b_put(ws22, "app/other/use.blood", use_src)
+            let r22 = run_bytes_to_vec_pass(mut disk, ws22, db, .Commit, ["app/api"], .Compact)
+            if !(r22.code == 1 && r22.text.contains(want_loc) && r22.text.contains(want_sym) && r22.text.contains("uses an unselected")) {
+                assert "ws22 ($want_sym) code=${r22.code}: ${r22.text}" == ""
+            }
+            assert std.sys.Fs.read_text("$ws22/app/api/lib.blood")? == api_src
+        }
+        let sel_src = "namespace app\npub fn read() -> u64 { let b = std.bytes.Bytes.new(); b.mark() }\n"
+        let sel_off = sel_src.find_sub_in(0, sel_src.len(), "b.mark()") ?? 0
+        b2b_put(ws22, "app/api/lib.blood", sel_src)
+        b2b_put(ws22, "app/other/use.blood", tag_impls)
+        let r22_sel = run_bytes_to_vec_pass(mut disk, ws22, db, .Commit, ["app/api"], .Compact)
+        if !(r22_sel.code == 1 && r22_sel.text.contains("app/api/lib.blood:2:") && r22_sel.text.contains("(offset $sel_off)") && r22_sel.text.contains("uses an unselected")) {
+            assert "ws22_sel want=$sel_off code=${r22_sel.code}: ${r22_sel.text}" == ""
+        }
+        assert std.sys.Fs.read_text("$ws22/app/api/lib.blood")? == sel_src
+        b2b_put(ws22, "app/api/lib.blood", api15)
+        b2b_put(ws22, "app/api/call.blood", "namespace app\npub fn read() -> u64 { app.mk().mark() }\n")
+        let r22_sib = run_bytes_to_vec_pass(mut disk, ws22, db, .Commit, ["app/api"], .Compact)
+        assert r22_sib.code == 1 && r22_sib.text.contains("app/api/call.blood:2:") && r22_sib.text.contains("uses an unselected")
+        assert std.sys.Fs.read_text("$ws22/app/api/lib.blood")? == api15
+        b2b_put(ws22, "app/api/call.blood", "namespace app\n")
+        b2b_put(ws22, "app/api/lib.blood", "namespace app\npub fn mk() -> std.bytes.Bytes { std.Default.default() }\n")
+        b2b_put(ws22, "app/other/use.blood", "${tag_impls}pub fn keep() -> u64 { std.bytes.Bytes.new().mark() }\n")
+        let r22_ok = run_bytes_to_vec_pass(mut disk, ws22, db, .Commit, ["app/api"], .Compact)
+        if r22_ok.code != 0 { assert "ws22_ok code=${r22_ok.code}: ${r22_ok.text}" == "" }
+        assert std.sys.Fs.read_text("$ws22/app/api/lib.blood")?.contains("-> Vec<u8>")
+        assert workspace_issues(mut disk, ws22, db) == ""
+
         // 13. Already-failing callers outside `--in` cannot hide a new boundary mismatch (whether
         //     the baseline error comes after or before the call); body-only edits stay allowed.
         let ws21 = "${tmp.path}/ws21"
