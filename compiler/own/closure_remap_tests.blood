@@ -166,3 +166,19 @@ priv fn run(body: () -> u64) -> u64 { body() }
     let lifted_bad = compile_probe_expanded("${hdr}pub fn probe(mut src: [u64], f: () -> u64) -> u64 { let pad: u64 = 7; run() { src[0] = 0; let s = S { a: pad, xs: src }; spl(src) { let _ = f(); s.xs[0] = 2 } } }", ".probe")?
     assert lifted_bad.verdict == "call_aliases"
 }
+
+test "spliced inline block calling a captured callable twice on generic mut T does not alias" {
+    let hdr = "namespace p;\n@inline\nfn with_in<T>(mut t: T, body: |mut T| -> ()) { body(mut t) }\n"
+    let loop_twice = compile_probe_expanded("${hdr}pub fn twice<T>(mut t: T, cell: |mut T| -> ()) { for _ in 0u64..2u64 { with_in(mut t) { mut t => { cell(mut t); cell(mut t) } } } }", ".twice")?
+    let two_cbs = compile_probe_expanded("${hdr}pub fn twice<T>(mut t: T, a: |mut T| -> (), b: |mut T| -> ()) { for _ in 0u64..2u64 { with_in(mut t) { mut t => { a(mut t); b(mut t) } } } }", ".twice")?
+    let prior_call = compile_probe_expanded("${hdr}pub fn twice<T>(mut t: T, cell: |mut T| -> ()) { cell(mut t); with_in(mut t) { mut t => { cell(mut t); cell(mut t) } } }", ".twice")?
+    let nested = compile_probe_expanded("${hdr}pub fn twice<T>(mut t: T, cell: |mut T| -> ()) { for _ in 0u64..2u64 { with_in(mut t) { mut t => with_in(mut t) { mut t => { cell(mut t); cell(mut t) } } } } }", ".twice")?
+    let fn_ptr = compile_probe_expanded("${hdr}pub fn twice<T>(mut t: T, cell: fn(mut T) -> ()) { for _ in 0u64..2u64 { with_in(mut t) { mut t => { cell(mut t); cell(mut t) } } } }", ".twice")?
+    let slice_bad = compile_probe_expanded("${hdr}pub fn bad(mut src: [u64]) { let s = src; with_in(mut src) { mut _t => { let u = s; u[0] = 1u64 } } }", ".bad")?
+    assert loop_twice.verdict == "accepted"
+    assert two_cbs.verdict == "accepted"
+    assert prior_call.verdict == "accepted"
+    assert nested.verdict == "accepted"
+    assert fn_ptr.verdict == "accepted"
+    assert slice_bad.verdict == "call_aliases"
+}
