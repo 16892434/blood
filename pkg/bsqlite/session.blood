@@ -482,12 +482,18 @@ priv fn assignments(
 ) fails { Error } {
     p.expect("SET")?
     loop {
+        let lhs_start = p.pos
         let cols: Vec<str> = if p.punct('(') {
             ident_list(mut p)?
         } else {
             let column = p.ident()?
             if p.punct('.') { fail Error.Sql { at: p.peek().off } }
             [move column]
+        }
+        // Reject unquoted reserved words in .Direct mode (quoted tokens are skipped by ddl_word_in).
+        for ti in lhs_start..p.pos {
+            let tok = p.toks[ti]
+            if ddl_word_in(p.b, tok, DDL_NAME_WORDS) { fail Error.Sql { at: tok.off } }
         }
         let lhs: Vec<Target> = []
         for column in cols {

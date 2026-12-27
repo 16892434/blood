@@ -4,6 +4,9 @@ namespace bsqlite
 // mutates. Uncorrelated children are evaluated once on first use; correlated
 // children bind outer columns with their declared affinity and collation.
 
+@derive(Copy)
+priv enum WriteUse { Unknown, Dead, Live }
+
 priv struct SubCacheEntry {
     priv cached: bool,
     priv correlated: bool,
@@ -26,6 +29,7 @@ priv struct SubCacheEntry {
     priv meta_ready: bool = false,
     priv is_empty_in: bool = false,
     priv can_defer: bool = false,
+    priv write_use: WriteUse = .Unknown,
 }
 
 priv fn empty_sub_entry() -> SubCacheEntry {
@@ -331,42 +335,47 @@ priv fn expr_reaches(q: Query, e: ExprId, target: ExprId, depth: u32) -> bool {
 }
 
 priv fn filter_mask(q: Query) -> Vec<bool> {
-    let mask: Vec<bool> = []
+    let mask: Vec<bool> = Vec.with_capacity(q.subqueries.len())
     for sub in q.subqueries {
         let hit: bool = match q.filter {
-            .Some(e) => expr_reaches(q, e, sub.target, 0),
+            .Some(e) => expr_reaches(q, e, enclosing_sub_target(q, sub.target), 0),
             .None => false,
         }
         mask.push(hit)
     }
-    let progress = true
-    while progress {
-        progress = false
-        for i in 0..q.subqueries.len() {
-            if !mask[i] { continue }
-            if q.subqueries[i].row_pair == 2 {
-                if find_sub_by_target(q, ExprId { raw: q.subqueries[i].row_first }) is .Some(j) && !mask[j] {
-                    mask[j] = true
-                    progress = true
+    mask
+}
+
+priv fn cols_reach(q: Query, target: ExprId) -> bool {
+    for col in q.cols {
+        if expr_reaches(q, col.expr, target, 0) { return true }
+    }
+    false
+}
+
+/// True for each subquery still reachable from a surviving `SET` RHS in
+/// `q.cols`. `ROW_OP_ASSIGN` writes into its `q.args[row_first..+row_count]`
+/// placeholder slots rather than `sub.target`, so it stays live while any slot
+/// survives rightmost-wins deduplication.
+priv fn write_mask(q: Query) -> Vec<bool> {
+    let mask: Vec<bool> = Vec.with_capacity(q.subqueries.len())
+    for sub in q.subqueries {
+        let hit = if sub.row_op == ROW_OP_ASSIGN {
+            let base = sub.row_first.to_u64()
+            let k = sub.row_count.to_u64()
+            if !expr_args_in_bounds(q.args.len(), base, k) {
+                true
+            } else {
+                let any = false
+                for j in 0..k {
+                    if cols_reach(q, q.args[base + j]) { any = true; break }
                 }
+                any
             }
-            let .Membership(operand, _) = q.subqueries[i].kind else { continue }
-            let rn: u64 = sub_arg_count(q.subqueries[i])
-            let rbase: u64 = q.subqueries[i].row_first.to_u64()
-            for j in 0..q.subqueries.len() {
-                if mask[j] { continue }
-                let hit: bool = expr_reaches(q, operand, q.subqueries[j].target, 0)
-                if !hit {
-                    for k in 0..rn {
-                        if expr_reaches(q, q.args[rbase + k], q.subqueries[j].target, 0) { hit = true; break }
-                    }
-                }
-                if hit {
-                    mask[j] = true
-                    progress = true
-                }
-            }
+        } else {
+            cols_reach(q, enclosing_sub_target(q, sub.target))
         }
+        mask.push(hit)
     }
     mask
 }
@@ -426,9 +435,13 @@ priv fn validate_deferred_query(mut p: Pager, cat: Catalog, t: Table, alias: Opt
     let flags: Vec<bool> = []
     let widths: Vec<u64> = []
     let raw_widths: Vec<u64> = []
+    let in_filter = filter_mask(q)
+    let in_write = write_mask(q)
     let has_empty_in_sub: bool = false
-    for sub in q.subqueries {
-        if sub.row_count < 2 && sub.row_pair == 0 && sub_only_in_empty_row_in(q, sub.target) {
+    for i in 0..q.subqueries.len() {
+        let sub = q.subqueries[i]
+        let live = in_filter[i] || in_write[i]
+        if live && sub.row_count < 2 && sub.row_pair == 0 && sub_only_in_empty_row_in(q, sub.target) {
             has_empty_in_sub = true
         }
         let child: Query = parse_deferred_child(sub)?
@@ -444,32 +457,41 @@ priv fn validate_deferred_query(mut p: Pager, cat: Catalog, t: Table, alias: Opt
         let sink = Output.memory()
         let out = run_query(mut p, mut child, cat.schema, mut env, Run { destination: .Typed }, mut rel, mut sink)?
         let raw_w: u64 = if check_val_tail && (rel.values_shape is .SingleRun | .MultiArmTailRun) { 1 } else { raw_cols }
-        if sub.row_pair == 2 {
-            let .Some(j) = find_sub_by_target(q, ExprId { raw: sub.row_first }) else { fail Error.Corrupt }
-            if j >= widths.len() { fail Error.Corrupt }
-            if (is_row_cmp && raw_w != raw_widths[j]) || rel.cols.len() != widths[j] {
-                fail Error.Sql { at: sub.row_at.to_u64() }
-            }
-        } else if sub.row_pair == 0 {
-            if sub.row_count >= 2 {
-                if (is_row_cmp && raw_w != sub.row_count.to_u64()) || rel.cols.len() != sub.row_count.to_u64() {
+        // SQLite 3.55.0 still resolves names in superseded SET subqueries and
+        // checks row-value comparison/BETWEEN arity, but skips scalar, IN,
+        // CASE, and ROW_OP_ASSIGN arity checks when no target survives.
+        if live || is_row_cmp {
+            if sub.row_pair == 2 {
+                let .Some(j) = find_sub_by_target(q, ExprId { raw: sub.row_first }) else { fail Error.Corrupt }
+                if j >= widths.len() { fail Error.Corrupt }
+                if (is_row_cmp && raw_w != raw_widths[j]) || rel.cols.len() != widths[j] {
                     fail Error.Sql { at: sub.row_at.to_u64() }
                 }
-            } else if !(sub.kind is .Exists) && rel.cols.len() != 1 { fail Error.Unsupported }
+            } else if sub.row_pair == 0 {
+                if sub.row_count >= 2 {
+                    if (is_row_cmp && raw_w != sub.row_count.to_u64()) || rel.cols.len() != sub.row_count.to_u64() {
+                        fail Error.Sql { at: sub.row_at.to_u64() }
+                    }
+                } else if !(sub.kind is .Exists) && rel.cols.len() != 1 { fail Error.Unsupported }
+            }
         }
         widths.push(rel.cols.len())
         raw_widths.push(raw_w)
-        flags.push(out.used_outer || env.used_outer)
+        flags.push(live && (out.used_outer || env.used_outer))
     }
     if has_empty_in_sub { fail Error.Unsupported }
     reject_indexed_between(writable_ref(t), check)?
     flags
 }
 
+@inline
+priv fn sub_selected(want_filter: bool, in_filter: bool, write_use: WriteUse) -> bool {
+    if want_filter { in_filter } else { !in_filter && write_use is .Live }
+}
+
 priv fn subset_has_correlated(sub_len: u64, cache: [SubCacheEntry], want_filter: bool, in_filter: [bool]) -> bool {
     for i in 0..sub_len {
-        let selected = if want_filter { in_filter[i] } else { !in_filter[i] }
-        if selected && cache[i].correlated { return true }
+        if sub_selected(want_filter, in_filter[i], cache[i].write_use) && cache[i].correlated { return true }
     }
     false
 }
@@ -480,25 +502,33 @@ priv fn store_cached_entry(mut dst: SubCacheEntry, move src: SubCacheEntry) {
     let saved_meta: bool = dst.meta_ready
     let saved_empty: bool = dst.is_empty_in
     let saved_defer: bool = dst.can_defer
+    let saved_use: WriteUse = dst.write_use
     dst = move src
     dst.resolved_write = move saved_write
     dst.correlated = saved_corr
     dst.meta_ready = saved_meta
     dst.is_empty_in = saved_empty
     dst.can_defer = saved_defer
+    dst.write_use = saved_use
 }
 
 priv fn resolve_dml_subset_with_key(mut p: Pager, cat: Catalog, t: Table, alias: Option<str>, base_q: Query, row: WriteRow,
                                mut cache: Vec<SubCacheEntry>, want_filter: bool, in_filter: [bool],
                                hash_key: std.crypto.SipKey) -> Query needs { std.sys.Fs } fails { Error } {
-    let has_corr: bool = subset_has_correlated(base_q.subqueries.len(), cache.view_of(), want_filter, in_filter)
+    let sub_len = base_q.subqueries.len()
+    if !want_filter && sub_len > 0 && cache[0].write_use is .Unknown {
+        let in_write = write_mask(base_q)
+        for i in 0..sub_len {
+            cache[i].write_use = if in_write[i] { .Live } else { .Dead }
+        }
+    }
+    let has_corr: bool = subset_has_correlated(sub_len, cache.view_of(), want_filter, in_filter)
     if !want_filter && !has_corr && cache.len() > 0 {
         if cache[0].resolved_write is .Some(rq) { return rq.clone() }
     }
     let q = base_q.clone()
     for i in 0..q.subqueries.len() {
-        let selected = if want_filter { in_filter[i] } else { !in_filter[i] }
-        if !selected { continue }
+        if !sub_selected(want_filter, in_filter[i], cache[i].write_use) { continue }
         let target: ExprId = q.subqueries[i].target
         let kind: SubqueryKind = q.subqueries[i].kind
         let sub = q.subqueries[i]

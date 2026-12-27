@@ -182,3 +182,123 @@ test "UPDATE SET column-name-list subqueries, correlation, params, upsert, and t
         assert (try db.exec(tr_sub)) is .Err(.Unsupported)
     }
 }
+
+test "UPDATE SET skips superseded subqueries and preserves SQLite 3.55.0 validation" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT); INSERT INTO t VALUES (1, 1, 2), (2, 3, 4)")?
+        let _ = db.exec("CREATE TABLE s(x INT, y INT); INSERT INTO s VALUES (10, 20)")?
+
+        // Superseded scalar, correlated, EXISTS, IN, row-compare, and ROW_OP_ASSIGN subqueries do not run.
+        let ok_cases: [(str, i64, i64)] = [
+            ("UPDATE t SET a = (SELECT abs(-9223372036854775808)), a = 9 WHERE id = 1", 9, 2),
+            ("UPDATE t SET a = 1 + (SELECT abs(-9223372036854775808)), a = 11 WHERE id = 1", 11, 2),
+            ("UPDATE t SET a = (SELECT abs(-9223372036854775808) WHERE t.b = 2), a = 12 WHERE id = 1", 12, 2),
+            ("UPDATE t SET a = EXISTS(SELECT 1 WHERE abs(-9223372036854775808) > 0), a = 13 WHERE id = 1", 13, 2),
+            ("UPDATE t SET a = (SELECT abs(-9223372036854775808)) IN (SELECT 1), a = 14 WHERE id = 1", 14, 2),
+            ("UPDATE t SET a = 1 IN (SELECT abs(-9223372036854775808)), a = 15 WHERE id = 1", 15, 2),
+            ("UPDATE t SET a = ((SELECT abs(-9223372036854775808), 1) = (SELECT 1, 1)), a = 16 WHERE id = 1", 16, 2),
+            ("UPDATE t SET a = ((1, (SELECT abs(-9223372036854775808))) = (SELECT 1, 2)), a = 17 WHERE id = 1", 17, 2),
+            ("UPDATE t SET a = (SELECT abs(-9223372036854775808)), (a, b) = (18, 19) WHERE id = 1", 18, 19),
+            ("UPDATE t SET (a, b) = (SELECT abs(-9223372036854775808), 5), a = 21, b = 22 WHERE id = 1", 21, 22),
+            ("UPDATE t SET (a, b) = (SELECT abs(-9223372036854775808), 5), (b, a) = (SELECT 24, 23) WHERE id = 1", 23, 24),
+            ("UPDATE t SET (a, a) = (SELECT abs(-9223372036854775808), 5), a = 25 WHERE id = 1", 25, 24),
+            ("UPDATE t SET a = (SELECT abs(-9223372036854775808)), a = 26 WHERE b = (SELECT 24)", 26, 24),
+            // Non-comparison arity mismatches and empty-IN subqueries are skipped when superseded.
+            ("UPDATE t SET a = (SELECT 1, 2), a = 27 WHERE id = 1", 27, 24),
+            ("UPDATE t SET a = 1 + (SELECT 1, 2), a = 28 WHERE id = 1", 28, 24),
+            ("UPDATE t SET a = 1 IN (SELECT 1, 2), a = 29 WHERE id = 1", 29, 24),
+            ("UPDATE t SET a = (1, 2) IN (SELECT 1, 2, 3), a = 30 WHERE id = 1", 30, 24),
+            ("UPDATE t SET a = ((SELECT 1, 2) IN (SELECT 1, 2, 3)), a = 31 WHERE id = 1", 31, 24),
+            ("UPDATE t SET a = (CASE (SELECT 1, 2, 3) WHEN (1, 2) THEN 1 END), a = 32 WHERE id = 1", 32, 24),
+            ("UPDATE t SET a = ((SELECT 1), 2) IN (), a = 33 WHERE id = 1", 33, 24),
+            ("UPDATE t SET (a, b) = (SELECT 1), a = 34, b = 35 WHERE id = 1", 34, 35),
+            ("UPDATE t SET (a, b) = (SELECT 1, 2, 3), a = 36, b = 37 WHERE id = 1", 36, 37),
+            ("UPDATE t SET (a, b) = (SELECT * FROM t), a = 38, b = 39 WHERE id = 1", 38, 39),
+            // Live nested row-value and membership operands still execute, and partial overwrite keeps live slot.
+            ("UPDATE t SET a = ((1, (SELECT 2)) = (SELECT 1, 2)) WHERE id = 1", 1, 39),
+            ("UPDATE t SET a = ((SELECT 1) IN (SELECT 1)) WHERE id = 1", 1, 39),
+            ("UPDATE t SET (a, b) = (SELECT x, y FROM s), a = 40 WHERE id = 1", 40, 20),
+            ("UPDATE t SET (a, b) = (SELECT x, y FROM s), b = 41 WHERE id = 1", 10, 41),
+        ]
+        for (sql, wa, wb) in ok_cases {
+            let _ = db.exec(sql)?
+            let r = db.query("SELECT a, b FROM t WHERE id = 1")?
+            assert integer_cell(r.rows[0].vals[0])? == wa
+            assert integer_cell(r.rows[0].vals[1])? == wb
+        }
+
+        // Rowid alias superseding, multi-row correlated skip (resolved_write reuse), and FTS5.
+        let _ = db.exec("UPDATE t SET (id, a) = (SELECT abs(-9223372036854775808), 5), rowid = 7, a = 8 WHERE id = 1")?
+        let rr = db.query("SELECT id, a, b FROM t WHERE id = 7")?
+        assert integer_cell(rr.rows[0].vals[0])? == 7
+        assert integer_cell(rr.rows[0].vals[1])? == 8
+        assert integer_cell(rr.rows[0].vals[2])? == 41
+        let _ = db.exec("UPDATE t SET a = (SELECT abs(-9223372036854775808) WHERE t.id > 0), a = 50")?
+        let rm = db.query("SELECT a FROM t ORDER BY id")?
+        assert integer_cell(rm.rows[0].vals[0])? == 50
+        assert integer_cell(rm.rows[1].vals[0])? == 50
+        let _ = db.exec("CREATE VIRTUAL TABLE ft USING fts5(body); INSERT INTO ft VALUES ('hi'); UPDATE ft SET body = (SELECT ft.body), body = 'ok'")?
+        let rf = db.query("SELECT body FROM ft")?
+        assert text_is(rf.rows[0].vals[0], b"ok")
+
+        // Partially superseded ROW_OP_ASSIGN (including duplicate LHS) still evaluates the whole subquery.
+        for sql in [
+            "UPDATE t SET (a, b) = (SELECT abs(-9223372036854775808), 5), a = 9 WHERE id = 2",
+            "UPDATE t SET (a, b) = (SELECT 5, abs(-9223372036854775808)), b = 10 WHERE id = 2",
+            "UPDATE t SET (a, a) = (SELECT abs(-9223372036854775808), 5) WHERE id = 2",
+            "UPDATE t SET a = ((SELECT abs(-9223372036854775808), 1) = (SELECT 1, 1)) WHERE id = 2",
+        ] {
+            assert (try db.exec(sql)) is .Err(.IntegerOverflow)
+        }
+
+        // Name resolution and row-value comparison/BETWEEN (plus live partial ROW_OP_ASSIGN) arity still fail.
+        for sql in [
+            "UPDATE t SET a = (SELECT x FROM nope), a = 9",
+            "UPDATE t SET a = (SELECT nope), a = 9",
+            "UPDATE t SET a = (SELECT t.nope), a = 9",
+            "UPDATE t SET (a, b) = (SELECT x, y FROM nope), a = 9, b = 10",
+        ] {
+            assert (try db.exec(sql)) is .Err(.NotFound)
+        }
+        for sql in [
+            "UPDATE t SET (a, b) = (SELECT 1, 2, 3), a = 9",
+            "UPDATE t SET (a, b) = (SELECT 1), b = 10",
+            "UPDATE t SET a = ((1, 2) = (SELECT 1, 2, 3)), a = 9",
+            "UPDATE t SET a = ((SELECT 1, 2) = (SELECT 1, 2, 3)), a = 9",
+            "UPDATE t SET a = ((1, 2) = (SELECT * FROM s)), a = 9",
+            "UPDATE t SET a = ((SELECT 1, 2, 3) BETWEEN (1, 2) AND (3, 4)), a = 9",
+        ] {
+            assert (try db.exec(sql)) is .Err(.Sql { .. })
+        }
+    }
+}
+
+test "UPDATE SET rejects unquoted DDL_NAME_WORDS in target identifiers" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE k(id INT PRIMARY KEY, a INT, key INT, \"select\" INT); INSERT INTO k VALUES (1, 0, 0, 0)")?
+
+        for w in DDL_NAME_WORDS {
+            assert (try db.exec("UPDATE k SET $w = 1")) is .Err(.Sql { .. })
+            assert (try db.exec("UPDATE k SET ($w, a) = (1, 2)")) is .Err(.Sql { .. })
+            assert (try db.exec("UPDATE k SET (a, $w) = (1, 2)")) is .Err(.Sql { .. })
+            assert (try db.exec("INSERT INTO k(id, a) VALUES (1, 0) ON CONFLICT(id) DO UPDATE SET $w = 2")) is .Err(.Sql { .. })
+        }
+        // Trigger bodies already run check_trigger_command with .StoredRead.
+        assert (try db.exec("CREATE TRIGGER tr_kw AFTER INSERT ON k BEGIN UPDATE k SET (select, a) = (1, 2); END")) is .Err(.Sql { .. })
+
+        // Quoted reserved names and non-reserved keywords remain valid SET targets.
+        let _ = db.exec("UPDATE k SET \"select\" = 3, key = 4 WHERE id = 1")?
+        let _ = db.exec("UPDATE k SET (\"select\", a) = (5, 6) WHERE id = 1")?
+        let _ = db.exec("UPDATE k SET [select] = 7 WHERE id = 1")?
+        let _ = db.exec("UPDATE k SET `select` = 8 WHERE id = 1")?
+        let _ = db.exec("INSERT INTO k(id, a) VALUES (1, 0) ON CONFLICT(id) DO UPDATE SET (\"select\", key) = (9, 10)")?
+        let r = db.query("SELECT a, key, \"select\" FROM k WHERE id = 1")?
+        assert integer_cell(r.rows[0].vals[0])? == 6
+        assert integer_cell(r.rows[0].vals[1])? == 10
+        assert integer_cell(r.rows[0].vals[2])? == 9
+    }
+}
