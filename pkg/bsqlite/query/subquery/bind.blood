@@ -228,21 +228,31 @@ priv fn enclosing_sub_target(q: Query, target: ExprId) -> ExprId {
     cur
 }
 
-priv fn sub_only_in_empty_row_in(q: Query, target: ExprId) -> bool {
+@derive(Copy, Eq)
+priv enum EmptyInScope { Any, Folded }
+
+/// True when `target` sits inside an empty `IN ()`; `.Folded` requires an
+/// enclosing empty `IN ()` without `EP_HasFunc` (the ones SQLite 3.55.0 folds).
+priv fn sub_in_empty_row_in(q: Query, target: ExprId, scope: EmptyInScope) -> bool {
     let root: ExprId = enclosing_sub_target(q, target)
-    for node in q.exprs {
-        if node.kind is .InList(x) && x.count == 0 && expr_reaches(q, x.operand, root, 0) { return true }
-        if node.kind is .SetTest(st) && st.id.to_u64() < q.sets.len() {
-            if st.kind is .RowListIn(_, rows) && rows == 0 {
-                let set: Membership = q.sets[st.id]
-                let base: u64 = set.probe_first.to_u64()
-                for k in 0..set.width.to_u64() {
-                    if expr_reaches(q, q.args[base + k], root, 0) { return true }
-                }
-            }
-        }
+    for i in 0..q.exprs.len() {
+        let node = q.exprs[i]
+        let hit: bool = if node.kind is .InList(x) && x.count == 0 {
+            expr_reaches(q, x.operand, root, 0)
+        } else if node.kind is .SetTest(st) && st.kind is .RowListIn(_, 0) {
+            if set_test_children(q, st) is .Some((base, n, _)) {
+                for k in 0..n {
+                    if expr_reaches(q, q.args[base + k], root, 0) { break true }
+                } else { false }
+            } else { false }
+        } else { false }
+        if hit && (scope is .Any || !empty_in_has_ep_func(q, expr_id(i))) { return true }
     }
     false
+}
+
+priv fn sub_only_in_empty_row_in(q: Query, target: ExprId) -> bool {
+    sub_in_empty_row_in(q, target, .Any)
 }
 
 priv fn sub_reachable_in_value_rows(q: Query, target: ExprId, limit_rows: u64) -> bool {
@@ -1275,17 +1285,25 @@ priv fn merge_col_affinity(a_decl: Affinity, a_kind: ColAffKind, b_decl: Affinit
 }
 
 priv fn expr_has_col_ref(q: Query, e: ExprId, depth: u32) -> bool {
-    if depth >= MAX_EXPR_DEPTH { return true }
+    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return true }
     let node: ExprNode = q.exprs[e.raw]
-    if node.register_coll is .Some { return true }
+    if node.from_outer || node.register_coll is .Some || node.collate is .Some ||
+        (node.hint & (EXPR_HINT_SCALAR_SUB | EXPR_HINT_LIFTED_IN)) != 0 ||
+        find_sub_by_target(q, e) is .Some {
+        return true
+    }
     match node.kind {
         .Col(_) | .Rowid | .Agg(_) | .Win(_) => true,
         .Lit(_) | .Truth(_) | .Star | .CmpCol(_) | .Name(_) | .Extension(_) => false,
+        .Call(c) if scalar_is_nonconst(c.func) => true,
         .Bin(x) if x.op == CMP_IS || x.op == CMP_IS_NOT => true,
-        .InList(x) if x.count == 0 => false,
+        .InList(x) if x.count == 0 => expr_has_ep_func(q, x.operand, 0) && expr_has_col_ref(q, x.operand, depth + 1),
         .SetTest(x) => {
-            if x.kind is .RowListIn(_, 0) { return false }
-            if x.kind is .RowListIn { return true }
+            if x.kind is .RowListIn(_, 0) {
+                if !empty_in_has_ep_func(q, e) { return false }
+            } else if x.kind is .RowListIn {
+                return true
+            }
             if x.kind is .RowListCmp(op) && (op == CMP_IS || op == CMP_IS_NOT) { return true }
             let .Some((base, n, visit_probe)) = set_test_children(q, x) else {
                 return if x.id == std.u32.MAX { expr_has_col_ref(q, x.probe, depth + 1) } else { true }
@@ -1306,9 +1324,6 @@ priv fn values_row_plain(q: Query, row: [ExprId], require_no_aff: bool) -> bool 
         if f.ep_collate || f.declared is .Some { return false }
         if require_no_aff && !(f.aff is .None) { return false }
         if expr_has_col_ref(q, e, 0) { return false }
-        for sub in q.subqueries {
-            if !sub_only_in_empty_row_in(q, sub.target) && expr_reaches(q, e, sub.target, 0) { return false }
-        }
     }
     true
 }

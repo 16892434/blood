@@ -1333,6 +1333,12 @@ priv fn expr_can_return_subtype(q: Query, e: ExprId, depth: u32) -> bool {
 /// Whether `q`'s `ORDER BY` crosses a subtype-stripping sorter in SQLite 3.55.0.
 /// Single-table `ORDER BY rowid [ASC|DESC]` is already moved into `q.row_order` by
 /// `bind_query`; a single JSON TVF source emits rows naturally in ascending `rowid` order.
+/// True for scalar calls SQLite 3.55.0 does not treat as statement-constant
+/// (volatile functions and FTS5 match/auxiliary calls).
+priv fn scalar_is_nonconst(func: Scalar) -> bool {
+    func is .Core(.Random | .RandomBlob | .Changes | .TotalChanges | .LastInsertRowid | .FtsMatch | .FtsCheck | .Bm25 | .FtsBm25)
+}
+
 /// True when a trailing `ORDER BY` term is a deterministic, column-free, subquery-free constant
 /// that SQLite drops before deciding whether a single-TVF ascending `rowid` scan avoids a sorter.
 priv fn order_term_is_const(q: Query, e: ExprId, depth: u32) -> bool {
@@ -1366,9 +1372,7 @@ priv fn order_term_is_const(q: Query, e: ExprId, depth: u32) -> bool {
             true
         }
         .Call(c) => {
-            if c.func is .Core(.Random | .RandomBlob | .Changes | .TotalChanges | .LastInsertRowid | .Bm25 | .FtsBm25) {
-                return false
-            }
+            if scalar_is_nonconst(c.func) { return false }
             if !expr_args_in_bounds(q.args.len(), c.first.to_u64(), c.count.to_u64()) { return false }
             for k in 0..c.count.to_u64() {
                 if !order_term_is_const(q, q.args[c.first.to_u64() + k], next) { return false }

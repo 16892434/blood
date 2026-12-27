@@ -435,7 +435,7 @@ priv fn dead_scalar_raw_width(
     let sub = q.subqueries[si]
     if sub.row_pair != 0 || sub.row_count >= 2 || !(sub.kind is .ScalarValue) { return 1 }
     let w = raw_widths[si]
-    if w == 1 || sub_only_in_empty_row_in(q, e) { return 1 }
+    if w == 1 || sub_in_empty_row_in(q, e, .Folded) { return 1 }
     w
 }
 
