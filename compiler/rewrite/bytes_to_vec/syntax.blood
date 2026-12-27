@@ -14,8 +14,9 @@ priv enum ParentRole {
     PostfixBase
     /// Operand of a unary/binary/`is`/`??` expression (no `move`; parenthesize non-atoms).
     OperatorOperand
-    /// Already inside a `move <expr>` wrapper.
-    InsideMove
+    /// Already inside a `move <expr>` wrapper (records the `.Move` node so stripped inner `move`s
+    /// inside an outer `from_vec`/`into_vec` stay transparent).
+    InsideMove { parent: u32 }
     /// Owning sink (`let`, `return`, `break`, `assign`, `match` scrutinee, field, tuple, list).
     OwnedSink
     /// Borrowed `let` annotation (`[T]` or `view T`) or `for`/comprehension source (no `move`).
@@ -78,7 +79,12 @@ priv fn build_surface_index(tree: blood.Surface) -> SurfaceIndex {
                 set_parent_role(mut parents, operand, .OperatorOperand)
                 set_parent_role(mut parents, fallback, .OperatorOperand)
             }
-            .Move { value } => set_parent_role(mut parents, value, .InsideMove)
+            .Move { value } => set_parent_role(mut parents, value, .InsideMove { parent: pid })
+            .Format { parts, .. } | .TaggedFormat { parts, .. } => {
+                for part in parts {
+                    if part is .Hole { expr } { set_parent_role(mut parents, expr, .BorrowedSink) }
+                }
+            }
             .Let { ty, value, body, .. } => {
                 let role: ParentRole = if is_borrowed_annotation(tree, ty) { .BorrowedSink } else { .OwnedSink }
                 set_parent_role(mut parents, value, role)
@@ -131,9 +137,10 @@ priv fn build_surface_index(tree: blood.Surface) -> SurfaceIndex {
                 set_parent_role(mut parents, action, .Discarded)
                 set_parent_role(mut parents, body, .TailOf { parent: pid })
             }
-            .Provide { body, .. } | .Scope { body, .. } | .Fork { body } | .WithTimeout { body, .. } => {
+            .Provide { body, .. } | .Scope { body, .. } | .WithTimeout { body, .. } => {
                 set_parent_role(mut parents, body, .TailOf { parent: pid })
             }
+            .Fork { body } => set_parent_role(mut parents, body, .OwnedSink)
             .Closure { body, .. } => set_parent_role(mut parents, body, .OwnedSink)
             _ => ()
         }
@@ -237,6 +244,24 @@ priv fn outer_identity_context(
             .CallArg { parent, .. } | .DotRecv { parent } if identity_calls.contains(parent) => {
                 cur = parent
                 continue
+            }
+            .InsideMove { parent } => {
+                // `queue_identity` strips `.Move` wrappers directly inside an identity call, so
+                // continue past them when an enclosing `from_vec`/`into_vec` consumes the `move`.
+                let up = parent
+                let walked: u64 = 0
+                while walked < idx.orig_expr_count && up.to_u64() < idx.parents.len() {
+                    walked += 1
+                    if idx.parents[up.to_u64()] is .InsideMove { parent: gp } { up = gp } else { break }
+                }
+                if up.to_u64() < idx.parents.len()
+                    && idx.parents[up.to_u64()] is .CallArg { parent: gp, .. } | .DotRecv { parent: gp }
+                    && identity_calls.contains(gp)
+                {
+                    cur = gp
+                    continue
+                }
+                return (immediate ?? role, role, byte_span_of(tree.exprs[cur.to_u64()].span))
             }
             .TailOf { parent } => {
                 if immediate is .None { immediate = .Some(role) }

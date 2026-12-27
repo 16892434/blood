@@ -56,6 +56,7 @@ pub struct BytesToVec {
     priv cli_value_traits: Set<blood.Hash>
     priv cli_derived_types: Set<blood.Hash>
     priv vec_impl_traits: Set<blood.Hash>
+    priv missing_dests: Set<str>
 }
 
 /// Per-file type-checked facts and namespace-level `Vec` shadows for `BytesToVec.plan_file`.
@@ -206,38 +207,65 @@ priv const CLI_DERIVE_NAMES: [str; 6] = [
 
 priv const CLI_VALUE_NAMES: [str; 2] = ["cli.Value", "std.cli.Value"]
 
-priv const RECEIVER_DOT_MEMBERS: [str; 8] = [
-    "set", "grow", "resize", "write_spare", "into_vec", "push_u8", "put_u8", "put_bytes",
-]
+@derive(Copy, Eq)
+priv enum DotForm { Receiver, Leading }
 
-priv const LEADING_DOT_MEMBERS: [str; 2] = ["zeroed", "from_vec"]
+/// Single table for every `BYTES_TO_VEC_SYMBOLS` method whose name changes or lowers structurally
+/// (`leaf != target`); drives `may_match`, `is_watched_member`, `dot_target`, and `plan_open_dots`.
+priv const WATCHED_DOTS: [(str, DotForm, BytesToVec.DotTarget, str); 10] = [
+    ("set", .Receiver, .SetByte, ""),
+    ("grow", .Receiver, .Grow, "grow_u8"),
+    ("resize", .Receiver, .Resize, "resize_u8"),
+    ("write_spare", .Receiver, .WriteSpare, "write_spare_u8"),
+    ("into_vec", .Receiver, .IntoVec, ""),
+    ("push_u8", .Receiver, .PushU8, "push"),
+    ("put_u8", .Receiver, .SetByte, ""),
+    ("put_bytes", .Receiver, .PutBytes, "copy_from_slice"),
+    ("zeroed", .Leading, .Zeroed, "zeroed_u8"),
+    ("from_vec", .Leading, .FromVec, ""),
+]
 
 priv const STRINGIFIED_NEEDLES: [str; 6] = [
     "std.bytes.Bytes", "std.bytes.Writer", "std.bytes.set_byte",
     "bytes.Bytes", "bytes.Writer", "bytes.set_byte",
 ]
 
-priv const PREFILTER_NEEDLES: [str; 14] = [
-    "Bytes", "Writer", "set_byte", "StringPool",
-    "set", "grow", "resize", "write_spare", "into_vec",
-    "push_u8", "put_u8", "put_bytes", "zeroed", "from_vec",
-]
+priv const STATIC_NEEDLES: [str; 4] = ["Bytes", "Writer", "set_byte", "StringPool"]
 
-/// Build a `BytesToVec` planner by looking up each canonical symbol in the staged workspace.
+priv fn symbol_dest_name(action: SymbolAction, target: str) -> str {
+    if action is .PutBytes { "copy_from_slice" } else { target.clone() }
+}
+
+priv fn watched_dot_entry(member: str) -> Option<(DotForm, BytesToVec.DotTarget, str)> {
+    for (m, form, dt, dest) in WATCHED_DOTS {
+        if m == member { return .Some((form, dt, dest.clone())) }
+    }
+    .None
+}
+
+/// Build a `BytesToVec` planner by looking up each canonical symbol and its `std.Vec.*`
+/// destination in the staged workspace. Conversions whose `std.Vec.*` destination is absent
+/// fail closed in `plan_file`.
 pub fn BytesToVec.new(
     move vec_impl_traits: Set<blood.Hash>,
     move cli_derived_types: Set<blood.Hash>,
     lookup: str -> Option<blood.Hash>,
 ) -> BytesToVec {
     let by_hash = Map.with_capacity<blood.Hash, u64>(BYTES_TO_VEC_SYMBOLS.len())
+    let missing_dests = Set.new<str>()
+    let checked_dests = Set.new<str>()
     let bytes_type: Option<blood.Hash> = .None
     let writer_type: Option<blood.Hash> = .None
     for i in 0..BYTES_TO_VEC_SYMBOLS.len() {
-        let (full, action, _) = BYTES_TO_VEC_SYMBOLS[i]
+        let (full, action, target) = BYTES_TO_VEC_SYMBOLS[i]
         if lookup(full) is .Some(h) {
             if action is .BytesType { bytes_type = .Some(h) }
             if action is .WriterType { writer_type = .Some(h) }
             by_hash.insert(h, i)
+        }
+        let dest = symbol_dest_name(action, target)
+        if dest != "" && checked_dests.insert(dest.clone()) && lookup("std.Vec.$dest") is .None {
+            let _ = missing_dests.insert(dest.clone())
         }
     }
     let string_pool_type = lookup("std.ffi.StringPool")
@@ -252,14 +280,18 @@ pub fn BytesToVec.new(
     BytesToVec {
         by_hash, bytes_type, writer_type, string_pool_type,
         cli_derive_traits, cli_value_traits, cli_derived_types, vec_impl_traits,
+        missing_dests,
     }
 }
 
 /// Fast substring prefilter with zero false negatives for `BytesToVec.plan_file`.
 /// Callers with non-empty `FileFacts.cli_value_sites` must still call `plan_file`.
 pub fn BytesToVec.may_match(text: str) -> bool {
-    for needle in PREFILTER_NEEDLES {
+    for needle in STATIC_NEEDLES {
         if text.contains(needle) { return true }
+    }
+    for (member, _, _, _) in WATCHED_DOTS {
+        if text.contains(member) { return true }
     }
     false
 }
@@ -284,22 +316,22 @@ pub fn BytesToVec.is_cli_derive_name(full_name: str) -> bool {
 /// Whether `member` is a receiver dot-call or leading-dot companion name that requires
 /// type-checked callee resolution during `bytes-to-vec`.
 pub fn BytesToVec.is_watched_member(member: str) -> bool {
-    slice_has_str(RECEIVER_DOT_MEMBERS, member) || slice_has_str(LEADING_DOT_MEMBERS, member)
+    watched_dot_entry(member) is .Some
 }
 
 /// Classify a resolved full callee name into a `BytesToVec.DotTarget`.
 pub fn BytesToVec.dot_target(full_name: str) -> BytesToVec.DotTarget {
-    match full_name {
-        "std.bytes.Bytes.set" | "std.bytes.Writer.put_u8" => .SetByte
-        "std.bytes.Bytes.grow" => .Grow
-        "std.bytes.Bytes.resize" | "std.bytes.Writer.resize" => .Resize
-        "std.bytes.Bytes.write_spare" => .WriteSpare
-        "std.bytes.Bytes.into_vec" | "std.bytes.Writer.into_vec" => .IntoVec
-        "std.bytes.Bytes.from_vec" => .FromVec
-        "std.bytes.Bytes.zeroed" => .Zeroed
-        "std.bytes.Writer.push_u8" => .PushU8
-        "std.bytes.Writer.put_bytes" => .PutBytes
-        _ => .Other
+    if !full_name.starts_with("std.bytes.Bytes.") && !full_name.starts_with("std.bytes.Writer.") {
+        return .Other
+    }
+    let known = for (full, _, _) in BYTES_TO_VEC_SYMBOLS {
+        if full == full_name { break true }
+    } else { false }
+    if !known { return .Other }
+    let (_, leaf) = split_qualified(full_name)
+    match watched_dot_entry(leaf) {
+        .Some((_, dt, _)) => dt
+        .None => .Other
     }
 }
 
@@ -360,7 +392,6 @@ pub fn BytesToVec.plan_file(
             fail Error { kind: .Resolve, message: "name projection returned misaligned item targets" }
         }
         let has_vec_prelude = names.prelude.get_view("Vec") is .Some(v) && v == "std.Vec"
-        let cli_derived_items = collect_cli_derived_items(planner, tree, names, self_targets.view_of())
         let active_session = open_recording_session(mut session, move names, unit)
         let slot: Vec<blood.Surface> = [move tree]
         let resolve_err: Option<Error> = .None
@@ -376,7 +407,12 @@ pub fn BytesToVec.plan_file(
                     break
                 }
             }
-            let is_cli_derived = cli_derived_items.contains(k.to_u32())
+            let is_cli_derived = slot[0].items[k].kind is .Struct | .Enum | .Fn && (
+                (self_targets[k] is .Some(sh) && planner.cli_derived_types.contains(sh))
+                || (for th in pres.derive_targets {
+                    if planner.cli_derive_traits.contains(th) { break true }
+                } else { false })
+            )
             plan_item(planner, text, slot[0], idx, facts, has_vec_prelude, k, is_cli_derived, pres, mut st)
             recycle_presented(mut active_session, move pres)
         }
@@ -396,50 +432,6 @@ pub fn BytesToVec.plan_file(
         return BytesToVec.FilePlan { edits: [], blocked: sort_dedup(move st.blocked) }
     }
     BytesToVec.FilePlan { edits, blocked: [] }
-}
-
-priv fn collect_cli_derived_items(
-    planner: BytesToVec,
-    tree: blood.Surface,
-    names: blood.Names,
-    self_targets: [Option<blood.Hash>],
-) -> Set<u32> {
-    let out = Set.new<u32>()
-    if planner.cli_derive_traits.is_empty() && planner.cli_derived_types.is_empty() { return out }
-    for k in 0..tree.items.len() {
-        let it = tree.items[k]
-        if !(it.kind is .Struct | .Enum | .Fn) { continue }
-        if self_targets[k] is .Some(sh) && planner.cli_derived_types.contains(sh) {
-            let _ = out.insert(k.to_u32())
-            continue
-        }
-        let lex = if it.ns != "" { it.ns } else { tree.ns }
-        let matched = for attr in it.attrs {
-            if attr.path != "derive" { continue }
-            let hit = for arg in attr.args {
-                let .Some(segs) = blood.resolve.segments(tree, arg.value) else { continue }
-                let spelled = std.text.join(segs, ".")
-                if resolve_derive_attr_target(names, lex, spelled) is .Some(th)
-                    && planner.cli_derive_traits.contains(th)
-                { break true }
-            } else { false }
-            if hit { break true }
-        } else { false }
-        if matched { let _ = out.insert(k.to_u32()) }
-    }
-    out
-}
-
-priv fn resolve_derive_attr_target(names: blood.Names, lex: str, spelled: str) -> Option<blood.Hash> {
-    let abs_std = spelled.starts_with("std.")
-    if !abs_std && lex != "" {
-        if names.bindings.get_cloned("$lex.$spelled") is .Some(h) { return .Some(h) }
-    }
-    if names.bindings.get_cloned(spelled) is .Some(h) { return .Some(h) }
-    if !abs_std && !spelled.contains(".") && names.prelude.get_view(spelled) is .Some(target) {
-        return names.bindings.get_cloned(target)
-    }
-    .None
 }
 
 priv fn scan_stringified_literals(tree: blood.Surface, orig_count: u64, mut st: PlanState) {
@@ -467,8 +459,8 @@ priv fn scan_stringified_literals(tree: blood.Surface, orig_count: u64, mut st: 
 }
 
 priv fn is_string_lit_spelling(s: str) -> bool {
-    let b = s.byte(0)
-    b == '"' || (s.len() >= 2 && (b == 'r' || b == 'b' || b == 'c') && (s.byte(1) == '"' || s.byte(1) == '#'))
+    blood.is_string_literal(s)
+        || (s.len() >= 2 && (s.byte(0) == 'b' || s.byte(0) == 'c') && s.byte(1) == '"')
 }
 
 priv fn find_stringified_needle(s: str) -> Option<str> {
@@ -499,14 +491,15 @@ priv fn scan_unresolved_quote_tokens(text: str, quotes: [blood.TextSpan], mut st
             if !st.blocked_quote_offsets.contains(off) {
                 st.block(off, sym, "cannot rewrite `$sym` inside `quote` template")
             }
-            continue
         }
         for i in 0..n {
             let tok = toks[i]
             let next: blood.Tok = if i + 1 < n { toks[i + 1].kind } else { .End }
             let pos: blood.WordPosition = if i > 0 && toks[i - 1].kind is .Punct { p: .Dot } { .Member } else { .Name }
             let .Some(seg) = path_segment_canon(tok, pos, next) else { continue }
-            if seg != "Bytes" && seg != "Writer" && seg != "set_byte" { continue }
+            let is_name = seg == "Bytes" || seg == "Writer" || seg == "set_byte"
+            let is_dot_call = pos is .Member && next is .Punct { p: .LParen | .Lt } && BytesToVec.is_watched_member(seg)
+            if !is_name && !is_dot_call { continue }
             let abs = blood.TextSpan { lo: (base + tok.span.lo.to_u64()).to_u32(), hi: (base + tok.span.hi.to_u64()).to_u32() }
             if !span_in_ranges(abs, resolved.view_of()) {
                 st.block(abs.lo.to_u64(), seg, "unresolved `$seg` token inside `quote` template; update manually")
@@ -713,12 +706,12 @@ priv fn plan_item(
         let .Some(rule_idx) = planner.by_hash.get_cloned(th) else { continue }
         let (full, action, target) = BYTES_TO_VEC_SYMBOLS[rule_idx]
         if full == "std.bytes.Bytes" || full.starts_with("std.bytes.Bytes.") { saw_bytes_ref = true }
-        plan_ref_site(text, tree, idx, ctx, it, pres, site, full, action, target, in_quote, exact_cli_impl_blocked, mut st)
+        plan_ref_site(planner, text, tree, idx, ctx, it, pres, site, full, action, target, in_quote, exact_cli_impl_blocked, mut st)
     }
     if saw_bytes_ref && ctx.in_unchecked_cli {
         st.block(it.span.lo.to_u64(), "cli.Value", "definition mentions `std.bytes.Bytes`, can reach `cli.Value`, and did not finish type checking")
     }
-    plan_open_dots(text, tree, idx, facts, it.span.lo.to_u64(), pres, mut st)
+    plan_open_dots(planner, text, tree, idx, facts, it.span.lo.to_u64(), pres, mut st)
 }
 
 priv fn check_impl_collision(
@@ -809,6 +802,7 @@ priv fn queue_call_identity(
 }
 
 priv fn plan_ref_site(
+    planner: BytesToVec,
     text: str,
     tree: blood.Surface,
     idx: SurfaceIndex,
@@ -899,6 +893,11 @@ priv fn plan_ref_site(
         return
     }
 
+    let dest = symbol_dest_name(action, target)
+    if dest != "" && planner.missing_dests.contains(dest) {
+        st.block(ps.lo, full, "cannot rewrite `$full`: destination `std.Vec.$dest` is absent from `std`")
+        return
+    }
     if ctx.vec_expr_spell == "std.Vec" && ctx.std_local_shadowed && !(action is .Identity | .SetByte) {
         st.block(ps.lo, full, "both `Vec` and `std` are shadowed here; rewrite manually")
         return
@@ -980,6 +979,7 @@ priv fn plan_ref_site(
 }
 
 priv fn plan_open_dots(
+    planner: BytesToVec,
     text: str,
     tree: blood.Surface,
     idx: SurfaceIndex,
@@ -990,7 +990,7 @@ priv fn plan_open_dots(
 ) {
     for op in pres.draft.open {
         let .DotCall { expr: eid, member } = op else { continue }
-        if !BytesToVec.is_watched_member(member) { continue }
+        let .Some((dot_form, _, dot_dest)) = watched_dot_entry(member) else { continue }
         let sym = ".$member"
         let ei = eid.to_u64()
         if ei >= pres.expr_offsets.len() || ei >= pres.expr_ends.len() {
@@ -1008,7 +1008,7 @@ priv fn plan_open_dots(
         let se = tree.exprs[sidx.to_u64()]
         match se.kind {
             .DotCall { recv, member: smem, member_hi, type_args, args } if smem == member => {
-                if !slice_has_str(RECEIVER_DOT_MEMBERS, member) { continue }
+                if !(dot_form is .Receiver) { continue }
                 if span_in_ranges(se.span, idx.quotes.view_of()) {
                     st.block(sp.from, sym, "cannot rewrite `$sym` inside `quote` template")
                     continue
@@ -1016,6 +1016,10 @@ priv fn plan_open_dots(
                 if target is .Other { continue }
                 if target is .Ambiguous {
                     st.block(sp.from, sym, "unresolved or ambiguous receiver type for `$sym`")
+                    continue
+                }
+                if dot_dest != "" && planner.missing_dests.contains(dot_dest) {
+                    st.block(sp.from, sym, "cannot rewrite `$sym`: destination `std.Vec.$dot_dest` is absent from `std`")
                     continue
                 }
                 if type_args.len() != 0 {
@@ -1080,7 +1084,7 @@ priv fn plan_open_dots(
             .Call { callee, type_args, args } if callee.index() < idx.orig_expr_count
                 && tree.exprs[callee.index()].kind is .ImplicitVariant { name } && name == member =>
             {
-                if !slice_has_str(LEADING_DOT_MEMBERS, member) { continue }
+                if !(dot_form is .Leading) { continue }
                 let ce = tree.exprs[callee.index()]
                 if span_in_ranges(se.span, idx.quotes.view_of()) {
                     st.block(sp.from, sym, "cannot rewrite `$sym` inside `quote` template")
@@ -1089,6 +1093,10 @@ priv fn plan_open_dots(
                 if target is .Other { continue }
                 if target is .Ambiguous {
                     st.block(sp.from, sym, "unresolved or ambiguous expected owner type for leading-dot `$sym`")
+                    continue
+                }
+                if dot_dest != "" && planner.missing_dests.contains(dot_dest) {
+                    st.block(sp.from, sym, "cannot rewrite `$sym`: destination `std.Vec.$dot_dest` is absent from `std`")
                     continue
                 }
                 if type_args.len() != 0 {
@@ -1175,11 +1183,11 @@ priv fn flush_pending_identities(
                             continue
                         }
                         .None => {
-                            if span_overlaps_any(eff_span, facts.unchecked_defs.view_of()) {
-                                st.block(item.outer_lo, item.symbol, "cannot determine `move` vs borrow convention for `${item.symbol}` in unchecked definition")
-                                continue
-                            }
-                            false
+                            let where_ = if span_overlaps_any(eff_span, facts.unchecked_defs.view_of()) {
+                                "in unchecked definition"
+                            } else { "in call argument" }
+                            st.block(item.outer_lo, item.symbol, "cannot determine `move` vs borrow convention for `${item.symbol}` $where_")
+                            continue
                         }
                     }
                 }

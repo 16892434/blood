@@ -1,7 +1,7 @@
 /// Unit tests for `Pass.BytesToVec`, `BytesToVec.plan_file`, and `unshift_span_offset`.
 namespace blood.rewrite
 
-priv fn bytes_to_vec_test_names(extra: Vec<str> = []) -> blood.Names {
+priv fn bytes_to_vec_test_names(extra: Vec<str> = [], omit: str = "") -> blood.Names {
     let syms: Vec<str> = [
         "std.Vec", "std.Option", "std.ffi.StringPool",
         "cli.Command", "cli.Args", "cli.Value",
@@ -10,8 +10,19 @@ priv fn bytes_to_vec_test_names(extra: Vec<str> = []) -> blood.Names {
         "app.use_fn", "app.use_zero",
         "std.bytes.Bytes.from_vec_spare",
     ]
-    for (full, _, _) in BYTES_TO_VEC_SYMBOLS { syms.push(full.clone()) }
-    for e in extra { syms.push(e.clone()) }
+    let added = Set.new<str>()
+    for (full, action, target) in BYTES_TO_VEC_SYMBOLS {
+        syms.push(full.clone())
+        let dest = symbol_dest_name(action, target)
+        // Omit `std.Vec.into_str_lossy` by default to match `std` before that mirror lands.
+        if dest != "" && dest != "into_str_lossy" {
+            let vname = "std.Vec.$dest"
+            if vname != omit && added.insert(vname.clone()) { syms.push(vname) }
+        }
+    }
+    for e in extra {
+        if e != omit { syms.push(e.clone()) }
+    }
     test_names(syms)
 }
 
@@ -111,7 +122,23 @@ test "Pass.BytesToVec contract, symbol table, and unshift_span_offset" {
     assert BytesToVec.is_cli_value_name("cli.Value") && BytesToVec.is_cli_value_name("std.cli.Value")
     assert !BytesToVec.is_cli_value_name("cli.Command") && BytesToVec.is_cli_derive_name("cli.Args")
     assert BytesToVec.dot_target("std.bytes.Writer.push_u8") is .PushU8
+    assert BytesToVec.dot_target("std.bytes.Bytes.push_u8") is .Other
+    assert BytesToVec.dot_target("std.bytes.Writer.set") is .Other
     assert BytesToVec.dot_target("std.bytes.Bytes.push_byte") is .Other
+    // `WATCHED_DOTS` stays in 1-to-1 lockstep with `BYTES_TO_VEC_SYMBOLS` rows where `leaf != target`.
+    let changed_leaves = Set.new<str>()
+    for (full, action, target) in BYTES_TO_VEC_SYMBOLS {
+        if !full.starts_with("std.bytes.Bytes.") && !full.starts_with("std.bytes.Writer.") { continue }
+        let (_, leaf) = split_qualified(full)
+        if leaf != target {
+            let _ = changed_leaves.insert(leaf.clone())
+            let .Some((_, _, dest)) = watched_dot_entry(leaf) else { assert false; continue }
+            assert dest == symbol_dest_name(action, target)
+        } else {
+            assert watched_dot_entry(leaf) is .None
+        }
+    }
+    assert changed_leaves.len() == WATCHED_DOTS.len()
 
     // "0123456789" with [2, 5) -> "X" (shrink by 2) and [7, 7) -> "YY" (insert 2) => "01X56YY789"
     let edits = [
@@ -141,10 +168,10 @@ test "BytesToVec rewrites qualified calls, nested edits, identities, leading-dot
             let c = std.bytes.Bytes.zeroed(4)
             std.bytes.Bytes.reserve(mut b, 8)
             std.bytes.Bytes.grow(mut b, 32)
-            std.bytes.Bytes.resize(mut b, 4)
+            std.bytes.Bytes.resize(mut b, 4, 0u8)
             std.bytes.Bytes.push_byte(mut b, 1u8)
             let _ = std.bytes.Bytes.view_range(b, 0, 1)
-            let _ = std.bytes.Bytes.into_str_lossy(move a)
+            let _ = std.bytes.Bytes.into_str(move a)
             std.bytes.Bytes.set(mut b, 0, std.bytes.Bytes.byte(other, 0))
             std.bytes.set_byte(mut raw, 0, 9u8)
             let w: std.bytes.Writer = std.bytes.Writer.with_capacity(8)
@@ -166,10 +193,22 @@ test "BytesToVec rewrites qualified calls, nested edits, identities, leading-dot
     assert out.contains("let c = Vec.zeroed_u8(4)")
     assert out.contains("Vec.reserve(mut b, 8)")
     assert out.contains("Vec.grow_u8(mut b, 32)")
-    assert out.contains("Vec.resize_u8(mut b, 4)")
+    assert out.contains("Vec.resize_u8(mut b, 4, 0u8)")
     assert out.contains("Vec.push_byte(mut b, 1u8)")
     assert out.contains("Vec.view_range(b, 0, 1)")
-    assert out.contains("Vec.into_str_lossy(move a)")
+    assert out.contains("Vec.into_str(move a)")
+    // Absent `std.Vec.*` destinations fail closed; once present, they rewrite cleanly.
+    let lossy_src = "namespace app\npub fn f(move b: std.bytes.Bytes) -> str { std.bytes.Bytes.into_str_lossy(move b) }\n"
+    assert_blocked_at(plan_bytes_to_vec(lossy_src, names, planner)?, lossy_src, "std.bytes.Bytes.into_str_lossy")
+    let with_lossy = bytes_to_vec_test_names(["std.Vec.into_str_lossy"])
+    let lossy_planner = make_bytes_to_vec_planner(with_lossy)
+    assert apply_bytes_to_vec(lossy_src, with_lossy, lossy_planner)?.contains("Vec.into_str_lossy(move b)")
+    let no_grow = bytes_to_vec_test_names([], "std.Vec.grow_u8")
+    let no_grow_p = make_bytes_to_vec_planner(no_grow)
+    let grow_src = "namespace app\npub fn f(mut b: std.bytes.Bytes) { b.grow(8) }\n"
+    let grow_f = BytesToVec.FileFacts {}
+    grow_f.dots.insert(span_of_sub(grow_src, "b.grow(8)"), .Grow)
+    assert_blocked_at(plan_bytes_to_vec(grow_src, no_grow, no_grow_p, grow_f)?, grow_src, "b.grow(8)")
     assert out.contains("b[0] = Vec.byte(other, 0)")
     assert out.contains("raw[0] = 9u8")
     assert out.contains("let w: Vec<u8> = Vec.with_capacity<u8>(8)")
@@ -364,6 +403,28 @@ test "BytesToVec fails closed on all six refusal classes with exact offsets" {
     let q_fp = plan_bytes_to_vec(q_src, names, planner)?
     assert q_fp.blocked.len() == 1
     assert_blocked_at(q_fp, q_src, "std.bytes.Bytes.new")
+    let q_dot = "namespace app\npub fn mk(b: u64, x: u64) { let _ = quote { $$x.into_vec() } }\n"
+    assert_blocked_at(plan_bytes_to_vec(q_dot, names, planner)?, q_dot, "into_vec")
+
+    // Resolver-backed `@derive` lookup honors private `ns\nname` shadowing inside `namespace cli`.
+    let cli_der_src = "namespace cli\n@derive(Command)\npub struct Opts { pub raw: std.bytes.Bytes }\n"
+    assert_blocked_at(plan_bytes_to_vec(cli_der_src, names, planner)?, cli_der_src, "std.bytes.Bytes")
+    let priv_cli_names = bytes_to_vec_test_names(["cli\nCommand"])
+    let priv_cli_p = make_bytes_to_vec_planner(priv_cli_names)
+    assert apply_bytes_to_vec(cli_der_src, priv_cli_names, priv_cli_p)?.contains("pub raw: Vec<u8>")
+
+    // Stripped inner `move` inside nested identity preserves `move`; format holes stay borrowed;
+    // missing `arg_binders` fails closed even outside `unchecked_defs`.
+    let mv_src = "namespace app\npub fn f(move a: std.bytes.Bytes) -> std.bytes.Bytes { std.bytes.Bytes.from_vec((move a.into_vec())) }\n"
+    let mv_f = BytesToVec.FileFacts {}
+    mv_f.dots.insert(span_of_sub(mv_src, "a.into_vec()"), .IntoVec)
+    assert apply_bytes_to_vec(mv_src, names, planner, mv_f)?.contains("{ move a }")
+    let fh_src = "namespace app\npub fn f(move b: std.bytes.Bytes) -> str { \"$${b.into_vec()}\" }\n"
+    let fh_f = BytesToVec.FileFacts {}
+    fh_f.dots.insert(span_of_sub(fh_src, "b.into_vec()"), .IntoVec)
+    assert apply_bytes_to_vec(fh_src, names, planner, fh_f)?.contains("\"$${b}\"")
+    let miss_b = "namespace app\npub fn f(move v: Vec<u8>) { app.take_move(std.bytes.Bytes.from_vec(v)) }\n"
+    assert_blocked_at(plan_bytes_to_vec(miss_b, names, planner)?, miss_b, "std.bytes.Bytes.from_vec(v)")
 
     let str_src = "namespace app\npub fn s() -> str { \"let x: std.bytes.Bytes = y\" }\n"
     assert_blocked_at(plan_bytes_to_vec(str_src, names, planner)?, str_src, "\"let x:")
@@ -389,4 +450,30 @@ test "BytesToVec fails closed on all six refusal classes with exact offsets" {
     )
     assert parse_blocked.len() == 1 && parse_blocked[0].at is .Some(off) && off >= bad_at.from
     assert parse_blocked[0].message.contains("failed to parse")
+}
+
+test "BYTES_TO_VEC_SYMBOLS destinations match real std/ declarations" {
+    if std.os.target() is .Wasm { return }
+    provide { std.sys.SystemFs } {
+        let prefix = ""
+        for cand in ["", "../", "../../"] {
+            let probe: Option<str> = try std.sys.Fs.read_text("${cand}std/bytes.blood")
+            if probe is .Some { prefix = cand.clone(); break }
+        }
+        let vec_pub = Set.new<str>()
+        for rel in ["std/bytes.blood", "std/vec.blood", "std/vec/ops.blood", "std/mem/buf_view_of.blood"] {
+            let text = std.sys.Fs.read_text("$prefix$rel")?
+            let surf = blood.parse(text)?
+            for it in surf.items {
+                if !(it.kind is .Fn) || !(it.vis is .Public) { continue }
+                let full = blood.surface_binding(surf, it)
+                if full.starts_with("std.Vec.") { let _ = vec_pub.insert(full[8..full.len()].clone()) }
+            }
+        }
+        for (full, action, target) in BYTES_TO_VEC_SYMBOLS {
+            let dest = symbol_dest_name(action, target)
+            if dest == "" || dest == "into_str_lossy" { continue }
+            if !vec_pub.contains(dest) { assert "missing std.Vec.$dest for $full" == "" }
+        }
+    }
 }

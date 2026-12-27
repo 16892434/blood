@@ -61,6 +61,69 @@ priv fn hydrate_replace_def(input: blood.query.MemberInput) -> Option<blood.Def>
     }
 }
 
+priv fn rewrite_def_op_names(kind: blood.DefKind) -> Vec<str> {
+    match kind {
+        .Trait { ops, .. } | .Service { ops, .. } => [op.name.clone() for op in ops]
+        .Impl { ops, .. } => [op.name.clone() for op in ops]
+        _ => []
+    }
+}
+
+/// Slice bounds `(prefix_bytes, file_lo, file_hi)` for a stored item's body text.
+priv fn rewrite_item_body(
+    item_text: str, prefix_bytes: u32, file_byte_lo: u32,
+) -> Option<(u64, u64, u64)> {
+    let pfx = prefix_bytes.to_u64()
+    let total = item_text.len()
+    if pfx > total || !std.text.is_char_boundary(item_text, pfx) { return .None }
+    let lo = file_byte_lo.to_u64()
+    let hi = std.u64.saturating_add(lo, total - pfx)
+    .Some((pfx, lo, hi))
+}
+
+priv enum RewriteIssueKind {
+    Baseline
+    Unattributed
+    New { mid: blood_core.DefId, name: blood_core.DefName }
+}
+
+priv fn collect_rewrite_issue_baseline(
+    mut cs: blood.query.QuerySession,
+) -> (Set<blood_core.DefName>, bool) needs { std.sys.Fs } {
+    let bad = Set.new<blood_core.DefName>()
+    let has_group = false
+    for issue in cs.result.issues {
+        match issue.member_id() {
+            .Some(mid) => match cs.binding(mid) {
+                .Some(nm) => { let _ = bad.insert(nm) }
+                .None => { has_group = true }
+            }
+            .None => { has_group = true }
+        }
+    }
+    (bad, has_group)
+}
+
+priv fn classify_rewrite_issue(
+    baseline_bad: Set<blood_core.DefName>,
+    mut cs: blood.query.QuerySession,
+    issue: blood.query.QueryIssue,
+) -> RewriteIssueKind needs { std.sys.Fs } {
+    let .Some(mid) = issue.member_id() else { return .Unattributed }
+    let .Some(name) = cs.binding(mid) else { return .Unattributed }
+    if baseline_bad.contains(name) { .Baseline } else { .New { mid, name } }
+}
+
+priv fn rewrite_decl_handle(cand: blood.ingest.Candidate, d: V2Decl) -> Option<blood.Hash> {
+    let .Some(ne) = cand.index.entries.get_view(d.key) else { return .None }
+    .Some(blood.ingest.slot_target_handle(.Follow { lineage: ne.lineage }))
+}
+
+priv fn rewrite_public_handle(cand: blood.ingest.Candidate, name: str) -> Option<blood.Hash> {
+    let .Some(sym) = cand.find_public(name) else { return .None }
+    .Some(blood.ingest.slot_target_handle(.Follow { lineage: sym.lineage }))
+}
+
 priv fn label_leaf(label: str) -> str {
     try { let p = std.text.rfind(label, ".")?; label[(p + 1)..label.len()].clone() }
     catch { NotFound {} => label.clone() }
@@ -118,11 +181,7 @@ priv fn build_replace_catalog(
             let _ = static_owners.insert(e.id)
         }
         if is_owner {
-            let op_names: Vec<str> = match def.kind {
-                .Trait { ops, .. } | .Service { ops, .. } => [op.name.clone() for op in ops]
-                .Impl { ops, .. } => [op.name.clone() for op in ops]
-                _ => []
-            }
+            let op_names = rewrite_def_op_names(def.kind)
             if op_names.len() > 0 { owner_ops.insert(e.id, move op_names) }
         }
     }
@@ -1058,6 +1117,45 @@ priv fn prepare_rewrite_read(
         .Err(.Fatal(rendered)) =>
             .Err(.Fatal(rewrite_error("resolve_failed", rendered.text.trim(), fmt, 1, [], .Multi)))
     }
+}
+
+/// Mount `env.lib`, capture `program`, reconcile local digests against `rp`, apply `overrides`, and
+/// stage in memory with `meta` (default `StageMeta.Projection {}`) for `NameProjector` callers.
+priv fn stage_rewrite_projection(
+    mut disk: blood.drive_core.Disk, root: str, env: RewriteCheckEnv,
+    move program: blood.drive_core.PkgProgram, overrides: [Qv2Override],
+    fmt: blood.diag.RenderFormat, mut rp: RewritePlan,
+    digest_mode: DigestMode = .Verify,
+    meta: blood.ingest.StageMeta = .Projection {},
+) -> Result<(blood.drive_core.PkgProgram, QueryCapture, blood.ingest.Candidate), blood.diag.Rendered>
+    needs { std.os.Libc }
+{
+    let stage_prog = move program
+    if env.lib.mount(mut stage_prog) is .Some(reason) {
+        return .Err(rewrite_error("discover_failed", reason, fmt, 1))
+    }
+    let stats = StatCacheV3 {}
+    let capture = query_v2_capture(mut disk, root, stage_prog, mut stats, false)
+    if capture.faults.len() > 0 {
+        let msg = qv2_import_text(.Rejected(capture.faults.clone()), capture.delta, .Compact).trim()
+        return .Err(rewrite_error("resolve_failed", msg, fmt, 1, [], .Multi))
+    }
+    if reconcile_rewrite_digests(stage_prog, prepare_observed_digests(capture), digest_mode, fmt, mut rp) is .Err(err) {
+        return .Err(err)
+    }
+    prepare_apply_overrides(mut capture, overrides)
+    let cand = try { env.lib.stage(capture.delta, .WhenClean, ingest_workers(), meta)? } catch {
+        blood.drive_core.Corrupt { what, .. } => return .Err(rewrite_error("resolve_failed", "staging failed: $what", fmt, 1))
+        blood.Unsupported => return .Err(rewrite_error("resolve_failed", "staging hit an unsupported construct", fmt, 1))
+    }
+    if cand.faults.len() > 0 {
+        let msg = qv2_import_text(.Rejected(cand.faults.clone()), capture.delta, .Compact).trim()
+        return .Err(rewrite_error("resolve_failed", msg, fmt, 1, [], .Multi))
+    }
+    if env.lib.first_collision(cand) is .Some(name) {
+        return .Err(rewrite_error("resolve_failed", "staging failed: standard-library name collision on `$name`", fmt, 1))
+    }
+    .Ok((move stage_prog, move capture, move cand))
 }
 
 /// Plan `.Replace` rules from `migration` onto `rp` using the strictly discovered `program` (after
