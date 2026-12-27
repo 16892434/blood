@@ -1,5 +1,5 @@
 /// Tests for `std.Site` and `@caller` checking rules: refusal in `const` values and `std.Storable`
-/// (including `std.hot` boxes and opaque owning sync handles), application-code field privacy,
+/// (including `std.hot` boxes and opaque owning handles), application-code field privacy,
 /// `Copy`/`Clone`/`Discard` acceptance, and nominal shell-fact propagation.
 namespace blood.check
 
@@ -26,6 +26,8 @@ pub linear struct Sink<T> { priv ptr: u64 }
 pub linear struct Receiver<T> { priv ptr: u64 }
 pub struct SingleFlight<K, V, E> { priv flying: Shared<u64> }
 pub linear struct IoSlot { priv core: u64 }
+namespace std.sys
+pub linear struct Thread<T> { priv cb: u64 }
 namespace std.hot
 pub fn box_new<T: std.Storable>(move value: T) -> u64 { 0 }
 pub fn try_box_new<T: std.Storable + ?Discard>(move value: T) -> std.Result<u64, T> { std.Result.Err(move value) }
@@ -133,9 +135,10 @@ pub fn ok(raw: u64, move lin: LinearOk) -> LinearOk {
     let _ = ct_check_program_at(ok_src, "app.ok", "src/main.blood")?
 }
 
-test "std.Storable refuses std.Site, unbounded, and type-erased payloads behind opaque sync handles" {
+test "std.Storable refuses std.Site, unbounded, and type-erased payloads behind opaque handles" {
     assert STD_SYNC_SINGLE_FLIGHT_ORIGIN == sn_origin(blood.resolve.origin("std.sync", "SingleFlight", 0))
     assert STD_SYNC_IO_SLOT_ORIGIN == sn_origin(blood.resolve.origin("std.sync", "IoSlot", 0))
+    assert STD_SYS_THREAD_ORIGIN == sn_origin(blood.resolve.origin("std.sys", "Thread", 0))
 
     let bad_handles: Vec<str> = [
         "pub fn bad(move h: std.sync.Shared<std.Site>) -> std.Result<u64, std.sync.Shared<std.Site>> { std.hot.try_box_new(move h) }",
@@ -150,6 +153,7 @@ test "std.Storable refuses std.Site, unbounded, and type-erased payloads behind 
         "pub fn bad(move h: std.sync.SingleFlight<std.Site, u64, u64>) -> std.Result<u64, std.sync.SingleFlight<std.Site, u64, u64>> { std.hot.try_box_new(move h) }",
         "pub fn bad(move h: std.sync.SingleFlight<u64, std.Site, u64>) -> std.Result<u64, std.sync.SingleFlight<u64, std.Site, u64>> { std.hot.try_box_new(move h) }",
         "pub fn bad(move h: std.sync.SingleFlight<u64, u64, std.Site>) -> std.Result<u64, std.sync.SingleFlight<u64, u64, std.Site>> { std.hot.try_box_new(move h) }",
+        "pub fn bad(move h: std.sys.Thread<std.Site>) -> std.Result<u64, std.sys.Thread<std.Site>> { std.hot.try_box_new(move h) }",
         "pub fn bad<T: std.Portable + std.Shareable>(move h: std.sync.Shared<T>) -> std.Result<u64, std.sync.Shared<T>> { std.hot.try_box_new(move h) }",
         "pub fn bad(move s: std.sync.IoSlot) -> std.Result<u64, std.sync.IoSlot> { std.hot.try_box_new(move s) }",
         "pub fn bad(raw: u64) -> std.sync.IoSlot { std.hot.box_take<std.sync.IoSlot>(raw) }",
@@ -167,6 +171,7 @@ test "std.Storable refuses std.Site, unbounded, and type-erased payloads behind 
         "pub fn ok(move h: std.sync.Sink<app.Site>) -> std.Result<u64, std.sync.Sink<app.Site>> { std.hot.try_box_new(move h) }",
         "pub fn ok(move h: std.sync.Receiver<app.Site>) -> std.Result<u64, std.sync.Receiver<app.Site>> { std.hot.try_box_new(move h) }",
         "pub fn ok(move h: std.sync.SingleFlight<u64, app.Site, u64>) -> std.Result<u64, std.sync.SingleFlight<u64, app.Site, u64>> { std.hot.try_box_new(move h) }",
+        "pub fn ok(move h: std.sys.Thread<app.Site>) -> std.Result<u64, std.sys.Thread<app.Site>> { std.hot.try_box_new(move h) }",
         "pub fn ok<T: std.Portable + std.Shareable + std.Storable>(move h: std.sync.Shared<T>) -> std.Result<u64, std.sync.Shared<T>> { std.hot.try_box_new(move h) }",
     ]
     for decl in ok_handles {

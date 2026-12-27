@@ -144,13 +144,18 @@ priv const STD_SYNC_SINGLE_FLIGHT_ORIGIN: blood.NominalOrigin = blood.NominalOri
 /// type-erased `IoRow.cell: u64` allocation until `chan_recv` or `remove_chan` takes it out.
 priv const STD_SYNC_IO_SLOT_ORIGIN: blood.NominalOrigin = blood.NominalOrigin { a: 0x132a7f7ed3d86001, b: 0x85bd14023961d2e0 }
 
+/// `std.sys.Thread` stores its result `T` in a host cell behind `cb: u64`, so `T` does not appear
+/// in its fields.
+priv const STD_SYS_THREAD_ORIGIN: blood.NominalOrigin = blood.NominalOrigin { a: 0x67b8fdb354d1be6b, b: 0x8f6476b71cccdcc3 }
+
 /// Whether `origin` stores or hands out values of its type arguments behind an opaque integer handle
 /// rather than a typed field. `Guard` and `SharedCell` cover `Shared`, `Channel`, `Sink`, and
-/// `Receiver` (plus `Mutex` and `Atomic`, whose fields already name `T`); `SingleFlight` takes
-/// three type arguments and stays outside the single-argument `nominal_crossing` variants.
+/// `Receiver` (plus `Mutex` and `Atomic`, whose fields already name `T`); `SingleFlight` and
+/// `std.sys.Thread` stay outside those `nominal_crossing` variants.
 priv fn has_opaque_payload(origin: blood.NominalOrigin) -> bool {
     blood.own.nominal_crossing(origin) is .Guard | .SharedCell
         || origin == STD_SYNC_SINGLE_FLIGHT_ORIGIN
+        || origin == STD_SYS_THREAD_ORIGIN
 }
 
 priv fn blocker_opaque_args(env: Env, mut s: State, mut bc: BlockerContext, fi: u64) -> Option<CopyBlocker> fails { blood.Unsupported } {
