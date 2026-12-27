@@ -1,15 +1,16 @@
-/// Merge-base freeze ratchet for namespace-equals-path hygiene across production `.blood` files
+/// Merge-base freeze ratchet for lexical `namespace` hygiene across production `.blood` files
 /// under `std/`, `pkg/`, `compiler/`, and `apps/` (`blood-dev ci ratchet-diff --ratchet
 /// namespace-path`; workflow wiring in `.github/workflows/ratchet-diff.yml` is a separate PR):
-///   - `namespace-path/multi-ns`: detects new multi-namespace production files (and new namespaces
-///     added to or swapped into existing multi-namespace files).
+///   - `namespace-path/multi-ns`: detects new multi-namespace production files (and new lexical
+///     namespaces added to or swapped into existing multi-namespace files).
 ///   - `namespace-path/mixed-dir`: detects new mixed-namespace production directories (and new
-///     namespaces introduced into existing mixed directories).
+///     lexical namespaces introduced into existing mixed directories).
 ///
-/// Reuses `kz_lex_scan_bytes(..., KzLexMode.Blood, ...)` from `apps/bdev/kaizen/lex.blood` so this
-/// gate carries no separate literal/comment lexer (upstream-gap #8757 tracks enabling whole-repo
-/// `blood lint` across `pkg/` and `apps/` and exposing standalone `compiler/syntax/` lexing to the
-/// 5-member `build-bdev` workspace).
+/// Tracks lexical `namespace` headers and inherited default namespaces (`std` under `std/`,
+/// `<root>` elsewhere), reusing `kz_lex_scan_bytes(..., KzLexMode.Blood, ...)` from
+/// `apps/bdev/kaizen/lex.blood` so this gate carries no separate literal/comment lexer
+/// (upstream-gap #8757 tracks whole-workspace `blood lint` across `pkg/` and `apps/` and
+/// standalone `compiler/syntax/` lexing for the 5-member `build-bdev` workspace).
 namespace bdev;
 
 priv const NAMESPACE_PATH_RATCHET_RULE: str = "namespace-path"
@@ -17,17 +18,24 @@ priv const NAMESPACE_PATH_MULTI_NS_RULE: str = "namespace-path/multi-ns"
 priv const NAMESPACE_PATH_MIXED_DIR_RULE: str = "namespace-path/mixed-dir"
 priv const NAMESPACE_PATH_ROOT_LABEL: str = "<root>"
 
-/// One distinct top-level namespace active in a production `.blood` file.
+/// One distinct lexical top-level namespace active in a production `.blood` file.
 @derive(std.Eq)
 priv struct NamespaceDecl {
     priv ns: str,
     priv line: u64,
 }
 
-/// Distinct top-level namespaces collected for one production `.blood` file.
+/// Distinct lexical top-level namespaces collected for one production `.blood` file.
 priv struct FileNamespaces {
     priv path: str,
     priv decls: Vec<NamespaceDecl>,
+}
+
+/// Structured `(dir, ns)` pair sorted deterministically for `namespace-path/mixed-dir` grouping.
+@derive(std.Eq, std.Ord)
+priv struct DirNamespace {
+    priv dir: str,
+    priv ns: str,
 }
 
 @derive(Copy, std.Eq)
@@ -53,12 +61,6 @@ priv fn namespace_path_is_prod_blood(path: str) -> bool {
         return false
     }
     true
-}
-
-/// Returns `true` when `c` is horizontal Blood trivia skipped by `compiler/syntax/parse/lex.blood`
-/// (`' '`, `'\t'`, VT `0x0B`, FF `0x0C`).
-priv fn namespace_path_is_hspace(c: u8) -> bool {
-    c == ' ' || c == '\t' || c == 0x0bu8 || c == 0x0cu8
 }
 
 /// Skips an optional byte-0 UTF-8 BOM and byte-0 `#!` shebang line, matching `lex_script_start`
@@ -90,7 +92,7 @@ priv fn namespace_path_skip_manifest_trivia(b: [u8], start: u64) -> u64 {
     let i: u64 = start
     while i < n {
         let c: u8 = b[i]
-        if namespace_path_is_hspace(c) || c == '\n' || c == '\r' {
+        if kz_is_ws(c) || c == '\n' || c == '\r' {
             i += 1u64
             continue
         }
@@ -156,14 +158,14 @@ priv fn namespace_path_record_ns(
     }
 }
 
-/// Extracts distinct top-level namespaces active in production Blood file `path` using
+/// Extracts distinct lexical top-level namespaces active in production Blood file `path` using
 /// `kz_lex_scan_bytes(..., KzLexMode.Blood, ...)`:
 /// - Skips nested `*/workspace.blood` files whose contents are genuine `Workspace {` manifests.
 /// - Handles byte-0 BOM, `#!` shebang, `\r\n`/`\n`/bare `\r` line breaks, VT/FF trivia, and
 ///   multiline `namespace` headers (`namespace foo\n.bar;`, `namespace foo.\nbar;`, etc.).
 /// - Records the inherited default namespace (`"std"` under `std/`, `"<root>"` elsewhere) when
 ///   top-level code precedes any explicit `namespace` declaration.
-/// - Fails closed (`.Err`) if EOF is reached inside an unterminated string literal.
+/// - Fails closed (`.Err`) on unterminated string/char literals or unbalanced delimiters at EOF.
 priv fn namespace_path_scan_file(path: str, source: str) -> Result<Vec<NamespaceDecl>, str> {
     if path.ends_with("/workspace.blood") && namespace_path_is_workspace_manifest(source) {
         return .Ok([])
@@ -200,12 +202,15 @@ priv fn namespace_path_scan_file(path: str, source: str) -> Result<Vec<Namespace
         }
         buf.clear()
         kz_lex_scan_bytes(mut lex, raw[pos..end], KzLexMode.Blood, mut buf)
+        if lex.unterminated_char {
+            return .Err("${path}: unterminated char literal")
+        }
         let code: [u8] = buf.view_of()
         let m: u64 = code.len()
         let i: u64 = 0u64
         while i < m {
             let c: u8 = code[i]
-            if namespace_path_is_hspace(c) {
+            if kz_is_ws(c) {
                 i += 1u64
                 continue
             }
@@ -323,7 +328,10 @@ priv fn namespace_path_scan_file(path: str, source: str) -> Result<Vec<Namespace
     }
 
     if kz_lex_unterminated(lex) {
-        return .Err("${path}: unterminated string literal")
+        return .Err("${path}: unterminated literal")
+    }
+    if bdepth != 0u64 || pdepth != 0u64 || sdepth != 0u64 {
+        return .Err("${path}: unbalanced delimiter")
     }
     if header is .AfterSegment { .. } {
         namespace_path_record_ns(cur_ns, cur_line, mut seen, mut out)
@@ -334,10 +342,10 @@ priv fn namespace_path_scan_file(path: str, source: str) -> Result<Vec<Namespace
 /// Converts scanned file namespaces into `namespace-path/multi-ns` and `namespace-path/mixed-dir`
 /// ratchet findings (one finding per distinct namespace inside a violating file or directory) so
 /// `ratchet_diff_findings` catches brand-new violations and newly introduced or swapped namespaces
-/// while allowing edits, reductions, file renames, and pure directory renames.
+/// while allowing edits, reductions, file renames, and injective pure directory renames.
 priv fn namespace_path_build_findings(entries: [FileNamespaces]) -> Vec<RatchetFinding> {
     let findings: Vec<RatchetFinding> = []
-    let dir_pairs: Vec<str> = []
+    let dir_pairs: Vec<DirNamespace> = []
 
     for entry in entries {
         if entry.decls.len() > 1u64 {
@@ -359,26 +367,24 @@ priv fn namespace_path_build_findings(entries: [FileNamespaces]) -> Vec<RatchetF
         let dir: str = std.path.parent(entry.path) ?? ""
         if dir.len() > 0u64 && entry.decls.len() > 0u64 {
             for d in entry.decls.view_of() {
-                dir_pairs.push("${dir}\t${d.ns}")
+                dir_pairs.push(DirNamespace { dir: dir.clone(), ns: d.ns.clone() })
             }
         }
     }
 
-    ci_sort_dedup(mut dir_pairs)
+    dir_pairs.sort()
     let i: u64 = 0u64
     let total: u64 = dir_pairs.len()
     while i < total {
-        let .Some(first) = (try std.text.split_once(dir_pairs[i], "\t")).ok() else {
-            i += 1u64
-            continue
-        }
-        let dir: str = first.before
-        let ns_list: Vec<str> = [first.after]
+        let dir: str = dir_pairs[i].dir
+        let ns_list: Vec<str> = [dir_pairs[i].ns.clone()]
+        let prev_ns: str = dir_pairs[i].ns
         let j: u64 = i + 1u64
-        while j < total {
-            let .Some(next) = (try std.text.split_once(dir_pairs[j], "\t")).ok() else { break }
-            if next.before != dir { break }
-            ns_list.push(next.after)
+        while j < total && dir_pairs[j].dir == dir {
+            if dir_pairs[j].ns != prev_ns {
+                ns_list.push(dir_pairs[j].ns.clone())
+                prev_ns = dir_pairs[j].ns
+            }
             j += 1u64
         }
         if ns_list.len() > 1u64 {

@@ -540,11 +540,11 @@ priv fn DiffScope.matches(scope: DiffScope, path: str) -> Result<bool, str> {
         .StdSilentClone => .Ok(cl_is_std_path(path)),
         .FolderShape => .Ok(sh_is_counted_blood(path)),
         .NamespacePath => {
-            if !namespace_path_is_prod_blood(path) { return .Ok(false) }
+            if !path.ends_with(".blood") { return .Ok(false) }
             if !ci_pkg_path_no_traversal(path) {
                 return .Err("invalid path in diff: ${std.text.fmt_quoted(path)}")
             }
-            .Ok(true)
+            .Ok(namespace_path_is_prod_blood(path))
         },
         .Lint { scopes } => DiffScope.is_lint_path(path, scopes.view_of()),
     }
@@ -1069,10 +1069,8 @@ priv fn folder_shape_list_worktree(root: str) -> Result<Vec<str>, str> needs { s
     .Ok(kept)
 }
 
-/// Evaluates `folder-shape` regressions between the merge base of `req.base_ref` and `req.head`
-/// without mutating the working tree or consulting `tools/folder-shape-ratchet.tsv`. When no
-/// counted `.blood` file under `SH_COUNTED_ROOTS` changed (`changed_files == 0`), fast-paths to
-/// a clean `0 -> 0` report without enumerating trees.
+/// Enumerates tracked (and in worktree mode, untracked non-ignored) paths under `SH_COUNTED_ROOTS`
+/// for `resolved.base_sha` and `resolved.head`.
 priv fn ratchet_diff_list_trees(
     root: str,
     resolved: ResolvedDiff,
@@ -1094,6 +1092,10 @@ priv fn ratchet_diff_list_trees(
     .Ok((base_files, head_files))
 }
 
+/// Evaluates `folder-shape` regressions between the merge base of `req.base_ref` and `req.head`
+/// without mutating the working tree or consulting `tools/folder-shape-ratchet.tsv`. When no
+/// counted `.blood` file under `SH_COUNTED_ROOTS` changed (`changed_files == 0`), fast-paths to
+/// a clean `0 -> 0` report without enumerating trees.
 priv fn ratchet_diff_folder_shape(
     req: RatchetDiffRequest,
 ) -> Result<RatchetDiffReport, str> needs { std.sys.Fs, std.sys.Process } {
@@ -1204,7 +1206,7 @@ priv fn ratchet_diff_namespace_path(
         }
         let decls: Vec<NamespaceDecl> = match namespace_path_scan_file(f, text) {
             .Ok(v) => v,
-            .Err(e) => return .Err(e),
+            .Err(_) => continue,
         }
         base_entries.push(FileNamespaces { path: f.clone(), decls })
     }
@@ -1230,32 +1232,6 @@ priv fn ratchet_diff_namespace_path(
     ))
 }
 
-priv fn ParsedLintReport.req_str(
-    obj: std.json.DocNode,
-    key: str,
-    label: str,
-) -> Result<str, str> {
-    let .Some(node) = obj.get(key) else {
-        return .Err("${label}: missing '${key}'")
-    }
-    match node.as_str() {
-        .Some(s) => .Ok(s),
-        .None => .Err("${label}: '${key}' must be a string"),
-    }
-}
-
-priv fn ParsedLintReport.opt_str(
-    obj: std.json.DocNode,
-    key: str,
-    label: str,
-) -> Result<str, str> {
-    let .Some(node) = obj.get(key) else { return .Ok("") }
-    if node.is_null() { return .Ok("") }
-    match node.as_str() {
-        .Some(s) => .Ok(s),
-        .None => .Err("${label}: '${key}' must be a string or null"),
-    }
-}
 
 priv fn ParsedLintReport.opt_nullable_u64(
     obj: std.json.DocNode,
@@ -1298,7 +1274,7 @@ priv fn ParsedLintReport.first_nonempty_line(text: str) -> str {
 }
 
 priv fn ParsedLintReport.str_field(root: std.json.DocNode, key: str) -> str {
-    match ParsedLintReport.opt_str(root, key, "") {
+    match ci_json_opt_str(root, key, "") {
         .Ok(v) => v,
         .Err(_) => "",
     }
@@ -1380,12 +1356,12 @@ priv fn ParsedLintReport.parse(
     while it.next(arr) is .Some(item) {
         let location: str = "${label} findings[${total}]"
         if !item.is_object() { return .Err("${location}: must be a JSON object") }
-        let rule: str = match ParsedLintReport.req_str(item, "rule", location) {
+        let rule: str = match ci_json_req_str(item, "rule", location) {
             .Ok(v) => v,
             .Err(e) => return .Err(e),
         }
         if rule.len() == 0u64 { return .Err("${location}: 'rule' must be non-empty") }
-        let sev: str = match ParsedLintReport.req_str(item, "severity", location) {
+        let sev: str = match ci_json_req_str(item, "severity", location) {
             .Ok(v) => v,
             .Err(e) => return .Err(e),
         }
@@ -1396,15 +1372,15 @@ priv fn ParsedLintReport.parse(
         } else {
             return .Err("${location}: unsupported severity '${sev}'")
         }
-        let definition: str = match ParsedLintReport.opt_str(item, "def_name", location) {
+        let definition: str = match ci_json_opt_str(item, "def_name", location) {
             .Ok(v) => v,
             .Err(e) => return .Err(e),
         }
-        let message: str = match ParsedLintReport.opt_str(item, "message", location) {
+        let message: str = match ci_json_opt_str(item, "message", location) {
             .Ok(v) => v,
             .Err(e) => return .Err(e),
         }
-        if ParsedLintReport.opt_str(item, "suggestion", location) is .Err(e) {
+        if ci_json_opt_str(item, "suggestion", location) is .Err(e) {
             return .Err(e)
         }
         let file: str = ""
@@ -1412,7 +1388,7 @@ priv fn ParsedLintReport.parse(
         if item.get("span") is .Some(span) && !span.is_null() {
             let span_location: str = "${location}.span"
             if !span.is_object() { return .Err("${span_location}: must be an object or null") }
-            file = match ParsedLintReport.opt_str(span, "file", span_location) {
+            file = match ci_json_opt_str(span, "file", span_location) {
                 .Ok(v) => v,
                 .Err(e) => return .Err(e),
             }

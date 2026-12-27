@@ -123,8 +123,11 @@ namespace std.test;
     let .Ok(ws_mod) = namespace_path_scan_file("pkg/foo/workspace.blood", "namespace stray;\npub fn f() -> u64 { 1u64 }\n") else { assert false; return }
     assert ws_mod.len() == 1u64 && ws_mod[0u64].ns == "stray"
 
-    // Unterminated string literal fails closed.
+    // Unterminated string/char literals and unbalanced delimiters fail closed.
     assert namespace_path_scan_file("pkg/a/bad.blood", "namespace a;\npub const S: str = \"unclosed\n") is .Err(_)
+    assert namespace_path_scan_file("pkg/a/bad.blood", "namespace a;\npub const C: u8 = 'x") is .Err(_)
+    assert namespace_path_scan_file("pkg/a/bad.blood", "namespace a;\npub fn f() { let c = ' }\nnamespace b;\n") is .Err(_)
+    assert namespace_path_scan_file("pkg/a/bad.blood", "namespace a;\npub fn f() {\nnamespace b;\n") is .Err(_)
 }
 
 test "namespace_path_is_prod_blood scopes to std/pkg/compiler/apps non-test production files" {
@@ -200,6 +203,26 @@ test "namespace_path_build_findings + ratchet_diff_findings catches new multi-ns
     ])
     let r_clean: RatchetDiffReport = ratchet_diff_findings(base_multi.view_of(), head_clean.view_of(), [], [])
     assert r_clean.added == 0u64 && r_clean.resolved == 4u64
+
+    // Dir rename negative cases: 2-into-1 merge, partial split, and rename into existing dir are refused.
+    assert namespace_path_dir_renames(
+        ["pkg/d1/a.blood", "pkg/d2/b.blood"],
+        ["pkg/merged/a.blood", "pkg/merged/b.blood"],
+        [
+            PathRewrite { from: "pkg/d1/a.blood", to: "pkg/merged/a.blood" },
+            PathRewrite { from: "pkg/d2/b.blood", to: "pkg/merged/b.blood" },
+        ],
+    ).len() == 0u64
+    assert namespace_path_dir_renames(
+        ["pkg/d1/a.blood", "pkg/d1/b.blood"],
+        ["pkg/d1/a.blood", "pkg/d2/b.blood"],
+        [PathRewrite { from: "pkg/d1/b.blood", to: "pkg/d2/b.blood" }],
+    ).len() == 0u64
+    assert namespace_path_dir_renames(
+        ["pkg/d1/a.blood", "pkg/existing/x.blood"],
+        ["pkg/existing/a.blood", "pkg/existing/x.blood"],
+        [PathRewrite { from: "pkg/d1/a.blood", to: "pkg/existing/a.blood" }],
+    ).len() == 0u64
 }
 
 test "run_ci_ratchet_diff --ratchet namespace-path: worktree, commit, dir rename, symlink fail-closed, shadow, cleanup" {
