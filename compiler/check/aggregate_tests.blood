@@ -2368,6 +2368,8 @@ pub trait Default { fn default() -> Self }
 impl Default for u64 { fn default() -> Self { 0u64 } }
 impl Default for bool { fn default() -> Self { true } }
 impl Default for [u64; 1] { fn default() -> Self { [0u64] } }
+impl Default for Option<u64> { fn default() -> Self { .None } }
+impl Default for Vec<u64> { fn default() -> Self { [] } }
 """
 
 priv fn generic_update_run(body: str, extra: str = "") -> u64 fails {
@@ -2928,4 +2930,39 @@ test "generic struct update seeds type arguments from move, field, and call base
         }
         """
     assert seal_parity(seal_open, seal_explicit)?
+}
+
+test "generic struct update keeps typed-sibling branches eager and allows linear provide in deferred field" {
+    let extra = """
+        ${GENERIC_UPDATE_SCOPE_EXTRA}
+        pub struct VBox<A> { pub a: A }
+        impl<A: std.Default> std.Default for VBox<A> { fn default() -> Self { VBox { a: std.Default.default() } } }
+        impl MakeCfg for Option<u64> { fn make() -> Config<Option<u64>> { Config { a: .None, b: true } } }
+        pub fn mk_opt() -> Option<u64> fails { E } { .Some(1u64) }
+        pub fn mk_vec() -> Vec<u64> { [1u64] }
+        pub fn mk_pair_opt() -> Pair<Option<u64>, bool> { Pair { a: .Some(1u64), b: true } }
+        pub fn fail_u8() -> u8 fails { E } { fail E {} }
+        pub linear struct Fd { pub v: u64 }
+        pub fn close_fd(move fd: Fd) { let Fd { v: _ } = fd }
+        pub service Svc { fn get() -> u8 }
+        pub layer L(move fd: Fd, tag: u8): Svc {
+            let held: Fd = move fd
+            defer close_fd(move held)
+            fn get() -> u8 { tag }
+        }
+        """
+    let ok_cases = [
+        "let c = Config { a: try { mk_opt()? } catch { E => .None }, ..MakeCfg.make() }; if c.a is .Some { 1u64 } else { 0u64 }",
+        "let w = WithDef { a: try { mk_opt()? } catch { E => .None }, ..std.Default.default() }; if w.a is .Some { 1u64 } else { 0u64 }",
+        "let p = Pair { a: try { mk_opt()? } catch { E => .None }, ..Pair { a: .None, b: true } }; if p.a is .Some { 1u64 } else { 0u64 }",
+        "let p = Pair { a: [try { mk_opt()? } catch { E => .None }], ..Pair { a: [.None], b: true } }; if p.a[0] is .Some { 1u64 } else { 0u64 }",
+        "let flag = true; let b = VBox { a: if flag { mk_vec() } else { [] }, ..std.Default.default() }; b.a.len()",
+        "let flag = false; let b = VBox { a: match flag { true => mk_vec(), false => [] }, ..std.Default.default() }; b.a.len()",
+        "let fd = Fd { v: 1u64 }; let p = Pair { a: provide { L(move fd, 7u8) } { .None }, ..mk_pair_opt() }; if p.a is .None { 1u64 } else { 0u64 }",
+    ]
+    for body in ok_cases {
+        assert generic_update_code(body, extra)? == "ok"
+    }
+    let bad_prov = "let fd = Fd { v: 1u64 }; let _ = try { Pair { a: provide { L(move fd, fail_u8()?) } { .None }, ..mk_pair_opt() } } catch { E => mk_pair_opt() }; 0u64"
+    assert generic_update_code(bad_prov, extra)? == "linear_not_consumed"
 }
