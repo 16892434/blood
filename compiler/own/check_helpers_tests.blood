@@ -526,6 +526,7 @@ fn ok() needs { std.tasks.Tasks } {
         }
     }
     assert exit_oi < tnops
+    assert exit_oi < tc.oracle.op_exits_scope.len() && tc.oracle.op_exits_scope[exit_oi]
     let exit_args: Vec<blood.cfg.Arg> = match tc.cfg.ops.rows[exit_oi] {
         blood.cfg.Op.Call { args, .. } => args.clone()
         _ => []
@@ -538,11 +539,11 @@ fn ok() needs { std.tasks.Tasks } {
     assert tstride > 0
     tc.live.after_op_active = []
     let t_empty = CheckResult { diags: [] }
-    check_task_consume(tc.cfg, tp.env, tc.domains, tc.flow, tc.live, tc.oracle, tcur, exit_id, mut t_empty)
+    check_task_consume(tc.cfg, tc.domains, tc.flow, tc.live, tc.oracle, tcur, exit_id, mut t_empty)
     assert t_empty.diags.len() == 0
     tc.live.after_op_active = Vec.filled(exit_oi * tstride + tstride - 1, ~0u64)
     let t_partial = CheckResult { diags: [] }
-    check_task_consume(tc.cfg, tp.env, tc.domains, tc.flow, tc.live, tc.oracle, tcur, exit_id, mut t_partial)
+    check_task_consume(tc.cfg, tc.domains, tc.flow, tc.live, tc.oracle, tcur, exit_id, mut t_partial)
     assert t_partial.diags.len() == 0
 }
 
@@ -1270,11 +1271,12 @@ test "Term.Interrupt keeps mut params live in mode_term_gen, live_term, and solv
     let f_v = solve_flow(g_view, empty_sigs, d_v, m_v, o_v)?
     let hw = (d_v.view_slots.len() + 63) / 64
     assert hw > 0
+    let frame_mask_v = live_scope_frame_mask(g_view, d_v)
     let holders_i = LiveBits { bits: Vec.filled(hw, 0u64) }
-    live_term(g_view, d_v, f_v, blood.cfg.Term.Interrupt, mut holders_i, .Skip)
+    live_term(g_view, d_v, f_v, blood.cfg.Term.Interrupt, mut holders_i, .Skip, frame_mask_v)
     assert holders_i.bits.any(|w| w != 0)
     let holders_t = LiveBits { bits: Vec.filled(hw, 0u64) }
-    live_term(g_view, d_v, f_v, blood.cfg.Term.Trap { kind: compiler.BirTrapKind.BoundsCheck }, mut holders_t, .Keep)
+    live_term(g_view, d_v, f_v, blood.cfg.Term.Trap { kind: compiler.BirTrapKind.BoundsCheck }, mut holders_t, .Keep, frame_mask_v)
     assert !holders_t.bits.any(|w| w != 0)
 
     let g_p = term_exit_param_cfg(blood.Ordinal.of(1), blood.Binder.Mut, blood.cfg.Term.Interrupt)

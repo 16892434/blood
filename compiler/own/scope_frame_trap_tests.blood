@@ -3,29 +3,22 @@
 /// a task join retires them.
 namespace blood.own;
 
-priv const SFT_PRELUDE: str = """
+priv const SFT_HELPERS: str = """
 namespace std.test;
 pub service Asserts { fn check(site: u64, ok: bool); }
 namespace std.tasks;
-@derive(Copy) struct CancelToken { priv a: u64, priv b: u64 }
-struct ScopeFrame { x: u64 }
-linear struct Task<T, E> { x: u64 }
-service Tasks {
-    fn scope_enter(p: CancelToken, mc: u64) -> ScopeFrame from {}
-    fn scope_exit(f: ScopeFrame)
-    fn fork(f: ScopeFrame, job: () -> ()) -> Task<(), u64> from {}
-    fn join_raw(move t: Task<(), u64>)
-}
-fn mk() -> CancelToken { CancelToken { a: 0u64, b: 0u64 } }
-fn cancel(move t: Task<(), u64>) { let Task { x: _ } = t }
+fn mk() -> CancelToken { make_cancel_token(0u64, 0u64) }
+fn cancel(move t: Task<(), NoError>) { let _ = task_unwrap<(), NoError>(move t) }
 fn make_str() -> str { "abcdefghijklmnopqrstuvwxyz".clone() }
 fn peek(s: str) -> u64 { let _ = s; 1u64 }
 fn eat(move s: str) { let _ = s }
 fn touch(mut s: str) { s = "z".clone() }
 """
 
+priv fn sft_src(body: str) -> str { "${OWN_TASK_STD}${SFT_HELPERS}${body}\n" }
+
 priv fn sft_verdict(body: str, want: str) -> str fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
-    probe_actual(compile_probe_closed_home("${SFT_PRELUDE}${body}\n", want)?)
+    probe_actual(compile_probe_closed_home(sft_src(body), want)?)
 }
 
 /// Redirects every `Term.Trap` block in `g` to a fresh empty `Goto` self-loop block (an exitless
@@ -50,7 +43,7 @@ priv fn sft_traps_to_self_loop(mut g: blood.cfg.Cfg) -> u64 fails { std.NotFound
 }
 
 priv fn sft_codes(body: str, want: str) -> Vec<str> fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
-    let p = compile_probe_closed_home("${SFT_PRELUDE}${body}\n", want)?
+    let p = compile_probe_closed_home(sft_src(body), want)?
     if p.cfg.blocks.rows.len() == 0 { return [p.verdict] }
     try {
         let _ = check_body_full(p.cfg, p.env, p.callees, Option<u32>.None)?
@@ -94,35 +87,35 @@ priv fn sft_drops_str_on_non_exit(checked: CheckedBody) -> bool {
 test "scope frame keeps captured borrows active across Trap and Unreachable until join or exit" {
     let cases: Vec<(str, str, str)> = [
         // View capture mutated or moved on a Trap branch is refused.
-        ("trap_mut_view", "fn f(c: bool) needs { Tasks } { let data = make_str(); let sf = Tasks.scope_enter(mk(), 0u64); let t = Tasks.fork(sf) { => let _ = peek(data) }; if c { data = make_str(); assert false }; Tasks.join_raw(move t); Tasks.scope_exit(sf) }", "live_view"),
-        ("trap_move_view", "fn f(c: bool) needs { Tasks } { let data = make_str(); let sf = Tasks.scope_enter(mk(), 0u64); let t = Tasks.fork(sf) { => let _ = peek(data) }; if c { eat(move data); assert false }; Tasks.join_raw(move t); Tasks.scope_exit(sf) }", "live_view"),
+        ("trap_mut_view", "fn f(c: bool) needs { Tasks } { let data = make_str(); let sf = Tasks.scope_enter(mk(), std.Option.None); let t = Tasks.fork(sf) { => let _ = peek(data) }; if c { data = make_str(); assert false }; Tasks.join_raw(move t); Tasks.scope_exit(sf) }", "live_view"),
+        ("trap_move_view", "fn f(c: bool) needs { Tasks } { let data = make_str(); let sf = Tasks.scope_enter(mk(), std.Option.None); let t = Tasks.fork(sf) { => let _ = peek(data) }; if c { eat(move data); assert false }; Tasks.join_raw(move t); Tasks.scope_exit(sf) }", "live_view"),
         // wired `std.test.Asserts` lowers `assert false` to `Op.Assert` + `Unreachable`.
-        ("unreach_mut_view", "fn f(c: bool) needs { Tasks, std.test.Asserts } { let data = make_str(); let sf = Tasks.scope_enter(mk(), 0u64); let t = Tasks.fork(sf) { => let _ = peek(data) }; if c { data = make_str(); assert false }; Tasks.join_raw(move t); Tasks.scope_exit(sf) }", "live_view"),
+        ("unreach_mut_view", "fn f(c: bool) needs { Tasks, std.test.Asserts } { let data = make_str(); let sf = Tasks.scope_enter(mk(), std.Option.None); let t = Tasks.fork(sf) { => let _ = peek(data) }; if c { data = make_str(); assert false }; Tasks.join_raw(move t); Tasks.scope_exit(sf) }", "live_view"),
         // after `cancel` (without joining), mutating on a Trap branch is still refused.
-        ("trap_cancel_mut", "fn f(c: bool) needs { Tasks } { let data = make_str(); let sf = Tasks.scope_enter(mk(), 0u64); let t = Tasks.fork(sf) { => let _ = peek(data) }; cancel(move t); if c { data = make_str(); assert false }; Tasks.scope_exit(sf) }", "live_view"),
+        ("trap_cancel_mut", "fn f(c: bool) needs { Tasks } { let data = make_str(); let sf = Tasks.scope_enter(mk(), std.Option.None); let t = Tasks.fork(sf) { => let _ = peek(data) }; cancel(move t); if c { data = make_str(); assert false }; Tasks.scope_exit(sf) }", "live_view"),
         // Inner lexical scope ending before Trap while a cancelled task still borrows it.
-        ("trap_inner_scope", "fn f() needs { Tasks } { let sf = Tasks.scope_enter(mk(), 0u64); { let data = make_str(); let t = Tasks.fork(sf) { => let _ = peek(data) }; cancel(move t) }; assert false }", "view_escapes"),
+        ("trap_inner_scope", "fn f() needs { Tasks } { let sf = Tasks.scope_enter(mk(), std.Option.None); { let data = make_str(); let t = Tasks.fork(sf) { => let _ = peek(data) }; cancel(move t) }; assert false }", "view_escapes"),
         // ScopeFrame parameter cannot retain a helper-local borrow on Trap.
         ("param_local_trap", "fn f(sf: ScopeFrame) needs { Tasks } { let data = make_str(); let t = Tasks.fork(sf) { => let _ = peek(data) }; cancel(move t); assert false }", "view_escapes"),
         // caller-borrowed view parameter remains allowed on Trap.
         ("param_view_trap", "fn f(sf: ScopeFrame, data: str) needs { Tasks } { let t = Tasks.fork(sf) { => let _ = peek(data) }; cancel(move t); assert false }", "accepted"),
         // Non-regression: after scope_exit, mutation and ScopeEnd before Trap remain allowed.
-        ("after_exit_mut", "fn f() needs { Tasks } { let data = make_str(); let sf = Tasks.scope_enter(mk(), 0u64); let t = Tasks.fork(sf) { => let _ = peek(data) }; cancel(move t); Tasks.scope_exit(sf); data = make_str(); assert false }", "accepted"),
-        ("after_exit_scope", "fn f() needs { Tasks } { { let data = make_str(); let sf = Tasks.scope_enter(mk(), 0u64); let t = Tasks.fork(sf) { => let _ = peek(data) }; cancel(move t); Tasks.scope_exit(sf) }; assert false }", "accepted"),
+        ("after_exit_mut", "fn f() needs { Tasks } { let data = make_str(); let sf = Tasks.scope_enter(mk(), std.Option.None); let t = Tasks.fork(sf) { => let _ = peek(data) }; cancel(move t); Tasks.scope_exit(sf); data = make_str(); assert false }", "accepted"),
+        ("after_exit_scope", "fn f() needs { Tasks } { { let data = make_str(); let sf = Tasks.scope_enter(mk(), std.Option.None); let t = Tasks.fork(sf) { => let _ = peek(data) }; cancel(move t); Tasks.scope_exit(sf) }; assert false }", "accepted"),
         // Non-regression: scope_exit in an earlier basic block clears the frame across edges.
-        ("after_exit_xblock", "fn f(c: bool) needs { Tasks } { let data = make_str(); let sf = Tasks.scope_enter(mk(), 0u64); let t = Tasks.fork(sf) { => let _ = peek(data) }; cancel(move t); Tasks.scope_exit(sf); if c { let _ = 1u64 }; data = make_str(); assert false }", "accepted"),
+        ("after_exit_xblock", "fn f(c: bool) needs { Tasks } { let data = make_str(); let sf = Tasks.scope_enter(mk(), std.Option.None); let t = Tasks.fork(sf) { => let _ = peek(data) }; cancel(move t); Tasks.scope_exit(sf); if c { let _ = 1u64 }; data = make_str(); assert false }", "accepted"),
         // Non-regression: after join_raw, mutation before Trap remains allowed.
-        ("after_join_mut", "fn f() needs { Tasks } { let data = make_str(); let sf = Tasks.scope_enter(mk(), 0u64); let t = Tasks.fork(sf) { => let _ = peek(data) }; Tasks.join_raw(move t); data = make_str(); assert false }", "accepted"),
+        ("after_join_mut", "fn f() needs { Tasks } { let data = make_str(); let sf = Tasks.scope_enter(mk(), std.Option.None); let t = Tasks.fork(sf) { => let _ = peek(data) }; Tasks.join_raw(move t); data = make_str(); assert false }", "accepted"),
         // Non-regression: branching or looping before joining a task on a trapping path is allowed.
         ("param_pre_join_branch", "fn f(sf: ScopeFrame, c: bool) needs { Tasks } { let data = make_str(); let t = Tasks.fork(sf) { => let _ = peek(data) }; if c { let _ = 1u64 }; Tasks.join_raw(move t); assert false }", "accepted"),
         ("param_pre_join_loop", "fn f(sf: ScopeFrame, n: u64) needs { Tasks } { let data = make_str(); let t = Tasks.fork(sf) { => let _ = peek(data) }; let i = 0u64; while i < n { i += 1u64 }; Tasks.join_raw(move t); assert false }", "accepted"),
         ("param_loop_no_join_trap", "fn f(sf: ScopeFrame, n: u64) needs { Tasks } { let data = make_str(); let t = Tasks.fork(sf) { => let _ = peek(data) }; let i = 0u64; while i < n { i += 1u64 }; cancel(move t); assert false }", "view_escapes"),
         // Using a Task after scope_exit is still refused.
-        ("task_past_exit", "fn f() needs { Tasks } { let data = make_str(); let sf = Tasks.scope_enter(mk(), 0u64); let t = Tasks.fork(sf) { => let _ = peek(data) }; Tasks.scope_exit(sf); Tasks.join_raw(move t) }", "live_view"),
+        ("task_past_exit", "fn f() needs { Tasks } { let data = make_str(); let sf = Tasks.scope_enter(mk(), std.Option.None); let t = Tasks.fork(sf) { => let _ = peek(data) }; Tasks.scope_exit(sf); Tasks.join_raw(move t) }", "live_view"),
         // Exiting on only one branch leaves the frame's borrow active after the join.
-        ("partial_exit", "fn f(c: bool) needs { Tasks } { let data = make_str(); let sf = Tasks.scope_enter(mk(), 0u64); let t = Tasks.fork(sf) { => let _ = peek(data) }; cancel(move t); if c { Tasks.scope_exit(sf) }; data = make_str(); assert false }", "live_view"),
+        ("partial_exit", "fn f(c: bool) needs { Tasks } { let data = make_str(); let sf = Tasks.scope_enter(mk(), std.Option.None); let t = Tasks.fork(sf) { => let _ = peek(data) }; cancel(move t); if c { Tasks.scope_exit(sf) }; data = make_str(); assert false }", "live_view"),
         // Exiting an inner frame does not clear an outer frame's active borrow.
-        ("nested_exit", "fn f() needs { Tasks } { let data = make_str(); let sf1 = Tasks.scope_enter(mk(), 0u64); let t1 = Tasks.fork(sf1) { => let _ = peek(data) }; cancel(move t1); let sf2 = Tasks.scope_enter(mk(), 0u64); Tasks.scope_exit(sf2); data = make_str(); assert false }", "live_view"),
+        ("nested_exit", "fn f() needs { Tasks } { let data = make_str(); let sf1 = Tasks.scope_enter(mk(), std.Option.None); let t1 = Tasks.fork(sf1) { => let _ = peek(data) }; cancel(move t1); let sf2 = Tasks.scope_enter(mk(), std.Option.None); Tasks.scope_exit(sf2); data = make_str(); assert false }", "live_view"),
     ]
     let bad = ""
     for (name, body, want) in cases {
@@ -132,14 +125,14 @@ test "scope frame keeps captured borrows active across Trap and Unreachable unti
     // Mut capture: `cx_spawn` rejects non-`all`/`race` `mut` captures with
     // `worker_violation` at the fork; verify `live_view` is also reported on the Trap branch.
     for (name, stmt) in [("trap_mut_write", "data = make_str()"), ("trap_mut_read", "let _ = peek(data)")] {
-        let codes = sft_codes("fn f(c: bool) needs { Tasks } { let data = make_str(); let sf = Tasks.scope_enter(mk(), 0u64); let t = Tasks.fork(sf) { => touch(mut data) }; if c { ${stmt}; assert false }; Tasks.join_raw(move t); Tasks.scope_exit(sf) }", ".f")?
+        let codes = sft_codes("fn f(c: bool) needs { Tasks } { let data = make_str(); let sf = Tasks.scope_enter(mk(), std.Option.None); let t = Tasks.fork(sf) { => touch(mut data) }; if c { ${stmt}; assert false }; Tasks.join_raw(move t); Tasks.scope_exit(sf) }", ".f")?
         if !codes.contains("live_view") { let got = ""; for c in codes { if got.len() > 0 { got.push(",") }; got.push(c) }; bad.push("${name}=${got}(want live_view); ") }
     }
     std.r#test.assert_msg(bad == "", bad)
 }
 
 test "scope frame suppresses captured owner drops on Trap and exitless cycles" {
-    let ok_src = "${SFT_PRELUDE}fn f(c: bool) needs { Tasks } { let data = make_str(); let sf = Tasks.scope_enter(mk(), 0u64); let t = Tasks.fork(sf) { => let _ = peek(data) }; cancel(move t); if c { assert false }; Tasks.scope_exit(sf) }\n"
+    let ok_src = sft_src("fn f(c: bool) needs { Tasks } { let data = make_str(); let sf = Tasks.scope_enter(mk(), std.Option.None); let t = Tasks.fork(sf) { => let _ = peek(data) }; cancel(move t); if c { assert false }; Tasks.scope_exit(sf) }")
     let p = compile_probe_closed_home(ok_src, ".f")?
     assert p.verdict == "accepted"
     let checked = check_body_full(p.cfg.clone(), p.env, p.callees, Option<u32>.None)?
@@ -152,27 +145,60 @@ test "scope frame suppresses captured owner drops on Trap and exitless cycles" {
     assert !sft_drops_str_on_non_exit(checked_loop)
 
     // mutating data before an exitless cycle is refused.
-    let mut_src = "${SFT_PRELUDE}fn f(c: bool) needs { Tasks } { let data = make_str(); let sf = Tasks.scope_enter(mk(), 0u64); let t = Tasks.fork(sf) { => let _ = peek(data) }; cancel(move t); if c { data = make_str(); assert false }; Tasks.scope_exit(sf) }\n"
+    let mut_src = sft_src("fn f(c: bool) needs { Tasks } { let data = make_str(); let sf = Tasks.scope_enter(mk(), std.Option.None); let t = Tasks.fork(sf) { => let _ = peek(data) }; cancel(move t); if c { data = make_str(); assert false }; Tasks.scope_exit(sf) }")
     let pm = compile_probe_closed_home(mut_src, ".f")?
     let gm = pm.cfg.clone()
     assert sft_traps_to_self_loop(mut gm)? > 0u64
     assert sft_check_cfg_verdict(move gm, pm.env, pm.callees) == "live_view"
 
     // ScopeFrame parameter holding a local borrow in an exitless cycle is refused.
-    let par_src = "${SFT_PRELUDE}fn f(sf: ScopeFrame) needs { Tasks } { let data = make_str(); let t = Tasks.fork(sf) { => let _ = peek(data) }; cancel(move t); assert false }\n"
+    let par_src = sft_src("fn f(sf: ScopeFrame) needs { Tasks } { let data = make_str(); let t = Tasks.fork(sf) { => let _ = peek(data) }; cancel(move t); assert false }")
     let pp = compile_probe_closed_home(par_src, ".f")?
     let gp = pp.cfg.clone()
     assert sft_traps_to_self_loop(mut gp)? > 0u64
     assert sft_check_cfg_verdict(move gp, pp.env, pp.callees) == "view_escapes"
+
+    // A bounded loop before a unique join followed by an exitless cycle is accepted: only the
+    // terminal sink SCC (after the join) runs the non-exit parameter escape check.
+    let pre_src = sft_src("fn f(sf: ScopeFrame, n: u64) needs { Tasks } { let data = make_str(); let t = Tasks.fork(sf) { => let _ = peek(data) }; let i = 0u64; while i < n { i += 1u64 }; Tasks.join_raw(move t); assert false }")
+    let ppre = compile_probe_closed_home(pre_src, ".f")?
+    let gpre = ppre.cfg.clone()
+    assert sft_traps_to_self_loop(mut gpre)? > 0u64
+    assert sft_check_cfg_verdict(move gpre, ppre.env, ppre.callees) == "accepted"
+
+    // Without the join, the sink cycle after the bounded loop is still refused.
+    let noj_src = sft_src("fn f(sf: ScopeFrame, n: u64) needs { Tasks } { let data = make_str(); let t = Tasks.fork(sf) { => let _ = peek(data) }; let i = 0u64; while i < n { i += 1u64 }; cancel(move t); assert false }")
+    let pnoj = compile_probe_closed_home(noj_src, ".f")?
+    let gnoj = pnoj.cfg.clone()
+    assert sft_traps_to_self_loop(mut gnoj)? > 0u64
+    assert sft_check_cfg_verdict(move gnoj, pnoj.env, pnoj.callees) == "view_escapes"
+
+    // Two independent sink cyclic SCCs each report their own diagnostic (per-SCC dedup).
+    let two_src = sft_src("fn f(sf: ScopeFrame, c: bool) needs { Tasks } { let data = make_str(); let t = Tasks.fork(sf) { => let _ = peek(data) }; cancel(move t); if c { assert false } else { assert false } }")
+    let ptwo = compile_probe_closed_home(two_src, ".f")?
+    let gtwo = ptwo.cfg.clone()
+    assert sft_traps_to_self_loop(mut gtwo)? == 2u64
+    let two_esc = try {
+        let _ = check_body_full(move gtwo, ptwo.env, ptwo.callees, Option<u32>.None)?
+        0u64
+    } catch {
+        blood.Rejected { diags } => {
+            let k = 0u64
+            for d in diags { if d.code is blood.Code.ViewEscapes { k += 1u64 } }
+            k
+        }
+        blood.Unsupported { .. } => 0u64
+    }
+    assert two_esc == 2u64
 }
 
 test "scope frame handles cross-block scope_exit parity, lowered scope/race, and cut frame handles" {
     // Wired `std.test.Asserts` produces an actual `Term.Unreachable` block.
-    let pu = compile_probe_closed_home("${SFT_PRELUDE}fn f(c: bool) needs { Tasks, std.test.Asserts } { let data = make_str(); let sf = Tasks.scope_enter(mk(), 0u64); let t = Tasks.fork(sf) { => let _ = peek(data) }; if c { data = make_str(); assert false }; Tasks.join_raw(move t); Tasks.scope_exit(sf) }\n", ".f")?
+    let pu = compile_probe_closed_home(sft_src("fn f(c: bool) needs { Tasks, std.test.Asserts } { let data = make_str(); let sf = Tasks.scope_enter(mk(), std.Option.None); let t = Tasks.fork(sf) { => let _ = peek(data) }; if c { data = make_str(); assert false }; Tasks.join_raw(move t); Tasks.scope_exit(sf) }"), ".f")?
     assert pu.cfg.blocks.rows.any({ b => b.term is blood.cfg.Term.Unreachable })
 
     // `flow_plan_op_active` keeps `Tasks.scope_exit` active so `solve_flow` matches the reference.
-    let px = compile_probe_closed_home("${SFT_PRELUDE}fn f(c: bool) needs { Tasks } { let data = make_str(); let sf = Tasks.scope_enter(mk(), 0u64); let t = Tasks.fork(sf) { => let _ = peek(data) }; cancel(move t); Tasks.scope_exit(sf); if c { let _ = 1u64 }; data = make_str(); assert false }\n", ".f")?
+    let px = compile_probe_closed_home(sft_src("fn f(c: bool) needs { Tasks } { let data = make_str(); let sf = Tasks.scope_enter(mk(), std.Option.None); let t = Tasks.fork(sf) { => let _ = peek(data) }; cancel(move t); Tasks.scope_exit(sf); if c { let _ = 1u64 }; data = make_str(); assert false }"), ".f")?
     let dx = build_body_domains_with(px.cfg, px.env, px.callees)?
     let ox = build_callee_oracle(px.cfg, px.env, mut dx, px.callees, Option<blood.FactsSig>.None, [])?
     let mx = build_mode_with(px.cfg, px.env, dx, ox)?
@@ -192,23 +218,23 @@ test "scope frame handles cross-block scope_exit parity, lowered scope/race, and
     // `Trap` because `flow_add_frame_bits` deposits the borrow directly onto the handle slot.
     let fields = ""
     for i in 0..255u64 { fields.push("f${i}: [u64], ") }
-    let wide = "struct Wide { ${fields}h: view ScopeFrame }\nservice MakeWide { fn mk() -> Wide from {} }\nfn f() needs { Tasks, MakeWide } { let data = make_str(); let w = MakeWide.mk(); let t = Tasks.fork(w.h) { => let _ = peek(data) }; cancel(move t); data = make_str(); assert false }"
+    let wide = "struct Wide { ${fields}h: view ScopeFrame }\nservice MakeWide { fn mk() -> Wide }\nfn f() needs { Tasks, MakeWide } { let data = make_str(); let w = MakeWide.mk(); let t = Tasks.fork(w.h) { => let _ = peek(data) }; cancel(move t); data = make_str(); assert false }"
     assert sft_verdict(wide, ".f")? == "live_view"
 
     // Recursive `ScopeFrame`-bearing types behind `view` cut with `.BehindView` (outside
     // `cut_slots` / `catch_all_roots` / `unslotted_cut_roots`) stay live on `Trap`, both in the
     // same block (including staged read temps) and across a branch via `flow_extend_deepest`.
-    let rec_hdr = "struct FNode { sf: ScopeFrame, kids: std.Vec<FNode> }\nstruct Holder { h: view FNode }\nstruct HolderS { h: view [FNode] }\nservice MakeHolder { fn mk() -> Holder from {}; fn mk_s() -> HolderS from {} }\nfn sink(s: str) { let _ = s }\n"
+    let rec_hdr = "struct FNode { sf: ScopeFrame, kids: std.Vec<FNode> }\nstruct Holder { h: view FNode }\nstruct HolderS { h: view [FNode] }\nservice MakeHolder { fn mk() -> Holder; fn mk_s() -> HolderS }\nfn sink(s: str) { let _ = s }\n"
     let rec_same = "${rec_hdr}fn f() needs { Tasks, MakeHolder } { let data = make_str(); let b = MakeHolder.mk(); let t = Tasks.fork(b.h.kids[0u64].kids[0u64].sf) { => sink(data) }; cancel(move t); data = make_str(); assert false }"
     let rec_xblk = "${rec_hdr}fn f(c: bool) needs { Tasks, MakeHolder } { let data = make_str(); let b = MakeHolder.mk(); let t = Tasks.fork(b.h.kids[0u64].kids[0u64].sf) { => sink(data) }; cancel(move t); if c { let _ = 1u64 }; data = make_str(); assert false }"
     let rec_dir = "${rec_hdr}fn f(c: bool) needs { Tasks, MakeHolder } { let data = make_str(); let h = MakeHolder.mk().h; let t = Tasks.fork(h.kids[0u64].kids[0u64].sf) { => sink(data) }; cancel(move t); if c { let _ = 1u64 }; data = make_str(); assert false }"
     let rec_slice = "${rec_hdr}fn f(c: bool) needs { Tasks, MakeHolder } { let data = make_str(); let b = MakeHolder.mk_s(); let t = Tasks.fork(b.h[0u64].kids[0u64].sf) { => sink(data) }; cancel(move t); if c { let _ = 1u64 }; data = make_str(); assert false }"
-    let mid_hdr = "struct MNode { sf: ScopeFrame, mid: ([u64], std.Vec<MNode>) }\nstruct MHolder { h: view MNode }\nservice MakeM { fn mk() -> MHolder from {} }\nfn sink(s: str) { let _ = s }\n"
+    let mid_hdr = "struct MNode { sf: ScopeFrame, mid: ([u64], std.Vec<MNode>) }\nstruct MHolder { h: view MNode }\nservice MakeM { fn mk() -> MHolder }\nfn sink(s: str) { let _ = s }\n"
     let rec_mid = "${mid_hdr}fn f(c: bool) needs { Tasks, MakeM } { let data = make_str(); let b = MakeM.mk(); let t = Tasks.fork(b.h.mid.1[0u64].mid.1[0u64].sf) { => sink(data) }; cancel(move t); if c { let _ = 1u64 }; data = make_str(); assert false }"
-    let pr = compile_probe_closed_home("${SFT_PRELUDE}${rec_same}\n", ".f")?
+    let pr = compile_probe_closed_home(sft_src(rec_same), ".f")?
     let dr = build_body_domains_with(pr.cfg, pr.env, pr.callees)?
     assert dr.cut_slots.len() == 0 && dr.catch_all_roots.len() == 0 && dr.unslotted_cut_roots.len() == 0
-    let pm = compile_probe_closed_home("${SFT_PRELUDE}${rec_mid}\n", ".f")?
+    let pm = compile_probe_closed_home(sft_src(rec_mid), ".f")?
     let got_rec = "same=${probe_actual(pr)} xblk=${sft_verdict(rec_xblk, ".f")?} dir=${sft_verdict(rec_dir, ".f")?} slice=${sft_verdict(rec_slice, ".f")?} mid=${probe_actual(pm)}"
     std.r#test.assert_msg(got_rec == "same=live_view xblk=live_view dir=live_view slice=live_view mid=live_view", got_rec)
 
@@ -246,13 +272,12 @@ test "scope frame handles cross-block scope_exit parity, lowered scope/race, and
     } else { false }
     assert hit_bh
     // A cut `Root.Temp` frame handle whose own path canonicalizes to `b.h` also stays live in
-    // `live_scope_frames` when a deep projection on it did not canonicalize.
+    // `live_scope_frame_mask` when a deep projection on it did not canonicalize.
     let .Some(dt_root) = flow_root(dm, dm.tree.paths[blood.Ordinal.index(dt)].root) else { fail NotFound {} }
     assert flow_is_frame_handle(dm, dt_root) && flow_canonical_path(pm.cfg, dm, dt_root) != dt_root
     let .Some(dt_slot) = dm.path_view_slot[blood.Ordinal.index(dt_root)] else { fail NotFound {} }
-    let sink_m = LiveBits { bits: Vec.filled((dm.view_slots.len() + 63u64) / 64u64, 0u64) }
-    live_scope_frames(pm.cfg, dm, mut sink_m)
-    assert own_bit(sink_m.bits, 0u64, blood.Ordinal.index(dt_slot))
+    let mask_m = live_scope_frame_mask(pm.cfg, dm)
+    assert own_bit(mask_m, 0u64, blood.Ordinal.index(dt_slot))
 }
 
 test "scope frame trap: collapsed multi-Element ScopeFrame paths stay live on Trap" {
@@ -279,7 +304,7 @@ test "scope frame trap: collapsed multi-Element ScopeFrame paths stay live on Tr
     std.r#test.assert_msg(got == "a_same=live_view a_xblk=live_view a_leaf=live_view a_arr=live_view a_join=accepted b_xblk_lv=true b_rebind=live_view", got)
 
     // Unprojectable collapsed path under a `ScopeFrame` root yields `(false, true)`.
-    let pa = compile_probe_closed_home("${SFT_PRELUDE}${a_arr}\n", ".f")?
+    let pa = compile_probe_closed_home(sft_src(a_arr), ".f")?
     let memo = type_memo_new()
     let om = origin_memo_new()
     let bad_path = OwnPath { root: .Local { local: blood.Ordinal.of(0u64) }, steps: [.Element, .Field { index: 99u32 }], up: .None, has_element: true, has_deref: false, linear_ancestor: false, tin: 0u32, tout: 0u32 }

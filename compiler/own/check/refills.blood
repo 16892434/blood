@@ -17,7 +17,7 @@ priv fn check_block_live_holders(g: blood.cfg.Cfg, d: BodyDomains, flow: FlowRes
     let exit_off = bi * hw
     for k in 0..hw { buf[k] = live.holder_exit[exit_off + k] }
     let holders = LiveBits { bits: move buf }
-    live_term(g, d, flow, g.blocks.rows[bi].term, mut holders, frame_keep)
+    live_term(g, d, flow, g.blocks.rows[bi].term, mut holders, frame_keep, live.frame_keep_mask)
     live_save(mut ctx.hp, n * hw, holders.bits)
     let i = n
     while i > 0 {
