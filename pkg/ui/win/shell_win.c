@@ -275,8 +275,10 @@ static PFN_RegGetValueW     g_reg_get_value_w = NULL;
 #ifdef UI_WIN_TEST
 static int                  g_test_backdrop_override = -1; // -1 = live probe, 0 = off, 1 = on
 static bool                 g_test_force_no_dcomp = false;
+static bool                 g_test_fail_extend_frame = false;
 void ui_win_test_set_backdrop_override(int mode) { g_test_backdrop_override = mode; }
 void ui_win_test_force_no_dcomp(bool enable) { g_test_force_no_dcomp = enable; }
+void ui_win_test_fail_next_extend_frame(bool enable) { g_test_fail_extend_frame = enable; }
 #endif
 
 static BOOL CALLBACK win_wake_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
@@ -1250,15 +1252,23 @@ static bool apply_dwm_attributes(WinShell *s) {
         MARGINS margins = std_chrome
             ? (s->unified_toolbar ? (MARGINS){ 0, 0, 0, 1 } : (MARGINS){ -1, -1, -1, -1 })
             : (s->wants_glass ? (MARGINS){ -1, -1, -1, -1 } : (MARGINS){ 0, 0, 0, 0 });
-        HRESULT hr_m = DwmExtendFrameIntoClientArea(s->hwnd, &margins);
-        if (FAILED(hr_m)) {
-            if (s->wants_glass) {
-                if (!s->dwm_glass_applied) {
-                    (void)DwmSetWindowAttribute(s->hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &default_backdrop, sizeof(default_backdrop));
-                }
-                return false;
+        HRESULT hr_m;
+#ifdef UI_WIN_TEST
+        if (g_test_fail_extend_frame) {
+            g_test_fail_extend_frame = false;
+            hr_m = E_FAIL;
+        } else {
+            hr_m = DwmExtendFrameIntoClientArea(s->hwnd, &margins);
+        }
+#else
+        hr_m = DwmExtendFrameIntoClientArea(s->hwnd, &margins);
+#endif
+        if (FAILED(hr_m) && (s->wants_glass || s->dwm_glass_applied)) {
+            if (s->wants_glass != s->dwm_glass_applied) {
+                int prev_backdrop = s->dwm_glass_applied ? DWMSBT_TRANSIENTWINDOW : default_backdrop;
+                (void)DwmSetWindowAttribute(s->hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &prev_backdrop, sizeof(prev_backdrop));
             }
-            if (s->dwm_glass_applied) return false;
+            return false;
         }
         s->dwm_glass_applied = s->wants_glass;
     }
@@ -3198,6 +3208,7 @@ static bool init_windowed_surface(WinShell *s) {
                     .hwnd = hwnd,
                     .prefer_warp = s->prefer_warp,
                     .is_overlay = s->is_overlay,
+                    .theme_light = s->theme_light,
                 };
                 UiGpu *gpu = ui_gpu_create(&surf, s->w_pt, s->h_pt, effective_scale(s));
                 if (gpu) {
@@ -3233,6 +3244,7 @@ static bool init_windowed_surface(WinShell *s) {
                 .hwnd = hwnd,
                 .prefer_warp = s->prefer_warp,
                 .is_overlay = s->is_overlay,
+                .theme_light = s->theme_light,
             };
             UiGpu *gpu = ui_gpu_create(&surf, s->w_pt, s->h_pt, effective_scale(s));
             if (gpu) {
@@ -3825,6 +3837,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
             .hwnd = NULL,
             .prefer_warp = s->prefer_warp,
             .is_overlay = s->is_overlay,
+            .theme_light = s->theme_light,
         };
         s->gpu = ui_gpu_create(&surf, s->w_pt, s->h_pt, effective_scale(s));
         ok = (s->gpu != NULL);
@@ -4115,6 +4128,7 @@ uint64_t blood_ui_set_theme(uint64_t host, uint64_t light) {
     if (!s || light > 1uLL) return 0uLL;
     s->theme_light = (light != 0uLL);
     s->glass_dark = !s->theme_light;
+    ui_gpu_set_theme(s->gpu, s->theme_light);
     if (s->headless) return 1uLL;
     if (!s->hwnd) return 0uLL;
     BOOL dark = s->theme_light ? FALSE : TRUE;
