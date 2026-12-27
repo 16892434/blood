@@ -581,24 +581,25 @@ pub fn discover(start: str) -> Repo needs { std.sys.Fs } fails { Error, std.sys.
     }
 }
 
+/// `Fs.stat` returning `.None` on `NotFound` or `NotDir` and propagating other I/O errors.
+priv fn stat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { .Some(std.sys.Fs.stat(path)?) } catch {
+        std.sys.IoError { kind: .NotFound | .NotDir, .. } => .None,
+        _ => ?,
+    }
+}
+
 /// Opens a bare repository or linked-worktree gitdir rooted directly at `path` (requiring a valid
 /// loose-ref `HEAD` file at `path` and an `objects` directory under its resolved `commondir`, or
 /// `path` itself when `commondir` is absent). Fails `Error.BadGitFile` when `commondir` is
 /// malformed, cannot be resolved, or names no directory.
 pub fn open_bare(path: str) -> Repo needs { std.sys.Fs } fails { Error, std.sys.IoError } {
-    let abs: str = std.path.resolve(path)?
-    let st: std.sys.Stat = try { std.sys.Fs.stat(abs)? } catch {
-        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => fail Error.NotARepo,
-        std.sys.IoError { kind: std.sys.IoKind.NotDir, .. } => fail Error.NotARepo,
-        _ => ?,
-    }
-    if !(st.kind is std.sys.FileKind.Dir) { fail Error.NotARepo }
-    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let abs = std.path.resolve(path)?
+    let .Some(st) = stat_opt(abs)? else { fail .NotARepo }
+    if !(st.kind is .Dir) { fail .NotARepo }
+    let flavor = std.path.host_flavor()
     let head_path = std.path.join_in(flavor, abs, "HEAD")
-    let head_st = try { std.sys.Fs.stat(head_path)? } catch {
-        std.sys.IoError { kind: .NotFound | .NotDir, .. } => fail .NotARepo,
-        _ => ?,
-    }
+    let .Some(head_st) = stat_opt(head_path)? else { fail .NotARepo }
     if !(head_st.kind is .File) { fail .NotARepo }
     let head_bytes = try { std.sys.Fs.read_regular_bounded(head_path, MAX_POINTER_BYTES)? } catch {
         std.sys.IoError { kind: .NotFound | .NotDir | .Invalid, .. } => fail .NotARepo,
@@ -616,34 +617,26 @@ pub fn open_bare(path: str) -> Repo needs { std.sys.Fs } fails { Error, std.sys.
         std.sys.IoError { kind: .Invalid, .. } => fail .BadGitFile,
         _ => ?,
     }
-    let common_dir = match cd_opt {
-        .Some(cd_bytes) => {
-            let raw = cd_bytes.view_of()
-            if std.bytes.find_byte(raw, 0, raw.len(), 0u8) < raw.len() { fail .BadGitFile }
-            let end = raw.len()
-            while end > 0 && (raw[end - 1] == '\n' || raw[end - 1] == '\r') { end -= 1 }
-            if end == 0 { fail .BadGitFile }
-            if std.bytes.find_byte2(raw, 0, end, '\n', '\r') < end { fail .BadGitFile }
-            let line = try { std.bytes.to_str(raw[0..end])? } catch {
-                std.Malformed => fail .BadGitFile,
-            }
-            let target = std.path.join_in(flavor, abs, line)
-            let raw_st = try {
-                std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(target))?
-            } catch {
-                std.sys.IoError => fail .BadGitFile,
-            }
+    let common_dir = if cd_opt is .Some(cd_bytes) {
+        let raw = cd_bytes.view_of()
+        let end = raw.len()
+        while end > 0 && (raw[end - 1] == '\n' || raw[end - 1] == '\r') { end -= 1 }
+        if end == 0 || std.bytes.find_byte(raw, 0, end, 0u8) < end { fail .BadGitFile }
+        if std.bytes.find_byte2(raw, 0, end, '\n', '\r') < end { fail .BadGitFile }
+        try {
+            let target = std.path.join_in(flavor, abs, std.bytes.to_str(raw[0..end])?)
+            let raw_st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(target))?
             if !(raw_st.kind is .Dir) { fail .BadGitFile }
-            let resolved = try { std.path.resolve(target)? } catch {
-                std.sys.IoError => fail .BadGitFile,
-            }
-            let cd_st = try { std.sys.Fs.stat(resolved)? } catch {
-                std.sys.IoError => fail .BadGitFile,
-            }
-            if !(cd_st.kind is .Dir) { fail .BadGitFile }
+            let resolved = std.path.resolve(target)?
+            if !(std.sys.Fs.stat(resolved)?.kind is .Dir) { fail .BadGitFile }
             resolved
-        },
-        .None => abs.clone(),
+        } catch {
+            std.Malformed => fail .BadGitFile,
+            std.sys.IoError => fail .BadGitFile,
+            _ => ?,
+        }
+    } else {
+        abs.clone()
     }
     let obj_path = std.path.join_in(flavor, common_dir, "objects")
     let obj_st = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(obj_path))? } catch {
@@ -659,18 +652,11 @@ pub fn open_bare(path: str) -> Repo needs { std.sys.Fs } fails { Error, std.sys.
 /// working tree discovered by walking up from `start`.
 pub fn open(start: str) -> Repo needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let abs = std.path.resolve(start)?
-    let dot_git = std.path.join_in(std.path.host_flavor(), abs, ".git")
-    let has_dot_git = try { let _ = std.sys.Fs.stat(dot_git)?; true } catch {
-        std.sys.IoError { kind: .NotFound | .NotDir, .. } => false,
-        _ => ?,
-    }
-    if has_dot_git {
+    if stat_opt(std.path.join_in(std.path.host_flavor(), abs, ".git"))? is .Some {
         return discover(start)?
     }
-    try {
-        open_bare(start)?
-    } catch {
+    try { open_bare(start)? } catch {
         Error.NotARepo => discover(start)?,
-        e => fail e,
+        _ => ?,
     }
 }
