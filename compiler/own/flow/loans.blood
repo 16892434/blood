@@ -492,11 +492,11 @@ priv fn flow_seed_entry_loans(
         let has_steps = ctx.d.tree.paths[ix].steps.len() > 0
         // A moved value owns its storage and lends nothing, unless it may carry a borrow.
         if binder == blood.Binder.Move && handle == HandleKind.Storage && !has_steps && !flow_may_borrow(ctx.d, ctx.g.locals.rows[i].ty) { continue }
-        // Capture-free `fn` pointers hold no borrow (`tm_view_node`, `types/memo.blood`); skip
-        // unfolded `extra_view_paths` slots (such as a `buf<fn() -> ()>` element) so they do not
-        // mint a spurious `View` entry loan.
-        if vi >= ctx.d.type_slot_count && handle == HandleKind.Callable
-            && !flow_path_folded(ctx.d, path) && flow_elem_count(ctx.d, path) <= 1
+        // Capture-free `fn` pointers hold no borrow (`tm_view_node`, `types/memo.blood`).
+        // `flow_ty_node_in` projects strictly step by step via `own_project_key` without collapsing
+        // `Element` steps, so `.Some(.Fn)` is always an exact leaf (including nested-container,
+        // cut-root `extra_view_paths`, and `MAX_TYPE_DEPTH`-cut `fn` slots) with no descendants.
+        if handle == HandleKind.Callable
             && flow_ty_node_in(ctx.g, ctx.env, mut memo, ctx.g.locals.rows[i].ty, ctx.d.tree.paths[ix].steps) is .Some(.Fn)
         {
             continue

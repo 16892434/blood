@@ -431,10 +431,27 @@ priv fn flow_copy_paths(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, mut 
         match flow_collapse_path(d, from_place) { .Exact(p) | .Prefix(p) => p }
     }
     if from != from_place && !flow_has_slot(d, into) { if strong { flow_path_clear(d, mut sc, into) }; return }
-    // Read before `into` is cleared: `from` may lie under it.
+    // Read before `into` is cleared: `from` (or `from_place`) may lie under it.
     let folded = flow_folded_rows(g, d, loans, sc, from, into, Option<OwnPathId>.None)
+    // When `from_place` collapsed to a sibling path (e.g. `w.a[][].b` -> `w.a[].b`), also copy
+    // `from_place`'s own uncollapsed `extra_view_paths` subtree and folded rows before `strong`
+    // clears `into` (matching `live_path` and `check_handle_once`).
+    let extra = from != from_place && !own_path_covers(d.tree, from, from_place)
+    let extra_folded = if extra { flow_folded_rows(g, d, loans, sc, from_place, into, Option<OwnPathId>.None) } else { [] }
+    let ws = sc.word_stride.to_u64()
+    let extra_dsts: Vec<OwnPathId> = []
+    let extra_words: Vec<u64> = []
+    if extra {
+        let fpi = blood.Ordinal.index(from_place)
+        flow_copy_collect_wn(d, sc, fpi, into, d.tree.paths[fpi].steps.len(), ws, mut extra_dsts, mut extra_words)
+    }
     flow_copy_slots(d, mut sc, from, into, strong)
     for row in folded { flow_path_add(d, mut sc, row.0, row.1) }
+    for row in extra_folded { flow_path_add(d, mut sc, row.0, row.1) }
+    for ri in 0..extra_dsts.len() {
+        let base = ri * ws
+        flow_path_add(d, mut sc, extra_dsts[ri], [extra_words[base + k] for k in 0..ws])
+    }
 }
 priv fn flow_has_cut_sub(d: BodyDomains, sc: OriginScratch, sp: OwnPathId, in_catch: bool) -> bool {
     let pi = blood.Ordinal.index(sp)
