@@ -2732,13 +2732,14 @@ test "P1: -U -r keeps a replacement's newline and --json sees $0 across the bloc
     let d_ol: [u8] = data_ol.view_of()
     let blk_ol: MultiBlock = MultiBlock { start: 0, full_end: d_ol.len, first_line: 1, line_count: 2, subs: [Submatch { start: 0, end: d_ol.len }] }
     let p_ol: [u8] = b"dir/f.txt"
+    let cur_ol: PcreReplayCursor = PcreReplayCursor {}
     let out_ol: std.bytes.Bytes = std.bytes.Bytes.new()
-    let open_ol: bool = emit_multi_replace_block(mut out_ol, p_ol, d_ol, blk_ol, "X\nY\n", o_ol, fmt_ol, e_ol, true)
+    let open_ol: bool = emit_multi_replace_block(mut out_ol, p_ol, d_ol, blk_ol, "X\nY\n", o_ol, fmt_ol, e_ol, true, mut cur_ol)
     assert !open_ol && (out_ol).to_str()? == "X\ndir/f.txt:Y\n"
     let empty_ol: std.bytes.Bytes = std.bytes.Bytes.new()
-    let empty_open: bool = emit_multi_replace_block(mut empty_ol, p_ol, d_ol, blk_ol, "", o_ol, fmt_ol, e_ol, true)
+    let empty_open: bool = emit_multi_replace_block(mut empty_ol, p_ol, d_ol, blk_ol, "", o_ol, fmt_ol, e_ol, true, mut cur_ol)
     assert empty_open && empty_ol.len() == 0
-    let empty_stay: bool = emit_multi_replace_block(mut empty_ol, p_ol, d_ol, blk_ol, "", o_ol, fmt_ol, e_ol, false)
+    let empty_stay: bool = emit_multi_replace_block(mut empty_ol, p_ol, d_ol, blk_ol, "", o_ol, fmt_ol, e_ol, false, mut cur_ol)
     assert !empty_stay && empty_ol.len() == 0
 }
 
@@ -3318,8 +3319,30 @@ test "multiline only-matching skips empty segments including replacements" {
     assert o_m1_a1 == "\r\r\n"
     let (_, o_m1_a1_cap) = cli_run_slice(["-U", "--crlf", "-o", "-m1", "-A1", "-r", "$1", r"(a\r)\n|y"], "a\r\ny\n", "f", true)?
     assert o_m1_a1_cap == "a\r\r\n"
-    let (_, o_pos_ncb) = cli_run_slice(["-U", "-o", "-n", "--column", "-b", "-r", "XX", r"x\n|y"], "qq\nx\ny\n", "f", true)?
-    assert o_pos_ncb == "2:1:3:XX\n2:3:5:XX\n"
+    let (_, o_pos_ncb) = cli_run_slice(["-U", "-o", "-n", "--column", "-b", "-r", "XXXX", r"x\n|y"], "qq\nx\ny\n", "f", true)?
+    assert o_pos_ncb == "2:1:3:XXXX\n2:5:7:XXXX\n"
+    // Multiline -r captures resolve against the full input buffer (not block slices) for both
+    // default regex and PCRE, so \A/\z and lookbehinds do not falsely fire at block boundaries.
+    let (_, o_rx_a) = cli_run_slice(["-U", "-o", "-r", "$1$2$3", r"\A(a)|(a)\n|(b)"], "x\naa\nb\n", "f", true)?
+    assert o_rx_a == "a\nb\n"
+    let (_, o_rx_a_rep) = cli_run_slice(["-U", "-r", "[$1|$2|$3]", r"\A(a)|(a)\n|(b)"], "x\naa\nb\n", "f", true)?
+    assert o_rx_a_rep == "a[|a|][||b]\n"
+    let (_, o_rx_a_ml) = cli_run_slice(["-U", "-o", "-r", "[$1|$2|$3]", r"\A(x\ny)|(x)|(y)"], "qq\nx\ny\n", "f", true)?
+    assert o_rx_a_ml == "[|x|]\n[||y]\n"
+    let (_, o_rx_z_ml) = cli_run_slice(["-U", "-o", "-r", "[$1|$2|$3]", r"(x\ny\n)\z|(x)|(y)"], "x\ny\nqq\n", "f", true)?
+    assert o_rx_z_ml == "[|x|]\n[||y]\n"
+    let (_, o_rx_z_rep) = cli_run_slice(["-U", "-r", "[$1|$2|$3]", r"(x\ny\n)\z|(x)|(y)"], "x\ny\nqq\n", "f", true)?
+    assert o_rx_z_rep == "[|x|]\n[||y]\n"
+    let (_, o_rx_tail_a) = cli_run_slice(["-U", "-o", "-m1", "-A1", "-r", "[$1|$2]", r"\A(a)|(a)|Q\nQ"], "a\na\n", "f", true)?
+    assert o_rx_tail_a == "[a|]\n[|a]\n"
+    let (_, o_pc_a) = cli_run_slice(["-U", "-P", "-o", "-r", "$1$2$3", r"\A(a)|(a)\n|(b)"], "x\naa\nb\n", "f", true)?
+    assert o_pc_a == "a\nb\n"
+    let (_, o_pc_a_rep) = cli_run_slice(["-U", "-P", "-r", "[$1|$2|$3]", r"\A(a)|(a)\n|(b)"], "x\naa\nb\n", "f", true)?
+    assert o_pc_a_rep == "a[|a|][||b]\n"
+    let (_, o_pc_z_ml) = cli_run_slice(["-U", "-P", "-o", "-r", "[$1|$2|$3]", r"(x\ny\n)\z|(x)|(y)"], "x\ny\nqq\n", "f", true)?
+    assert o_pc_z_ml == "[|x|]\n[||y]\n"
+    let (_, o_pc_lb) = cli_run_slice(["-U", "-P", "-o", "-r", "[$1|$2]", r"(?<=q\n)(a)|(a)"], "q\na\nb\n", "f", true)?
+    assert o_pc_lb == "[a|]\n"
 }
 
 test "multiline vimgrep skips zero-width matches at column 1" {

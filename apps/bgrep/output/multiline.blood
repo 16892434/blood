@@ -121,11 +121,37 @@ priv fn coalesce_contiguous_blocks(blocks: [MultiBlock]) -> Vec<MultiBlock> {
     out
 }
 
+/// Expands `tpl` over `data[blk.start..blk.full_end]`, resolving `Engine.Regex` captures at each
+/// exact absolute span and `Engine.Pcre` captures via `pcre_cur` against the full `data` buffer so
+/// `\A`, `\z`, word boundaries, and lookarounds observe the real input edges rather than `blk`.
+priv fn replace_multi_block(
+    data: [u8], blk: MultiBlock, tpl: str, e: Engine, mut pcre_cur: PcreReplayCursor,
+) -> (std.bytes.Bytes, Vec<Submatch>) {
+    let caps: buf<regex.Captures> = std.buf.new<regex.Captures>()
+    if blk.subs.len() > 0 && regex.template_needs_captures(tpl) {
+        if e is Engine.Regex { matcher, .. } {
+            let sc: regex.Scratch = regex.Scratch.new()
+            for k in 0..blk.subs.len() {
+                let sm: Submatch = blk.subs[k]
+                let lo: u64 = blk.start + sm.start
+                let hi: u64 = blk.start + sm.end
+                let cap: regex.Captures = match matcher.captures_bytes_span_scratch(data, regex.Span { lo, hi }, mut sc) {
+                    .Some(c) => c,
+                    .None => regex.Captures.span(lo, hi),
+                }
+                caps.push(cap)
+            }
+        }
+    }
+    replace_range_with_spans(data, blk.start, blk.full_end, blk.subs.view_of(), caps, tpl, e, mut pcre_cur)
+}
+
 /// Emits `-o` output for a multiline block: each submatch (or replaced text) split on `\n` with
 /// per-line prefix, column, byte offset, and color (repeating match start col/offset on continuation lines).
 priv fn emit_multi_only_block(
     mut out: std.bytes.Bytes, path: [u8], data: [u8], blk: MultiBlock,
     opts: Options, fmt: Format, e: Engine, allow_whole_fallback: bool,
+    mut pcre_cur: PcreReplayCursor,
 ) {
     let chunk: [u8] = data[blk.start..blk.full_end]
     let shown: std.bytes.Bytes = shown_prefix_path(path, opts, fmt)
@@ -141,8 +167,7 @@ priv fn emit_multi_only_block(
     let rep_subs: Vec<Submatch> = Vec.new()
     let has_rep: bool = false
     if opts.replace is Option.Some(tpl) {
-        let caps: buf<regex.Captures> = line_captures_for(chunk, tpl, e)
-        let (r_buf, r_subs) = replace_line_with_spans(chunk, blk.subs.view_of(), caps, tpl, e)
+        let (r_buf, r_subs) = replace_multi_block(data, blk, tpl, e, mut pcre_cur)
         rendered = r_buf
         rep_subs = r_subs
         has_rep = true
@@ -292,22 +317,9 @@ priv fn emit_multi_replace_line(
 priv fn emit_multi_replace_block(
     mut out: std.bytes.Bytes, path: [u8], data: [u8], blk: MultiBlock,
     tpl: str, opts: Options, fmt: Format, e: Engine, open_line: bool,
+    mut pcre_cur: PcreReplayCursor,
 ) -> bool {
-    let chunk: [u8] = data[blk.start..blk.full_end]
-    let caps: buf<regex.Captures> = line_captures_for(chunk, tpl, e)
-    let rendered: std.bytes.Bytes = std.bytes.Bytes.with_capacity(chunk.len + tpl.len)
-    let rep_subs: Vec<Submatch> = Vec.with_capacity(blk.subs.len())
-    let at: u64 = 0
-    let pcre_cur: PcreReplayCursor = PcreReplayCursor {}
-    for k in 0..blk.subs.len() {
-        let sm: Submatch = blk.subs[k]
-        if sm.start > at { std.bytes.Bytes.push_bytes(mut rendered, chunk[at..sm.start]) }
-        let rs: u64 = rendered.len()
-        push_expanded_match_cur(mut rendered, chunk, sm, k, caps, tpl, e, mut pcre_cur)
-        rep_subs.push(Submatch { start: rs, end: rendered.len() })
-        at = sm.end
-    }
-    if at < chunk.len { std.bytes.Bytes.push_bytes(mut rendered, chunk[at..chunk.len]) }
+    let (rendered, rep_subs) = replace_multi_block(data, blk, tpl, e, mut pcre_cur)
     let rv: [u8] = rendered.view_of()
     if rv.len() == 0 { return open_line }
     let first_nl: u64 = std.bytes.find_byte(rv, 0, rv.len(), NL)
@@ -375,10 +387,11 @@ priv fn emit_multi_json_block(
 priv fn emit_multi_block_human(
     mut out: std.bytes.Bytes, path: [u8], data: [u8], blk: MultiBlock,
     opts: Options, fmt: Format, e: Engine, allow_whole_fallback: bool, open_line: bool,
+    mut pcre_cur: PcreReplayCursor,
 ) -> bool {
     if opts.only_matching {
         if open_line { push_line_term(mut out, fmt) }
-        emit_multi_only_block(mut out, path, data, blk, opts, fmt, e, allow_whole_fallback)
+        emit_multi_only_block(mut out, path, data, blk, opts, fmt, e, allow_whole_fallback, mut pcre_cur)
         return false
     }
     if opts.vimgrep {
@@ -387,7 +400,7 @@ priv fn emit_multi_block_human(
         return false
     }
     if opts.replace is Option.Some(tpl) {
-        return emit_multi_replace_block(mut out, path, data, blk, tpl, opts, fmt, e, open_line)
+        return emit_multi_replace_block(mut out, path, data, blk, tpl, opts, fmt, e, open_line, mut pcre_cur)
     }
     if open_line { push_line_term(mut out, fmt) }
     let chunk: [u8] = data[blk.start..blk.full_end]
@@ -464,7 +477,7 @@ priv fn scan_multi_after_tail(
 /// changes its label and counts, but cannot start another context window.
 priv fn emit_multi_after_tail(
     mut out: std.bytes.Bytes, path: [u8], data: [u8], lo: u64, hi: u64, first_ln: u64,
-    opts: Options, fmt: Format, e: Engine, mut tail: Scan,
+    opts: Options, fmt: Format, e: Engine, mut tail: Scan, mut pcre_cur: PcreReplayCursor,
 ) {
     let pos: u64 = lo
     let ln: u64 = first_ln
@@ -477,7 +490,7 @@ priv fn emit_multi_after_tail(
         let blk: MultiBlock = MultiBlock { start, full_end: pos, first_line, line_count: 1, subs: std.mem.take(mut line.matches) }
         if opts.json {
             emit_multi_json_block(mut out, path, data, blk, opts, e)
-        } else if emit_multi_block_human(mut out, path, data, blk, opts, fmt, e, true, false) {
+        } else if emit_multi_block_human(mut out, path, data, blk, opts, fmt, e, true, false, mut pcre_cur) {
             push_line_term(mut out, fmt)
         }
     }
@@ -696,6 +709,7 @@ priv fn search_multiline_slice_with(
         let pos: u64 = 0
         let ln: u64 = 1
         let open_line: bool = false
+        let pcre_cur: PcreReplayCursor = PcreReplayCursor {}
         for bi in 0..ms.blocks.len() {
             let blk: MultiBlock = ms.blocks[bi]
             if pos < blk.start {
@@ -721,7 +735,7 @@ priv fn search_multiline_slice_with(
             if opts.json {
                 emit_multi_json_block(mut sink, path, data, blk, opts, e)
             } else {
-                open_line = emit_multi_block_human(mut sink, path, data, blk, opts, fmt, e, ms.total_matches == 0, open_line)
+                open_line = emit_multi_block_human(mut sink, path, data, blk, opts, fmt, e, ms.total_matches == 0, open_line, mut pcre_cur)
             }
             pos = blk.full_end
             ln = blk.first_line + blk.line_count
@@ -768,6 +782,7 @@ priv fn search_multiline_slice_with(
     let emitted_ln: u64 = 1
     let emitted_any_in_file: bool = false
     let open_line: bool = false
+    let pcre_cur: PcreReplayCursor = PcreReplayCursor {}
     for bi in 0..ms.blocks.len() {
         let blk: MultiBlock = ms.blocks[bi]
         if has_ctx && opts.before > 0 && blk.start > emitted_end {
@@ -794,7 +809,7 @@ priv fn search_multiline_slice_with(
             emit_multi_json_block(mut sink, path, data, blk, opts, e)
         } else {
             if open_line && blk.start > emitted_end { push_line_term(mut sink, fmt); open_line = false }
-            open_line = emit_multi_block_human(mut sink, path, data, blk, opts, fmt, e, ms.total_matches == 0, open_line)
+            open_line = emit_multi_block_human(mut sink, path, data, blk, opts, fmt, e, ms.total_matches == 0, open_line, mut pcre_cur)
         }
         emitted_end = blk.full_end
         emitted_ln = blk.first_line + blk.line_count
@@ -809,7 +824,7 @@ priv fn search_multiline_slice_with(
                 if bi + 1 == ms.blocks.len() && (ms.budget_hit || reached_limit(ms.total_matches, limit)) {
                     let tail: Scan = scan_multi_after_tail(data, emitted_end, lim_end, opts, e, mut matched_lines, mut matches, mut searched)?
                     if bin_off is .Some(at) && opts.json && at < searched { searched = at }
-                    emit_multi_after_tail(mut sink, path, data, emitted_end, lim_end, emitted_ln, opts, fmt, e, mut tail)
+                    emit_multi_after_tail(mut sink, path, data, emitted_end, lim_end, emitted_ln, opts, fmt, e, mut tail, mut pcre_cur)
                 } else {
                     emit_multi_context_range(mut sink, path, data, emitted_end, lim_end, emitted_ln, opts, fmt, e)
                 }
