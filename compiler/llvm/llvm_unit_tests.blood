@@ -285,15 +285,16 @@ test "unit_fn_ir emits standalone hidden units for a 2-function module" {
     assert main_ir.contains("declare hidden fastcc noundef i8 $helper_sym(")
 }
 
-/// Registers stub defs for the `std.rt` helpers invoked by emitted `str`/`buf` type glue.
+/// Registers stub defs for the `std.rt` helpers invoked by emitted `str`/`buf`/`Box` type glue.
 pub fn fixture_add_drop_runtime(mut m: BirModule, unit_ty: u32, u64_ty: u32) -> Vec<str> {
     let triple_ty = m.types.len().to_u32()
     m.types.push(.Tuple { items: [u64_ty, u64_ty, u64_ty] })
-    let specs: [(str, u64, u32); 4] = [
+    let specs: [(str, u64, u32); 5] = [
         ("std.rt.str_clone_val", 3, triple_ty),
         ("std.rt.str_free_val", 2, unit_ty),
         ("std.rt.buf_copy_val_aligned", 6, triple_ty),
         ("std.rt.buf_free_sized", 3, unit_ty),
+        ("std.rt.box_alloc_cell", 4, u64_ty),
     ]
     let names: Vec<str> = []
     for i in 0..specs.len() {
@@ -476,7 +477,12 @@ test "typed runtime declarations preserve named types and aligns and cover every
     let ty_count: u64 = 0
     for i in 0..rt_lines.len() {
         let l = rt_lines[i]
-        if l.starts_with("define ") && !l.starts_with("define private ") && !l.contains("@blood_restore_abnormal_exit") && !l.contains("@__b2_stage_ids_ptr") { def_count = def_count + 1 }
+        // `@__blood_arena_thread_attach` is native-only (absent on wasm32) and self-declared by
+        // calling units via `emit_thread_attach_if_nz`, so it has no `RT_SIGS` row.
+        if l.starts_with("define ") && !l.starts_with("define private ")
+            && !l.contains("@blood_restore_abnormal_exit")
+            && !l.contains("@__b2_stage_ids_ptr")
+            && !l.contains("@__blood_arena_thread_attach") { def_count = def_count + 1 }
         // The root, TLS and thread-id singletons each unit declares itself, at its mode (`rt_cell_global`).
         else if l.starts_with("@__blood_rt_root ") || l.starts_with("@__blood_rt_tls ") || l.starts_with("@__blood_tls_tid ") { continue }
         else if l.starts_with("@") && l.contains(" = hidden ") { glob_count = glob_count + 1 }
@@ -735,8 +741,11 @@ test "clang-23 parses lazy @export arena teardown and runs pure, non-arena, aren
         assert ir.contains("%base_out = load ptr, ptr %base_ptr, align 8")
         assert ir.contains("br i1 %has_arena, label %arena_exit, label %done")
         assert ir.contains("arena_exit:\n  %drops_ptr = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_drops)\n  %drops_head = load ptr, ptr %drops_ptr, align 8\n  %no_drops = icmp eq ptr %drops_head, null\n  br i1 %no_drops, label %arena_fast, label %arena_restore")
+        let exit_br = "  br i1 %no_drops, label %arena_fast, label %arena_restore"
+        assert ir.contains("${exit_br}, !prof ${COLD_PROF_ELSE_WEIGHTS}\n")
         assert ir.contains("arena_fast:\n  store i64 %wm_in, ptr %wm_ptr, align 8\n  br label %arena_release_chk")
-        assert ir.contains("arena_restore:\n  call void @__blood_arena_restore(i64 %wm_in) cold\n  br label %arena_release_chk")
+        let rest_blk = "arena_restore:\n  call void @__blood_arena_restore(i64 %wm_in)\n"
+        assert ir.contains("${rest_blk}  br label %arena_release_chk")
         assert ir.contains("arena_release_chk:\n  br i1 %arena_owned, label %do_free, label %done")
         assert ir.contains("do_free:\n  call void @__blood_arena_foreign_exit()\n  br label %done")
         assert em.meta.tls.contains("@__blood_arena_base")
@@ -781,7 +790,7 @@ test "clang-23 parses lazy @export arena teardown and runs pure, non-arena, aren
         mod_ir.push("declare ptr @llvm.threadlocal.address.p0(ptr)\ndeclare void @c_adopt_and_chain()\ndeclare void @c_on_restore(i64)\ndeclare void @c_on_foreign_exit()\ndeclare void @c_on_arena_release()\ndeclare i32 @munmap(i64, i64)\n")
         mod_ir.push("define internal fastcc i8 @test_arena_release() #0 {\nentry:\n  call void @c_on_arena_release()\n  ret i8 0\n}\n")
         write_arena_scratch_reset(mut mod_ir, "internal ", Option<UnitSym>.Some { value: unit_sym("@test_arena_release")? })
-        write_arena_foreign_exit(mut mod_ir, "internal ", 8, LlvmTarget.X86_64Linux, Option<UnitSym>.None)
+        write_arena_foreign_exit(mut mod_ir, "internal ", 8, LlvmTarget.X86_64Linux)
         mod_ir = std.text.replace(mod_ir, "define internal void @__blood_arena_foreign_exit()", "define internal void @real_arena_foreign_exit()")
         mod_ir.push("define internal void @__blood_arena_foreign_exit() noinline #0 {\nentry:\n  call void @c_on_foreign_exit()\n  call void @real_arena_foreign_exit()\n  ret void\n}\n")
         mod_ir.push("define internal void @__blood_arena_restore(i64 %wm) noinline #0 {\nentry:\n  call void @c_on_restore(i64 %wm)\n  %wp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  store i64 %wm, ptr %wp, align 8\n  ret void\n}\n")
@@ -861,15 +870,18 @@ test "an embedded @export never calls pthread_setspecific in wrappers, binds onc
         assert !w.contains("label %attach") && !w.contains("xenter") && !w.contains("trap_attach") && !w.contains("trap_ret")
         assert w.contains("release:\n  call void @__blood_arena_scratch_reset()\n  br label %done")
         assert w.contains("arena_exit:\n  %drops_ptr = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_drops)\n  %drops_head = load ptr, ptr %drops_ptr, align 8\n  %no_drops = icmp eq ptr %drops_head, null\n  br i1 %no_drops, label %arena_fast, label %arena_restore")
+        let exit_br = "  br i1 %no_drops, label %arena_fast, label %arena_restore"
+        assert w.contains("${exit_br}, !prof ${COLD_PROF_ELSE_WEIGHTS}\n")
         assert w.contains("arena_fast:\n  store i64 %wm_in, ptr %wm_ptr, align 8\n  br label %arena_release_chk")
-        assert w.contains("arena_restore:\n  call void @__blood_arena_restore(i64 %wm_in) cold\n  br label %arena_release_chk")
+        let rest_blk = "arena_restore:\n  call void @__blood_arena_restore(i64 %wm_in)\n"
+        assert w.contains("${rest_blk}  br label %arena_release_chk")
         assert w.contains("arena_release_chk:\n  br i1 %arena_owned, label %release, label %done")
         assert w.contains("trap_exit:\n  %jp_tp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  %jp_back = load volatile ptr, ptr %jp_save, align 8\n  store ptr %jp_back, ptr %jp_tp, align 8\n")
         assert w.contains("%uw_save = alloca i64, align 8\n") && w.contains("store i64 %uwr_nv_t, ptr %uwr_p_t, align 8\n  ret i64 zeroinitializer")
     }
 
-    // `BirOp.RtStateSet(STATE_ARENA_BASE)` emits the non-null guarded attach in native `RtMode.Library`
-    // only — never in `RtMode.Program`, `RtMode.Shared`, or `Wasm32Unknown`, and never for other slots.
+    // `BirOp.RtStateSet(STATE_ARENA_BASE)` emits the non-null guarded attach on every non-Wasm
+    // target, including `RtMode.Shared` (default visibility, calling the host's exported hook).
     let adopt_fe = FnEmitter {
         frame: ValueFrame {
             slots: [], regs: ["0", "%raw", "1"], next: 0,
@@ -911,7 +923,9 @@ test "an embedded @export never calls pthread_setspecific in wrappers, binds onc
     let u_prog = fixture_unit_input(sw, 0, StepCount.Off, false)?
     let needed = needed_unit_rt_syms(u_prog.function, StepCount.Off, false, u_prog.types, u_prog.enums)
     let prog_ir = emit_fn_unit(u_prog.clone())?
-    assert !prog_ir.contains("@__blood_arena_thread_attach") && !prog_ir.contains("ata_nz_")
+    let attach_decl = "declare hidden void @__blood_arena_thread_attach() nounwind"
+    assert std.text.count(prog_ir, attach_decl) == 1
+    assert std.text.count(prog_ir, "call void @__blood_arena_thread_attach()") == 1
 
     let u_lib = u_prog.clone()
     u_lib.rt_mode = RtMode.Library
@@ -925,20 +939,33 @@ test "an embedded @export never calls pthread_setspecific in wrappers, binds onc
     u_shr.rt_mode = RtMode.Shared
     u_shr.rt_decls = select_unit_rt_decls(runtime_decls(RtMode.Shared), needed)?
     let shr_ir = emit_fn_unit(u_shr)?
-    assert !shr_ir.contains("@__blood_arena_thread_attach") && !shr_ir.contains("ata_nz_")
+    let shared_decl = "declare void @__blood_arena_thread_attach() nounwind"
+    assert std.text.count(shr_ir, shared_decl) == 1
+    assert !shr_ir.contains(attach_decl)
+    assert std.text.count(shr_ir, "call void @__blood_arena_thread_attach()") == 1
+    assert !thread_exit_hook(.Shared, .X86_64Linux)
 
     let sw_wasm = BirWire { target: "wasm32-unknown-unknown", entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: sm, library: Option<AbiPlan>.None }
     let u_wasm = fixture_unit_input(sw_wasm, 0, StepCount.Off, false)?
     u_wasm.rt_mode = RtMode.Library
     u_wasm.simd_isa = SimdIsa.WasmSimd128
-    u_wasm.rt_decls = select_unit_rt_decls(runtime_decls_for(RtMode.Library, PtrWidth.B32), needed_unit_rt_syms(u_wasm.function, StepCount.Off, false, u_wasm.types, u_wasm.enums))?
+    let wasm_needed = needed_unit_rt_syms(u_wasm.function, .Off, false, u_wasm.types, u_wasm.enums)
+    let u_wasm_shr = u_wasm.clone()
+    u_wasm.rt_decls = select_unit_rt_decls(runtime_decls_for(.Library, .B32), wasm_needed)?
     let wasm_ir = emit_fn_unit(u_wasm)?
     assert !wasm_ir.contains("@__blood_arena_thread_attach") && !wasm_ir.contains("ata_nz_")
+    u_wasm_shr.rt_mode = .Shared
+    u_wasm_shr.rt_decls = select_unit_rt_decls(runtime_decls_for(.Shared, .B32), wasm_needed)?
+    let wasm_shr_ir = emit_fn_unit(u_wasm_shr)?
+    assert !wasm_shr_ir.contains("@__blood_arena_thread_attach")
+    assert !wasm_shr_ir.contains("ata_nz_")
 
-    // Runtime unit: `@__blood_arena_thread_attach` binds unconditionally, `blood_thread_enter` calls it,
-    // and dynamic `@__blood_rt_state_set`'s `STATE_ARENA_BASE` arm attaches on non-zero in `RtMode.Library` only.
+    // Runtime unit: `@__blood_arena_thread_attach` binds unconditionally in native runtime-owning
+    // modes; `RtMode.Program` calls it from `@__blood_rt_state_set` without `blood_thread_enter`.
     let prog_rt_ir = unit_rt_ir(test_rt_input())?
-    assert !prog_rt_ir.contains("@__blood_arena_thread_attach")
+    assert prog_rt_ir.contains("define hidden void @__blood_arena_thread_attach() noinline #0")
+    assert std.text.count(prog_rt_ir, "call void @__blood_arena_thread_attach()") == 1
+    assert !prog_rt_ir.contains("@blood_thread_enter")
     let wasm_rt_ir = unit_rt_ir(RtInput { target: "wasm32-unknown-unknown", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Library })?
     assert !wasm_rt_ir.contains("@__blood_arena_thread_attach")
     let rt = test_rt_input()
@@ -954,6 +981,7 @@ test "an embedded @export never calls pthread_setspecific in wrappers, binds onc
         let cc = ir_judge_cc()
         assert cc != ""
         ir_judge(cc, "state_arena_lib", lib_ir)?
+        ir_judge(cc, "state_arena_shared", shr_ir)?
         ir_judge(cc, "rt_arena_lib", rt_ir)?
         let sj = target_setjmp_abi(target)
         let mod_ir = "source_filename = \"embed_lazy_attach\"\n"
@@ -962,13 +990,13 @@ test "an embedded @export never calls pthread_setspecific in wrappers, binds onc
         mod_ir.push("declare ptr @llvm.threadlocal.address.p0(ptr)\ndeclare i32 @munmap(i64, i64)\ndeclare void @c_adopt()\ndeclare void @c_on_foreign_exit()\ndeclare i64 @c_callback_into_export(i64, i64)\n${sj.setjmp_decl}\n${sj.longjmp_decl}\n")
         write_embed_globals(mut mod_ir, "internal ", target)
         write_thread_arena_attach(mut mod_ir, "internal ", target)
-        write_thread_arena_dtor(mut mod_ir, "internal ", target)
+        write_thread_arena_dtor(mut mod_ir, "internal ", target, .None)
         write_trap_guard_reset(mut mod_ir, "internal ")
         write_arena_scratch_reset(mut mod_ir, "internal ", Option<UnitSym>.None)
-        write_arena_foreign_exit(mut mod_ir, "internal ", 8, target, Option<UnitSym>.None)
+        write_arena_foreign_exit(mut mod_ir, "internal ", 8, target)
         mod_ir = std.text.replace(mod_ir, "define internal void @__blood_arena_foreign_exit()", "define internal void @real_arena_foreign_exit()")
         mod_ir.push("define internal void @__blood_arena_foreign_exit() noinline #0 {\nentry:\n  call void @c_on_foreign_exit()\n  call void @real_arena_foreign_exit()\n  ret void\n}\n")
-        write_embed_api(mut mod_ir, target)
+        write_embed_api(mut mod_ir, target, .None)
         mod_ir.push("define internal void @__blood_arena_restore(i64 %wm) noinline #0 {\nentry:\n  %wp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  store i64 %wm, ptr %wp, align 8\n  ret void\n}\n")
         mod_ir.push("define internal void @__blood_export_enter(ptr %f, ptr %o, i64 %w) #0 {\nentry:\n  ret void\n}\ndefine internal void @__blood_export_leave(ptr %f) #0 {\nentry:\n  ret void\n}\n")
         mod_ir.push("define ptr @c_get_base() nounwind {\n  %p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  %v = load ptr, ptr %p, align 8\n  ret ptr %v\n}\n")
@@ -980,7 +1008,7 @@ test "an embedded @export never calls pthread_setspecific in wrappers, binds onc
         // An outer armed boundary (`%jp_in != null`): `@exp_trap_arena` still arms its own, adopts the
         // block, is refused at its own wrapper with a zero sentinel and hands the outer buffer back,
         // so this frame runs on and the outer buffer is never jumped to.
-        mod_ir.push("define i32 @c_call_with_host_jmp() noinline #0 {\nentry:\n  %jb = alloca $EMBED_JMP_BUF_TY, align 16\n  %jp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  store ptr %jb, ptr %jp, align 8\n  %sj = call i32 @${sj.setjmp_sym}(ptr %jb) returns_twice\n  %caught = icmp ne i32 %sj, 0\n  br i1 %caught, label %caught_host, label %run\nrun:\n  %v = call i64 @exp_trap_arena(i64 6, i64 7)\n  %jcur = load ptr, ptr %jp, align 8\n  %kept = icmp eq ptr %jcur, %jb\n  %zero = icmp eq i64 %v, 0\n  %both = and i1 %kept, %zero\n  store ptr null, ptr %jp, align 8\n  %ok = select i1 %both, i32 1, i32 2\n  ret i32 %ok\ncaught_host:\n  store ptr null, ptr %jp, align 8\n  ret i32 3\n}\n")
+        mod_ir.push("define i32 @c_call_with_host_jmp() noinline #0 {\nentry:\n  %jb = alloca [${sj.jmp_buf_bytes} x i8], align ${sj.jmp_buf_align}\n  %jp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  store ptr %jb, ptr %jp, align 8\n  %sj = call i32 @${sj.setjmp_sym}(ptr %jb) returns_twice\n  %caught = icmp ne i32 %sj, 0\n  br i1 %caught, label %caught_host, label %run\nrun:\n  %v = call i64 @exp_trap_arena(i64 6, i64 7)\n  %jcur = load ptr, ptr %jp, align 8\n  %kept = icmp eq ptr %jcur, %jb\n  %zero = icmp eq i64 %v, 0\n  %both = and i1 %kept, %zero\n  store ptr null, ptr %jp, align 8\n  %ok = select i1 %both, i32 1, i32 2\n  ret i32 %ok\ncaught_host:\n  store ptr null, ptr %jp, align 8\n  ret i32 3\n}\n")
         // A trap after adoption: the runtime's handlers `_longjmp` to the armed boundary, as here.
         mod_ir.push("define internal void @c_trap_jump() noinline #0 {\nentry:\n  %jpa = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  %jp = load ptr, ptr %jpa, align 8\n  call void @${sj.longjmp_sym}(ptr %jp, i32 1)\n  unreachable\n}\n")
         mod_ir.push("define internal fastcc i64 @impl_no_arena(i64 %a, i64 %b) #0 {\n  %r = xor i64 %a, %b\n  ret i64 %r\n}\n")
@@ -999,12 +1027,41 @@ test "an embedded @export never calls pthread_setspecific in wrappers, binds onc
         assert out.contains("OK")
     }
 }
-/// Native `--cdylib` (`RtMode.Library`) also flushes the thread-local buffer cache and owned slabs:
-/// `@__blood_arena_foreign_exit` calls `std.rt.buf_flush` (after arena teardown, and on the
-/// arena-free path too) only when `cdylib_firewall` holds and `RtInput.buf_flush_sym` is present;
-/// direct non-zero `RtStoreU64` writes to `TLS_BUF_EXT`, `TLS_FLAGS`, `TLS_BUF_HEAD_0`, or
-/// `TLS_BUF_HEAD_1` via `RtCellAddr(Tls)` (including `Copy` aliases) emit the guarded
-/// `@__blood_arena_thread_attach()` call in native `RtMode.Library` only.
+/// Single-function BIR fixture storing its `u64` argument into `RtTls` at `TLS_BUF_EXT`.
+priv fn store_buf_ext_unit(
+    triple: str, name: str, callee_id: u64, layout_id: u64,
+) -> UnitInput fails { Malformed, BodyGap } {
+    let lm = unit_empty_module()
+    lm.refs = [tcallee(callee_id), tlayout(layout_id)]
+    lm.types = [.Unit, .Scalar { scalar: .U64 }, .Struct { def: 1 }]
+    lm.structs = [BirStructDef {
+        def: 1, fields: [BirField { name: "a", ty: 1, align: 0 }], field_ranges: [.None],
+    }]
+    lm.struct_order = [1]
+    lm.names = [BirName { def: 0, name: name.clone() }]
+    let lf = ir_probe_fn(0, [BirParam { name: "val", slot: 0, ty: 1, convention: .Read }], [
+        BirSlot { id: 0, name: "val", ty: 1, kind: .ParamValue },
+    ], 0, [1, 1, 1, 0], [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_inst(.RtCellAddr { dst: 1, ty: 2, cell: .Tls }),
+        ir_probe_const(2, .Scalar { scalar: .U64, bits: std.rt.TLS_BUF_EXT }),
+        ir_probe_inst(.RtStoreU64 { base: 1, off: 2, val: 0 }),
+        ir_probe_const(3, .Unit),
+    ], 3)
+    lm.functions = [BirFunctionEntry { def: 0, function: lf }]
+    let lw = BirWire {
+        target: triple.clone(), entry_abi: .Program, arena_capacity_bytes: 65536,
+        unchecked_bounds: false, module: lm, library: .None,
+    }
+    fixture_unit_input(lw, 0, .Off, false)?
+}
+
+/// Native runtime-owning images flush the thread-local buffer cache and owned slabs on thread exit
+/// (`@__blood_arena_thread_dtor`) and `blood_thread_leave`, keeping `@__blood_arena_foreign_exit`
+/// arena-only when `thread_exit_hook` holds and `RtInput.buf_flush_sym` is present; direct non-zero
+/// `RtStoreU64` writes to `TLS_BUF_EXT`, `TLS_FLAGS`, `TLS_BUF_HEAD_0`, or `TLS_BUF_HEAD_1` via
+/// `RtCellAddr(Tls)` (including `Copy` aliases) emit the guarded `@__blood_arena_thread_attach()`
+/// call on every non-Wasm target (including `RtMode.Shared`).
 test "Plan 2 P1b: native library foreign exit flushes buf_flush after arena teardown and buffer-cache TLS stores attach once when non-zero" {
     let target = LlvmTarget.X86_64Linux
     let em: UnitEmitterId = test_emitter_id(1, "-O0")?
@@ -1020,33 +1077,55 @@ test "Plan 2 P1b: native library foreign exit flushes buf_flush after arena tear
     assert !ir_none.contains("@b2_test_buf_flush")
     assert ir_none.contains("%abf_um = call i32 @munmap(i64 %abf_raw_i, i64 %abf_tot)\n  br label %done\ndone:\n  ret void\n}")
 
+    let dtor_head = "define private void @__blood_arena_thread_dtor(ptr %v) cold noinline #0 {\n"
+    let exit_flush = "entry:\n  call void @__blood_arena_foreign_exit()\n"
+    let flush_line = "  call fastcc i8 @b2_test_buf_flush()\n"
+    let dtor_plain = "${dtor_head}${exit_flush}${flush_line}  ret void\n}"
+    let dtor_unmark = "  %ap = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_attached)\n"
+    let dtor_clear = "${dtor_unmark}  store i8 0, ptr %ap, align 1\n"
+    let dtor_mac = "${dtor_head}${exit_flush}${flush_line}${dtor_clear}  ret void\n}"
+    let leave_body = "${exit_flush}${flush_line}  ret void\n}"
+    let leave_plain = "define void @blood_thread_leave() nounwind #0 {\n${leave_body}"
+    let leave_win = "define dllexport void @blood_thread_leave() nounwind #0 {\n${leave_body}"
+
     let ir_with = unit_rt_ir(rt_with)?
     assert std.text.count(ir_with, "declare hidden fastcc i8 @b2_test_buf_flush() #0\n") == 1
-    assert std.text.count(ir_with, "call fastcc i8 @b2_test_buf_flush()") == 1
-    assert ir_with.contains("br i1 %none, label %done, label %free_block\nfree_block:\n  store ptr null, ptr %base_p, align 8\n  %abf_raw = getelementptr inbounds i8, ptr %base, i64 -64\n  %abf_tot = load i64, ptr %abf_raw, align 8\n  %abf_raw_i = ptrtoint ptr %abf_raw to i64\n  %abf_um = call i32 @munmap(i64 %abf_raw_i, i64 %abf_tot)\n  br label %done\ndone:\n  call fastcc i8 @b2_test_buf_flush()\n  ret void\n}")
+    assert std.text.count(ir_with, "call fastcc i8 @b2_test_buf_flush()") == 2
+    assert !ir_with.contains("done:\n  call fastcc i8 @b2_test_buf_flush()")
+    let lx_free = "%abf_um = call i32 @munmap(i64 %abf_raw_i, i64 %abf_tot)\n"
+    assert ir_with.contains("${lx_free}  br label %done\ndone:\n  ret void\n}")
+    assert ir_with.contains(dtor_plain)
+    assert ir_with.contains(leave_plain)
 
     let rt_mac = RtInput { target: "aarch64-apple-darwin", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Library, buf_flush_sym: Option<UnitSym>.Some(bf.clone()) }
     let ir_mac = unit_rt_ir(rt_mac)?
-    assert ir_mac.contains("call void @free(ptr %base)\n  br label %done\ndone:\n  call fastcc i8 @b2_test_buf_flush()\n  ret void\n}")
+    assert std.text.count(ir_mac, "call fastcc i8 @b2_test_buf_flush()") == 2
+    assert ir_mac.contains("call void @free(ptr %base)\n  br label %done\ndone:\n  ret void\n}")
+    assert ir_mac.contains(dtor_mac)
+    assert ir_mac.contains(leave_plain)
 
     let rt_win = RtInput { target: "x86_64-pc-windows-msvc", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Library, buf_flush_sym: Option<UnitSym>.Some(bf.clone()) }
     let ir_win = unit_rt_ir(rt_win)?
     assert std.text.count(ir_win, "declare hidden fastcc i8 @b2_test_buf_flush() #0\n") == 1
-    assert ir_win.contains("call void @_aligned_free(ptr %base)\n  br label %done\ndone:\n  call fastcc i8 @b2_test_buf_flush()\n  ret void\n}")
+    assert std.text.count(ir_win, "call fastcc i8 @b2_test_buf_flush()") == 2
+    let win_free = "call void @_aligned_free(ptr %base)\n  br label %done\ndone:\n  ret void\n}"
+    assert ir_win.contains(win_free)
+    assert ir_win.contains(dtor_plain)
+    assert ir_win.contains(leave_win)
 
-    // Non-library and wasm runtimes omit the foreign-exit `buf_flush` hook even when supplied.
+    // Wasm runtimes omit the foreign-exit `buf_flush` hook even when supplied.
     for (triple, mode) in [
-        ("x86_64-unknown-linux-gnu", RtMode.Program),
-        ("x86_64-unknown-linux-gnu", RtMode.HostExport),
+        ("wasm32-unknown-unknown", RtMode.Program),
         ("wasm32-unknown-unknown", RtMode.Library),
+        ("wasm32-wasip1", RtMode.Program),
         ("wasm32-wasip1", RtMode.Library),
     ] {
         let skipped = RtInput { target: triple.clone(), arena_capacity_bytes: 65536, unchecked_bounds: false, mode, buf_flush_sym: Option<UnitSym>.Some(bf.clone()) }
         assert !unit_rt_ir(skipped)?.contains("@b2_test_buf_flush")
     }
 
-    // Direct `RtStoreU64` to the 4 buffer-cache `RtTls` offsets attaches in native `RtMode.Library`
-    // only; unrelated offsets, dynamic offsets, `RtCell.Root`, and plain pointer bases do not.
+    // Direct `RtStoreU64` to the 4 buffer-cache `RtTls` offsets attaches on non-Wasm targets
+    // (including `RtMode.Shared`); unrelated/dynamic offsets, `RtCell.Root`, and plain bases skip.
     let m = unit_empty_module()
     m.refs = [tcallee(0xE291), tlayout(0xE292)]
     m.types = [BirTypeNode.Unit, BirTypeNode.Scalar { scalar: BirScalar.U64 }, BirTypeNode.Struct { def: 1 }]
@@ -1087,7 +1166,10 @@ test "Plan 2 P1b: native library foreign exit flushes buf_flush after arena tear
     let w = BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m.clone(), library: Option<AbiPlan>.None }
     let u_prog = fixture_unit_input(w, 0, StepCount.Off, false)?
     let needed = needed_unit_rt_syms(u_prog.function, StepCount.Off, false, u_prog.types, u_prog.enums)
-    assert !emit_fn_unit(u_prog.clone())?.contains("@__blood_arena_thread_attach")
+    let prog_ir = emit_fn_unit(u_prog)?
+    let attach_decl = "declare hidden void @__blood_arena_thread_attach() nounwind"
+    assert std.text.count(prog_ir, attach_decl) == 1
+    assert std.text.count(prog_ir, "call void @__blood_arena_thread_attach()") == 4
 
     let u_lib = u_prog.clone()
     u_lib.rt_mode = RtMode.Library
@@ -1099,14 +1181,23 @@ test "Plan 2 P1b: native library foreign exit flushes buf_flush after arena tear
     let u_shr = u_prog
     u_shr.rt_mode = RtMode.Shared
     u_shr.rt_decls = select_unit_rt_decls(runtime_decls(RtMode.Shared), needed)?
-    assert !emit_fn_unit(u_shr)?.contains("@__blood_arena_thread_attach")
+    let shr_ir = emit_fn_unit(u_shr)?
+    let shared_decl = "declare void @__blood_arena_thread_attach() nounwind"
+    assert std.text.count(shr_ir, shared_decl) == 1
+    assert !shr_ir.contains(attach_decl)
+    assert std.text.count(shr_ir, "call void @__blood_arena_thread_attach()") == 4
 
     let w_wasm = BirWire { target: "wasm32-unknown-unknown", entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
     let u_wasm = fixture_unit_input(w_wasm, 0, StepCount.Off, false)?
     u_wasm.rt_mode = RtMode.Library
     u_wasm.simd_isa = SimdIsa.WasmSimd128
-    u_wasm.rt_decls = select_unit_rt_decls(runtime_decls_for(RtMode.Library, PtrWidth.B32), needed_unit_rt_syms(u_wasm.function, StepCount.Off, false, u_wasm.types, u_wasm.enums))?
+    let wasm_needed = needed_unit_rt_syms(u_wasm.function, .Off, false, u_wasm.types, u_wasm.enums)
+    let u_wasm_shr = u_wasm.clone()
+    u_wasm.rt_decls = select_unit_rt_decls(runtime_decls_for(.Library, .B32), wasm_needed)?
     assert !emit_fn_unit(u_wasm)?.contains("@__blood_arena_thread_attach")
+    u_wasm_shr.rt_mode = .Shared
+    u_wasm_shr.rt_decls = select_unit_rt_decls(runtime_decls_for(.Shared, .B32), wasm_needed)?
+    assert !emit_fn_unit(u_wasm_shr)?.contains("@__blood_arena_thread_attach")
 
     if !std.os.linux() { return }
     provide { std.os.Libc } {
@@ -1114,27 +1205,11 @@ test "Plan 2 P1b: native library foreign exit flushes buf_flush after arena tear
         assert cc != ""
         ir_judge(cc, "rt_buf_flush_lib", ir_with)?
         ir_judge(cc, "buf_tls_attach_lib", lib_ir)?
+        ir_judge(cc, "buf_tls_attach_shared", shr_ir)?
 
-        let lm = unit_empty_module()
-        lm.refs = [tcallee(0xE293), tlayout(0xE294)]
-        lm.types = [BirTypeNode.Unit, BirTypeNode.Scalar { scalar: BirScalar.U64 }, BirTypeNode.Struct { def: 1 }]
-        lm.structs = [BirStructDef { def: 1, fields: [BirField { name: "a", ty: 1, align: 0 }], field_ranges: [Option.None] }]
-        lm.struct_order = [1]
-        lm.names = [BirName { def: 0, name: "demo.store_buf_ext" }]
-        let lf = ir_probe_fn(0, [
-            BirParam { name: "val", slot: 0, ty: 1, convention: ParamConvention.Read },
-        ], [
-            BirSlot { id: 0, name: "val", ty: 1, kind: BirSlotKind.ParamValue },
-        ], 0, [1, 1, 1, 0], [
-            ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
-            ir_probe_inst(BirOp.RtCellAddr { dst: 1, ty: 2, cell: RtCell.Tls }),
-            ir_probe_const(2, BirLiteral.Scalar { scalar: BirScalar.U64, bits: std.rt.TLS_BUF_EXT }),
-            ir_probe_inst(BirOp.RtStoreU64 { base: 1, off: 2, val: 0 }),
-            ir_probe_const(3, BirLiteral.Unit),
-        ], 3)
-        lm.functions = [BirFunctionEntry { def: 0, function: lf }]
-        let lw = BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: lm, library: Option<AbiPlan>.None }
-        let lu = fixture_unit_input(lw, 0, StepCount.Off, false)?
+        let lu = store_buf_ext_unit(
+            "x86_64-unknown-linux-gnu", "demo.store_buf_ext", 0xE293, 0xE294,
+        )?
         lu.rt_mode = RtMode.Library
         lu.rt_decls = select_unit_rt_decls(runtime_decls(RtMode.Library), needed_unit_rt_syms(lu.function, StepCount.Off, false, lu.types, lu.enums))?
         let live_sym = lu.self_sym.fn_sym.raw.clone()
@@ -1149,10 +1224,11 @@ test "Plan 2 P1b: native library foreign exit flushes buf_flush after arena tear
         mod_ir.push("define hidden fastcc i8 @b2_test_buf_flush() #0 {\nentry:\n  call void @c_on_buf_flush()\n  ret i8 0\n}\n")
         write_embed_globals(mut mod_ir, "hidden ", target)
         write_thread_arena_attach(mut mod_ir, "hidden ", target)
-        write_thread_arena_dtor(mut mod_ir, "hidden ", target)
+        let flush = Option<UnitSym>.Some(bf)
+        write_thread_arena_dtor(mut mod_ir, "hidden ", target, flush)
         write_arena_scratch_reset(mut mod_ir, "hidden ", Option<UnitSym>.None)
-        write_arena_foreign_exit(mut mod_ir, "hidden ", 8, target, Option<UnitSym>.Some(bf))
-        write_embed_api(mut mod_ir, target)
+        write_arena_foreign_exit(mut mod_ir, "hidden ", 8, target)
+        write_embed_api(mut mod_ir, target, flush)
         mod_ir.push("define void @c_store_buf_ext(i64 %v) nounwind #0 {\nentry:\n  call fastcc i8 ${live_sym}(i64 %v)\n  ret void\n}\n")
         mod_ir.push("define i64 @c_get_buf_ext() nounwind #0 {\nentry:\n  %t = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n  %p = getelementptr inbounds i8, ptr %t, i64 ${std.rt.TLS_BUF_EXT}\n  %v = load i64, ptr %p, align 8\n  ret i64 %v\n}\n")
         mod_ir.push("define void @c_set_base(ptr %b) nounwind #0 {\nentry:\n  %p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  store ptr %b, ptr %p, align 8\n  ret void\n}\n")
@@ -1853,7 +1929,8 @@ priv fn glue_scoped_shard(units: Vec<UnitInput>, cfg: ShardConfig, scope: GlueSc
     let base: u64 = 0; let bytes: u64 = 0; let bodies: u64 = 0
     for sym in sorted_text(ordered.keys_view()) {
         if scope is GlueScope.Unit { shard_glue = Set.new() }
-        let em = emit_fn_unit_in_shard(units[ordered.get(sym) ?? 0].clone(), base, mut shard_glue)?
+        let shard_md = ShardMetadata { next_offset: base }
+        let em = emit_fn_unit_in_shard(units[ordered.get(sym) ?? 0].clone(), mut shard_md, mut shard_glue)?
         base = base + em.metadata_count
         for row in em.rows {
             let text: str = ""
@@ -2226,8 +2303,9 @@ test "demand-driven typedefs omit opaque-handle pointees, dead regs, and unused 
         let cc = ir_judge_cc()
         if cc != "" { ir_judge(cc, "demand_typedefs", ir)? }
     }
+    let md_one = ShardMetadata.new()
     let g_one: Set<str> = Set.new()
-    let want_plain = emit_fn_unit_in_shard(UnitInput { decl_attrs: "", ..per_plain }, 0, mut g_one)?
+    let want_plain = emit_fn_unit_in_shard(UnitInput { decl_attrs: "", ..per_plain }, mut md_one, mut g_one)?
     let plain_ir = rows_text(want_plain.rows)
     assert !plain_ir.contains("%S_")
     assert !plain_ir.contains("%E_")
@@ -2507,8 +2585,9 @@ test "fast base_unit_c_decls, TLS check, C runtime symbol guard, and fast glue t
     let bad = base_in.clone()
     for i in 0..C_RT_SIGS.len() {
         bad.self_sym.fn_sym.raw = "@${C_RT_SIGS[i].sym}"
+        let sm = ShardMetadata.new()
         let sg: Set<str> = Set.new()
-        let rejected = try { let _ = emit_fn_unit_in_shard(bad.clone(), 0, mut sg)?; false } catch { BodyGap { .. } => true, Malformed { .. } => false }
+        let rejected = try { let _ = emit_fn_unit_in_shard(bad.clone(), mut sm, mut sg)?; false } catch { BodyGap { .. } => true, Malformed { .. } => false }
         assert rejected
     }
 
@@ -2543,9 +2622,20 @@ test "a library trap unwinds the @export frames entered under its jump buffer be
     // gives back only the overflow above the watermark; the thread's exit hook owns the block.
     assert ir.contains("%mine = icmp eq ptr %fj, %jp") && ir.contains("call void @__blood_scope_unwind(ptr %stop_p)") && !ir.contains("@__blood_scope =") && !ir.contains("%ScopeNode") && ir.contains("call void @__blood_arena_scratch_reset()\n  br label %next")
     assert ir.contains("define hidden void @__blood_arena_foreign_exit() noinline #0")
-    assert ir.contains("define hidden void @__blood_arena_thread_dtor(ptr %v) cold noinline #0")
-    for sym in ["@__blood_arena_drops", "@__blood_dead_len", "@__blood_steps_left", "@__blood_heap_allocs", "@__blood_heap_deadline", "@__blood_buffer_copies", "@__blood_copy_deadline", "@__blood_draining"] {
-        assert ir.contains("%ra") && ir.contains("call ptr @llvm.threadlocal.address.p0(ptr $sym)")
+    assert ir.contains("define private void @__blood_arena_thread_dtor(ptr %v) cold noinline #0")
+    let enter_fn = ltf_extract_fn(ir, "define hidden void @__blood_export_enter(")
+    let unwind_fn = ltf_extract_fn(ir, "define hidden void @__blood_export_unwind(")
+    for sym in [
+        "@__blood_arena_drops", "@__blood_dead_len", "@__blood_steps_left",
+        "@__blood_heap_deadline", "@__blood_copy_deadline", "@__blood_draining",
+    ] {
+        let addr = "call ptr @llvm.threadlocal.address.p0(ptr $sym)"
+        assert enter_fn.contains(addr)
+        assert unwind_fn.contains(addr)
+    }
+    for mono in ["@__blood_heap_allocs", "@__blood_buffer_copies"] {
+        assert !enter_fn.contains(mono)
+        assert !unwind_fn.contains(mono)
     }
     let prog = unit_rt_ir(test_rt_input())?
     assert !prog.contains("@__blood_export_unwind(ptr %jp)")
@@ -2989,7 +3079,7 @@ test "transitive pure-leaf @export skips @__blood_export_enter for pure SIMD/mat
     let f_stub = callee_stub_fn(UnitCallee {
         def: 14, syms: UnitFnSyms { unit_name: "u", fn_sym: UnitSym { raw: "@stub_14" }, closure_thunk_sym: UnitSym { raw: "@ct14" }, closure_dispose_sym: UnitSym { raw: "@cd14" }, cbenc_sym: UnitSym { raw: "@ce14" }, blame_sym: UnitSym { raw: "@cb14" }, fail_exit_sym: Option.None },
         params: [BirFnParam { ty: 2, convention: ParamConvention.Read }, BirFnParam { ty: 2, convention: ParamConvention.Read }],
-        return_type: 2, caller_site: true, fails: Option.None,
+        return_type: 2, caller_site: true, fork_role: .Ordinary, fails: Option.None,
     })
     let f_exp_stub = pure_helper_fn(15, 2, [
         ir_probe_copy_load(0, p0.clone()),
@@ -3415,7 +3505,7 @@ test "LlvmEmitMode keeps whole-module and per-unit linkage, glue tags and callba
     assert memo_chk_prefix(u_mod, memo_unit, 0)? == u_in.self_sym.unit_name
 
     // Fail-exit linkage and drop glue tag: internal + @__blood_drop_0 in Module mode vs hidden + @__blood_drop_t_* in Unit mode.
-    let mod_pool = print_pool()
+    let mod_pool = static_strings()
     collect_fail_exit_strings(w.module.enums[0], [], mut mod_pool)
     let mod_glue: Vec<u32> = Vec.new()
     let mod_fe: str = ""
@@ -3754,7 +3844,7 @@ test "layout_glue_group_fresh shares glue index across types and slices" {
     let memo = emit_memo(m)
     let shard: Set<str> = Set.new()
     let fresh: Vec<str> = []
-    let defs = layout_glue_group_fresh(m, mut memo, glue, tags, slices, [], LlvmTarget.X86_64Linux, shard, mut fresh)?
+    let defs = layout_glue_group_fresh(m, mut memo, glue, Vec.filled(glue.len(), std.Flags8.all<TypeGlueOp>()), tags, slices, [], LlvmTarget.X86_64Linux, shard, mut fresh)?
     let ir: str = ""
     push_glue_text(mut ir, defs)
 
@@ -3774,20 +3864,20 @@ test "layout_glue_group_fresh shares glue index across types and slices" {
 
     // Missing child glue post-spill in the slice loop and type loop.
     let f_slice: Vec<str> = []
-    let err_slice = try { let _ = layout_glue_group_fresh(m, mut memo, glue, tags, [1, 10], [], LlvmTarget.X86_64Linux, shard, mut f_slice)?; "" } catch { BodyGap { reason } => reason }
+    let err_slice = try { let _ = layout_glue_group_fresh(m, mut memo, glue, Vec.filled(glue.len(), std.Flags8.all<TypeGlueOp>()), tags, [1, 10], [], LlvmTarget.X86_64Linux, shard, mut f_slice)?; "" } catch { BodyGap { reason } => reason }
     assert err_slice == "missing child glue"
 
     let glue_bad: Vec<u32> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 11]
     let tags_bad: Vec<str> = ["$i" for i in 0..glue_bad.len()]
     let f_type: Vec<str> = []
-    let err_type = try { let _ = layout_glue_group_fresh(m, mut memo, glue_bad, tags_bad, [], [], LlvmTarget.X86_64Linux, shard, mut f_type)?; "" } catch { BodyGap { reason } => reason }
+    let err_type = try { let _ = layout_glue_group_fresh(m, mut memo, glue_bad, Vec.filled(glue_bad.len(), std.Flags8.all<TypeGlueOp>()), tags_bad, [], [], LlvmTarget.X86_64Linux, shard, mut f_type)?; "" } catch { BodyGap { reason } => reason }
     assert err_type == "missing child glue"
 
     // Small group (len <= GLUE_INDEX_SPILL) stays on the unindexed path with matching semantics.
     let small_glue: Vec<u32> = [1, 2, 1]
     let small_tags: Vec<str> = ["0", "1", "2"]
     let f_small: Vec<str> = []
-    let small_defs = layout_glue_group_fresh(m, mut memo, small_glue, small_tags, [1], [], LlvmTarget.X86_64Linux, shard, mut f_small)?
+    let small_defs = layout_glue_group_fresh(m, mut memo, small_glue, Vec.filled(small_glue.len(), std.Flags8.all<TypeGlueOp>()), small_tags, [1], [], LlvmTarget.X86_64Linux, shard, mut f_small)?
     let small_ir: str = ""
     push_glue_text(mut small_ir, small_defs)
     assert small_ir.contains("define linkonce_odr hidden void @__blood_drop_slice_0(")
