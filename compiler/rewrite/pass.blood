@@ -1,8 +1,8 @@
 /// Built-in rewrite passes and validated span-edit splicing.
 namespace blood.rewrite
 
-/// Category of failure returned by `Pass.run`, `leading_dot_candidates`, `Migration.parse`,
-/// `Migration.Plan`, or `apply_span_edits`.
+/// Category of failure returned by `Pass.run`, `leading_dot_candidates`, `BytesToVec.plan_file`,
+/// `Migration.parse`, `Migration.Plan`, or `apply_span_edits`.
 @derive(Copy, Eq)
 pub enum Error.Kind {
     Syntax
@@ -32,9 +32,10 @@ pub enum Pass {
     LeadingDot
     CallableType
     AttributeSyntax
+    BytesToVec
 }
 
-priv const PASSES: [(Pass, str); 7] = [
+priv const PASSES: [(Pass, str); 8] = [
     (.NamespaceSemicolon, "namespace-semicolon"),
     (.ExplicitVisibility, "explicit-visibility"),
     (.FlipVisibility, "flip-visibility"),
@@ -42,6 +43,7 @@ priv const PASSES: [(Pass, str); 7] = [
     (.LeadingDot, "leading-dot"),
     (.CallableType, "callable-type"),
     (.AttributeSyntax, "attribute-syntax"),
+    (.BytesToVec, "bytes-to-vec"),
 ]
 
 /// Look up a built-in pass by its kebab-case CLI name.
@@ -81,10 +83,9 @@ pub fn Pass.names() -> str {
 }
 
 /// Whether `pass` requires workspace name resolution (and therefore cannot run standalone via
-/// `Pass.run`). `LeadingDot` also requires driver-side type-check verification of candidates
-/// returned by `leading_dot_candidates`.
+/// `Pass.run`). `LeadingDot` and `BytesToVec` also require driver-side type-checking facts.
 pub fn Pass.needs_resolve(pass: Pass) -> bool {
-    pass is .LeadingDot
+    pass is .LeadingDot | .BytesToVec
 }
 
 /// Run a syntax-only built-in rewrite pass on one file's UTF-8 source text.
@@ -98,7 +99,7 @@ pub fn Pass.run(pass: Pass, text: str) -> Vec<SpanEdit> fails { Error } {
         .ExplicitVisibility => rewrite_visibility(text, tree, .Explicit)
         .FlipVisibility => rewrite_visibility(text, tree, .Flip)
         .BareMatchVariant => strip_bare_match_variants(text, tree)?
-        .LeadingDot => fail resolve_required_error(pass)
+        .LeadingDot | .BytesToVec => fail resolve_required_error(pass)
         .CallableType => rewrite_callable_types(text, tree)?
         .AttributeSyntax => rewrite_attribute_syntax(text, tree)?
     }

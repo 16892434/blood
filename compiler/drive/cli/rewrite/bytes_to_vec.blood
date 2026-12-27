@@ -1,0 +1,762 @@
+/// Type-checked `bytes-to-vec` pass driver for `blood rewrite`.
+///
+/// Runs after `.Rename` and before `.Replace`, `leading-dot`, and syntax-only `.Pass` rules.
+/// Reuses `replace.blood`'s read-only/scratch store, strict `PkgProgram` preparation, and digest
+/// reconciliation; extracts `CheckCore` open dot-call targets, enclosing call-argument binders,
+/// `Vec` trait-impl collisions, and `cli.Value` evidence sites; then stages with
+/// `StageMeta.Projection` to run `blood.rewrite.BytesToVec.plan_file` and batch-commit atomically.
+namespace blood.drive
+
+priv struct BytesToVecCheckFacts {
+    priv by_file: Map<str, blood.rewrite.BytesToVec.FileFacts> = Map.new()
+    priv vec_impl_traits: Set<blood_core.DefName> = Set.new()
+    priv cli_derived_types: Set<blood_core.DefName> = Set.new()
+    priv pub_vec_impl_traits: Vec<str> = []
+    priv pub_cli_derived_types: Vec<str> = []
+}
+
+@derive(Copy, Eq)
+priv struct DotResolution {
+    priv target: blood.rewrite.BytesToVec.DotTarget
+    priv callee_id: Option<blood_core.DefId>
+    priv is_intrinsic: bool
+}
+
+priv struct KnownBytesIds {
+    priv vec_id: Option<blood_core.DefId> = .None
+    priv bytes_id: Option<blood_core.DefId> = .None
+    priv writer_id: Option<blood_core.DefId> = .None
+    priv cli_value_ids: Set<blood_core.DefId> = Set.new()
+    priv cli_derive_ids: Set<blood_core.DefId> = Set.new()
+    priv dot_targets: Map<blood_core.DefId, blood.rewrite.BytesToVec.DotTarget> = Map.new()
+}
+
+priv fn bytes_to_vec_ref_id(
+    def: blood.Def,
+    targets: [blood.ingest.Target],
+    r: std.meta.Def,
+) -> Option<blood_core.DefId> {
+    if r.id >= def.refs.len() { return .None }
+    let .External { slot } = def.refs[r.id] else { return .None }
+    let si = slot.to_u64()
+    if si >= targets.len() { return .None }
+    match targets[si] {
+        .Follow { lineage } => .Some(blood.query.as_id(lineage))
+        .Pinned => .None
+    }
+}
+
+priv fn bytes_to_vec_expr_span(
+    file_lo: u64,
+    spans: [blood.ingest.ExprSpan],
+    eid: u64,
+) -> Option<blood.rewrite.BytesToVec.Span> {
+    if eid >= spans.len() { return .None }
+    let es = spans[eid]
+    if es.rel_lo == 0 && es.len == 0 { return .None }
+    let from = std.u64.saturating_add(file_lo, es.rel_lo.to_u64())
+    let to = std.u64.saturating_add(from, es.len.to_u64())
+    if from >= to { return .None }
+    .Some(blood.rewrite.BytesToVec.Span { from, to })
+}
+
+priv fn bytes_to_vec_item_body(
+    item_text: str,
+    prefix_bytes: u32,
+    file_byte_lo: u32,
+) -> Option<(u64, u64, u64)> {
+    let pfx = prefix_bytes.to_u64()
+    let total = item_text.len()
+    if pfx > total || !std.text.is_char_boundary(item_text, pfx) { return .None }
+    let lo = file_byte_lo.to_u64()
+    let hi = std.u64.saturating_add(lo, total - pfx)
+    .Some((pfx, lo, hi))
+}
+
+priv fn record_dot_resolution(
+    mut acc: Map<u32, DotResolution>,
+    eid: u32,
+    next: DotResolution,
+) {
+    match acc.get_cloned(eid) {
+        .None => { acc.insert(eid, next) }
+        .Some(prev) => {
+            if prev == next { return }
+            // An explicit `Op.Call` overrides a helper intrinsic sharing the same expression span.
+            if prev.is_intrinsic && !next.is_intrinsic { acc.insert(eid, next); return }
+            if !prev.is_intrinsic && next.is_intrinsic { return }
+            acc.insert(eid, DotResolution { target: .Ambiguous, callee_id: .None, is_intrinsic: false })
+        }
+    }
+}
+
+priv fn load_owner_op_names(
+    mut cs: blood.query.QuerySession,
+    tid: blood_core.DefId,
+    mut cache: Map<blood_core.DefId, Vec<str>>,
+) -> Option<Vec<str>> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    if cache.get_cloned(tid) is .Some(ops) { return .Some(ops) }
+    let .Some(input) = cs.member_at(tid)? else { return .None }
+    let .Some(def) = hydrate_replace_def(input)? else { return .None }
+    let ops: Vec<str> = match def.kind {
+        .Trait { ops, .. } | .Service { ops, .. } => [op.name.clone() for op in ops]
+        .Impl { ops, .. } => [op.name.clone() for op in ops]
+        _ => []
+    }
+    cache.insert(tid, ops.clone())
+    .Some(ops)
+}
+
+priv fn evidence_hits_impl(
+    evidence: [blood.Evidence],
+    ev_id: blood.EvidenceId,
+    slot_lineages: [Option<blood.ingest.Lineage>],
+    wanted_impls: Set<blood_core.DefId>,
+    depth: u64,
+) -> bool {
+    if depth >= MAX_FIX_CFG_DEPTH { return true }
+    let idx = blood.Ordinal.index(ev_id)
+    if idx >= evidence.len() { return false }
+    let .Impl { slot, inner, .. } = evidence[idx] else { return false }
+    if slot.slots.len() == 1 {
+        let si = slot.slots[0].to_u64()
+        if si < slot_lineages.len() && slot_lineages[si] is .Some(lin)
+            && wanted_impls.contains(blood.query.as_id(lin))
+        {
+            return true
+        }
+    }
+    for child in inner {
+        if evidence_hits_impl(evidence, child, slot_lineages, wanted_impls, depth + 1) { return true }
+    }
+    false
+}
+
+priv fn witnesses_hit_impl(
+    witnesses: [blood.ingest.Lineage],
+    wanted_impls: Set<blood_core.DefId>,
+) -> bool {
+    for lin in witnesses {
+        if wanted_impls.contains(blood.query.as_id(lin)) { return true }
+    }
+    false
+}
+
+priv struct BodyScanContext {
+    priv self_id: blood_core.DefId
+    priv file_lo: u64
+    priv has_identity_arg: bool
+    priv scan_cli: bool
+    priv found_cli_site: bool = false
+    priv dots: Map<u32, DotResolution> = Map.new()
+}
+
+priv fn scan_bytes_to_vec_body(
+    mut cs: blood.query.QuerySession,
+    g: blood.cfg.Cfg,
+    def: blood.Def,
+    expr_spans: [blood.ingest.ExprSpan],
+    slot_lineages: [Option<blood.ingest.Lineage>],
+    entries: [blood_core.DefEntry],
+    entry_at: Map<blood_core.DefId, u64>,
+    known: KnownBytesIds,
+    cli_value_bytes_impls: Set<blood_core.DefId>,
+    want_dots: Map<u32, str>,
+    mut names: Map<blood_core.DefId, str>,
+    mut owner_ops: Map<blood_core.DefId, Vec<str>>,
+    mut facts: blood.rewrite.BytesToVec.FileFacts,
+    mut scan: BodyScanContext,
+    depth: u64,
+) needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    if depth >= MAX_FIX_CFG_DEPTH { return }
+    let no_hashes: [blood.Hash] = []
+    for oi in 0..g.ops.rows.len() {
+        if oi >= g.spans.rows.len() { continue }
+        let .Some(eid) = g.spans.rows[oi] else { continue }
+        let ei = eid.to_u64()
+        match g.ops.rows[oi] {
+            .Call { callee, evidence, conventions, .. } => {
+                if want_dots.get_view(eid) is .Some(member) {
+                    let res: Option<DotResolution> = match callee {
+                        .Slot { slot } => match find_slot_target(slot, slot_lineages, no_hashes) {
+                            .Some((tid, _)) => resolve_named_dot(entries, entry_at, known, tid, member, mut names)
+                            .None => .None
+                        }
+                        .SelfRef => resolve_named_dot(entries, entry_at, known, scan.self_id, member, mut names)
+                        .Op { slot, op } => match find_slot_target(slot, slot_lineages, no_hashes) {
+                            .Some((tid, _)) => match load_owner_op_names(mut cs, tid, mut owner_ops)? {
+                                .Some(ops) if op.to_u64() < ops.len() && ops[op.to_u64()] == member =>
+                                    .Some(DotResolution { target: .Other, callee_id: .Some(tid), is_intrinsic: false })
+                                _ => .None
+                            }
+                            .None => .None
+                        }
+                        .Local => .Some(DotResolution { target: .Other, callee_id: .None, is_intrinsic: false })
+                        .Member => .Some(DotResolution { target: .Ambiguous, callee_id: .None, is_intrinsic: false })
+                    }
+                    if res is .Some(r) { record_dot_resolution(mut scan.dots, eid, r) }
+                }
+                if scan.has_identity_arg && ei < def.exprs.len() {
+                    match def.exprs[ei] {
+                        .Call { args: margs, .. } | .CallClosure { args: margs, .. } if conventions.len() >= margs.len() => {
+                            for ai in 0..margs.len() {
+                                if bytes_to_vec_expr_span(scan.file_lo, expr_spans, margs[ai].value.id) is .Some(asp) {
+                                    facts.arg_binders.insert(asp, conventions[ai])
+                                }
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+                if scan.scan_cli {
+                    let hit = match callee {
+                        .Op { slot, .. } => find_slot_target(slot, slot_lineages, no_hashes) is .Some((tid, _))
+                            && cli_value_bytes_impls.contains(tid)
+                        _ => false
+                    }
+                    let ev_hit = hit || (for ev in evidence {
+                        if evidence_hits_impl(g.evidence.view_of(), ev, slot_lineages, cli_value_bytes_impls, 0) {
+                            break true
+                        }
+                    } else { false })
+                    if ev_hit {
+                        let off = match bytes_to_vec_expr_span(scan.file_lo, expr_spans, ei) {
+                            .Some(sp) => sp.from
+                            .None => scan.file_lo
+                        }
+                        facts.cli_value_sites.push(off)
+                        scan.found_cli_site = true
+                    }
+                }
+            }
+            .Intrinsic { row, .. } => {
+                // `std.buf.set` is the only `@intrinsic` in `std` matching a watched member name;
+                // `Bytes` and `Writer` methods never lower to `Op.Intrinsic`.
+                if row is .BufSet && want_dots.get_view(eid) is .Some(m) && m == "set" {
+                    record_dot_resolution(mut scan.dots, eid, DotResolution { target: .Other, callee_id: .None, is_intrinsic: true })
+                }
+                if scan.has_identity_arg && ei < def.exprs.len() && def.exprs[ei] is .Call { args: margs, .. } {
+                    let pair: Option<(u64, blood.Binder)> = match row {
+                        .BufPush | .BufPushWithinCap | .BufFilled => .Some((1, .Move))
+                        .BufSet => .Some((2, .Move))
+                        .BufLen | .BufSlice => .Some((0, .View))
+                        _ => .None
+                    }
+                    if pair is .Some((ai, binder)) && ai < margs.len()
+                        && bytes_to_vec_expr_span(scan.file_lo, expr_spans, margs[ai].value.id) is .Some(asp)
+                        && !facts.arg_binders.contains(asp)
+                    {
+                        facts.arg_binders.insert(asp, binder)
+                    }
+                }
+            }
+            .Make { shape: .Enum, parts, .. } => {
+                if scan.has_identity_arg && ei < def.exprs.len()
+                    && def.exprs[ei] is .Call { has_member: true, args: margs, .. }
+                    && parts.len() == margs.len()
+                {
+                    for ma in margs {
+                        if bytes_to_vec_expr_span(scan.file_lo, expr_spans, ma.value.id) is .Some(asp)
+                            && !facts.arg_binders.contains(asp)
+                        {
+                            facts.arg_binders.insert(asp, .Move)
+                        }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    for ci in 0..g.closures.rows.len() {
+        scan_bytes_to_vec_body(
+            mut cs, g.closures.rows[ci].body, def, expr_spans, slot_lineages,
+            entries, entry_at, known, cli_value_bytes_impls, want_dots,
+            mut names, mut owner_ops, mut facts, mut scan, depth + 1,
+        )?
+    }
+}
+
+priv fn resolve_named_dot(
+    entries: [blood_core.DefEntry],
+    entry_at: Map<blood_core.DefId, u64>,
+    known: KnownBytesIds,
+    tid: blood_core.DefId,
+    member: str,
+    mut names: Map<blood_core.DefId, str>,
+) -> Option<DotResolution> {
+    let cname = lint_k2_name(entries, entry_at, tid, mut names)
+    if cname != member && !cname.ends_with(".$member") { return .None }
+    let target = known.dot_targets.get_cloned(tid) ?? .Other
+    .Some(DotResolution { target, callee_id: .Some(tid), is_intrinsic: false })
+}
+
+priv fn compute_reverse_reachable(
+    seeds: Set<blood_core.DefId>,
+    dependents: Map<blood_core.DefId, Vec<blood_core.DefId>>,
+) -> Set<blood_core.DefId> {
+    let seen = Set.new<blood_core.DefId>()
+    let queue: Vec<blood_core.DefId> = []
+    for s in seeds.items_view() {
+        if seen.insert(s) { queue.push(s) }
+    }
+    let head: u64 = 0
+    while head < queue.len() {
+        let cur = queue[head]
+        head += 1
+        if dependents.get_view(cur) is .Some(deps) {
+            for d in deps.view_of() {
+                if seen.insert(d) { queue.push(d) }
+            }
+        }
+    }
+    seen
+}
+
+priv fn collect_bytes_to_vec_check_facts(
+    mut read: Qv2Read,
+    digests: std.BTreeMap<str, blood_core.ContentDigest>,
+    filters: [(str, str)],
+) -> BytesToVecCheckFacts needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let out = BytesToVecCheckFacts {}
+    let baseline_bad = Set.new<blood_core.DefName>()
+    let has_group_issue = false
+    for issue in read.cs.result.issues {
+        match issue.member_id() {
+            .Some(mid) => match read.cs.binding(mid) {
+                .Some(nm) => { let _ = baseline_bad.insert(nm) }
+                .None => { has_group_issue = true }
+            }
+            .None => { has_group_issue = true }
+        }
+    }
+    let entry_at = Map.with_capacity<blood_core.DefId, u64>(read.entries.len())
+    let known = KnownBytesIds {}
+    let pub_names = Set.new<blood_core.DefName>()
+    for i in 0..read.entries.len() {
+        let e = read.entries[i]
+        entry_at.insert(e.id, i)
+        if e.name.label == "" { continue }
+        let full = blood.declared_join(e.name.ns, e.name.label)
+        let dt = blood.rewrite.BytesToVec.dot_target(full)
+        let is_cli_derive = blood.rewrite.BytesToVec.is_cli_derive_name(full)
+        let interesting = full == "std.Vec" || full == "std.bytes.Bytes" || full == "std.bytes.Writer"
+            || is_cli_derive || !(dt is .Other)
+        if !interesting { continue }
+        let .Some(input) = read.cs.member_at(e.id)? else { continue }
+        if !(input.visibility is .Public) { continue }
+        if full == "std.Vec" { known.vec_id = .Some(e.id) }
+        else if full == "std.bytes.Bytes" { known.bytes_id = .Some(e.id) }
+        else if full == "std.bytes.Writer" { known.writer_id = .Some(e.id) }
+        if blood.rewrite.BytesToVec.is_cli_value_name(full) { let _ = known.cli_value_ids.insert(e.id) }
+        if is_cli_derive { let _ = known.cli_derive_ids.insert(e.id) }
+        if !(dt is .Other) { known.dot_targets.insert(e.id, dt) }
+    }
+
+    let wanted_names = Set.new<blood_core.DefName>()
+    for d in read.decls {
+        if digests.contains(d.path) && matches_any_filter(d.path, filters) {
+            let _ = wanted_names.insert(d.name.clone())
+        }
+    }
+
+    let bytes_impl_traits = Set.new<blood_core.DefName>()
+    let writer_impl_traits = Set.new<blood_core.DefName>()
+    let cli_value_bytes_impls = Set.new<blood_core.DefId>()
+    let owner_ops = Map.new<blood_core.DefId, Vec<str>>()
+    let dependents = Map.new<blood_core.DefId, Vec<blood_core.DefId>>()
+    let track_cli_graph = !known.cli_value_ids.is_empty() && known.bytes_id is .Some
+    let wanted_indices: Vec<u64> = []
+    let trait_or_service = Set.new<blood_core.DefId>()
+
+    for i in 0..read.entries.len() {
+        let e = read.entries[i]
+        let .Some(input) = read.cs.member_at(e.id)? else { continue }
+        if input.visibility is .Public && e.name.label != "" { let _ = pub_names.insert(e.name.clone()) }
+        if track_cli_graph {
+            for t in input.targets {
+                if t is .Follow { lineage } {
+                    dependents.push_entry<blood_core.DefId, blood_core.DefId>(blood.query.as_id(lineage), e.id)
+                }
+            }
+        }
+        let tag = blood.ingest.form_template_tag(input.form.canon)
+        if track_cli_graph && tag is .Some(.Trait | .Service) { let _ = trait_or_service.insert(e.id) }
+        let is_derived = false
+        if tag is .Some(.Impl) {
+            if hydrate_replace_def(input)? is .Some(def)
+                && def.kind is .Impl { target, self_type, derive_site, .. }
+            {
+                is_derived = derive_site is .Some
+                if bytes_to_vec_ref_id(def, input.targets.view_of(), target) is .Some(trait_id)
+                    && entry_at.get_cloned(trait_id) is .Some(ti)
+                    && self_type.id < def.types.len()
+                {
+                    let trait_name = read.entries[ti].name
+                    match def.types[self_type.id] {
+                        .Param => { let _ = out.vec_impl_traits.insert(trait_name.clone()) }
+                        .Named { def: sd, args } => {
+                            if bytes_to_vec_ref_id(def, input.targets.view_of(), sd) is .Some(self_id) {
+                                if known.vec_id == .Some(self_id) && args.len() == 1 && args[0].id < def.types.len() {
+                                    if def.types[args[0].id] is .Scalar { kind: .U8 } | .Param {
+                                        let _ = out.vec_impl_traits.insert(trait_name.clone())
+                                    }
+                                } else if known.bytes_id == .Some(self_id) && args.len() == 0 {
+                                    let _ = bytes_impl_traits.insert(trait_name.clone())
+                                    if known.cli_value_ids.contains(trait_id) {
+                                        let _ = cli_value_bytes_impls.insert(e.id)
+                                    }
+                                } else if known.writer_id == .Some(self_id) && args.len() == 0 {
+                                    let _ = writer_impl_traits.insert(trait_name.clone())
+                                }
+                                if is_derived && known.cli_derive_ids.contains(trait_id)
+                                    && entry_at.get_cloned(self_id) is .Some(si)
+                                {
+                                    let _ = out.cli_derived_types.insert(read.entries[si].name.clone())
+                                }
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+            }
+        }
+        if wanted_names.contains(e.name) && !is_derived { wanted_indices.push(i) }
+    }
+    for tn in bytes_impl_traits.items_view() {
+        if writer_impl_traits.contains(tn) { let _ = out.vec_impl_traits.insert(tn.clone()) }
+    }
+    for tn in out.vec_impl_traits.items_view() {
+        if pub_names.contains(tn) { out.pub_vec_impl_traits.push(blood.declared_join(tn.ns, tn.label)) }
+    }
+    for dn in out.cli_derived_types.items_view() {
+        if pub_names.contains(dn) { out.pub_cli_derived_types.push(blood.declared_join(dn.ns, dn.label)) }
+    }
+
+    // Any definition instantiating a `T: cli.Value` bound with `Bytes` either names a
+    // `cli_reachable` item in `input.targets` or invokes one of its methods/ops via an open dot
+    // call (a generic caller forwarding `T` must declare `T: cli.Value` or a subtrait itself, so
+    // it is already in `cli_reachable`).
+    let has_cli_bytes_impl = !cli_value_bytes_impls.is_empty()
+    let cli_reachable: Set<blood_core.DefId> = if has_cli_bytes_impl {
+        compute_reverse_reachable(known.cli_value_ids, dependents)
+    } else { Set.new() }
+    let cli_dot_leaves = Set.new<str>()
+    if has_cli_bytes_impl {
+        for rid in cli_reachable.items_view() {
+            if entry_at.get_cloned(rid) is .Some(ri) && read.entries[ri].name.label != "" {
+                let _ = cli_dot_leaves.insert(label_leaf(read.entries[ri].name.label))
+            }
+            if trait_or_service.contains(rid) {
+                if load_owner_op_names(mut read.cs, rid, mut owner_ops)? is .Some(ops) {
+                    for op in ops { let _ = cli_dot_leaves.insert(op.clone()) }
+                }
+            }
+        }
+    }
+
+    let names = Map.new<blood_core.DefId, str>()
+    for i in wanted_indices {
+        let e = read.entries[i]
+        let .Some(ctx) = read.sites.context(e.name) else { continue }
+        let .Some(anchor) = ctx.anchor else { continue }
+        if ctx.path == "" || !digests.contains(ctx.path) || !matches_any_filter(ctx.path, filters) { continue }
+        let .Some((pfx, item_lo, item_hi)) = bytes_to_vec_item_body(
+            ctx.item_text, ctx.smap.prefix_bytes, anchor.file_byte_lo,
+        ) else { continue }
+        let body: view str = ctx.item_text[pfx..ctx.item_text.len()]
+        let may_cli = has_cli_bytes_impl && cli_reachable.contains(e.id)
+        let may_cli_dot = has_cli_bytes_impl && !may_cli && !cli_dot_leaves.is_empty() && body.contains(".")
+        if !may_cli && !may_cli_dot && !blood.rewrite.BytesToVec.may_match(body) { continue }
+        let .Some(input) = read.cs.member_at(e.id)? else { continue }
+        let item_span = blood.rewrite.BytesToVec.Span { from: item_lo, to: item_hi }
+        let draft_opt: Option<blood.Draft> = try {
+            .Some(blood.ingest.hydrate_slot_draft_borrowed(input.form, input.targets)?)
+        } catch {
+            blood.Unsupported => .None
+            blood.drive_core.Corrupt => fail blood.query.QueryFault.Invalid
+        }
+        let .Some(draft) = draft_opt else {
+            let ff = out.by_file.remove(ctx.path) ?? blood.rewrite.BytesToVec.FileFacts {}
+            ff.unchecked_defs.push(item_span)
+            if may_cli || may_cli_dot { ff.unchecked_cli_defs.push(item_span) }
+            out.by_file.insert(ctx.path, move ff)
+            continue
+        }
+        let want_dots = Map.new<u32, str>()
+        for o in draft.open {
+            if o is .DotCall { expr, member } {
+                if blood.rewrite.BytesToVec.is_watched_member(member) {
+                    want_dots.insert(expr, member.clone())
+                }
+                if may_cli_dot && cli_dot_leaves.contains(member) { may_cli = true }
+            }
+        }
+        let has_identity_arg = body.contains("into_vec") || body.contains("from_vec")
+        if want_dots.is_empty() && !has_identity_arg && !may_cli { continue }
+
+        let ff = out.by_file.remove(ctx.path) ?? blood.rewrite.BytesToVec.FileFacts {}
+        let checked = false
+        if !has_group_issue && !baseline_bad.contains(e.name) && lint_k2_core(mut read.cs, e.id)? is .Some(core) {
+            match core.types {
+                .Header { witness_impls, .. } => {
+                    if may_cli && witnesses_hit_impl(witness_impls.view_of(), cli_value_bytes_impls) {
+                        ff.cli_value_sites.push(item_lo)
+                    }
+                    checked = want_dots.is_empty() && !has_identity_arg
+                }
+                .Checked { cfg, ops, slot_lineages, step_cfg, witness_impls, .. } => {
+                    checked = true
+                    let sl = slot_lineages.view_of()
+                    let scan_cli = may_cli && (
+                        witnesses_hit_impl(witness_impls.view_of(), cli_value_bytes_impls)
+                        || (for slot in sl {
+                            if slot is .Some(lin) && cli_value_bytes_impls.contains(blood.query.as_id(lin)) { break true }
+                        } else { false })
+                    )
+                    let scan = BodyScanContext { self_id: e.id, file_lo: item_lo, has_identity_arg, scan_cli }
+                    let esp = ctx.smap.expr_spans.view_of()
+                    let ents = read.entries.view_of()
+                    scan_bytes_to_vec_body(
+                        mut read.cs, cfg, draft.def, esp, sl, ents, entry_at, known,
+                        cli_value_bytes_impls, want_dots, mut names, mut owner_ops, mut ff, mut scan, 0,
+                    )?
+                    for op in ops {
+                        scan_bytes_to_vec_body(
+                            mut read.cs, op, draft.def, esp, sl, ents, entry_at, known,
+                            cli_value_bytes_impls, want_dots, mut names, mut owner_ops, mut ff, mut scan, 0,
+                        )?
+                    }
+                    if step_cfg is .Some(sc) {
+                        scan_bytes_to_vec_body(
+                            mut read.cs, sc, draft.def, esp, sl, ents, entry_at, known,
+                            cli_value_bytes_impls, want_dots, mut names, mut owner_ops, mut ff, mut scan, 0,
+                        )?
+                    }
+                    if scan_cli && !scan.found_cli_site { ff.cli_value_sites.push(item_lo) }
+                    for (eid, res) in (move scan.dots).into_entries() {
+                        if bytes_to_vec_expr_span(item_lo, esp, eid.to_u64()) is .Some(fsp) {
+                            match ff.dots.get_cloned(fsp) {
+                                .None => { ff.dots.insert(fsp, res.target) }
+                                .Some(prev) => if prev != res.target { ff.dots.insert(fsp, .Ambiguous) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !checked {
+            ff.unchecked_defs.push(item_span)
+            if may_cli { ff.unchecked_cli_defs.push(item_span) }
+        }
+        out.by_file.insert(ctx.path, move ff)
+    }
+    out
+}
+
+priv struct VecShadows {
+    priv public_ns: Set<str> = Set.new()
+    priv private_ns: Map<blood.PackageId, Set<str>> = Map.new()
+}
+
+priv fn collect_vec_shadows(cand: blood.ingest.Candidate, pkgs: Vec<blood.PkgMeta>) -> VecShadows {
+    let out = VecShadows {}
+    let std_vec_lin: Option<blood.ingest.Lineage> = match cand.find_public("std.Vec") {
+        .Some(sym) => .Some(sym.lineage)
+        .None => .None
+    }
+    let keys = cand.index.entries.keys_view()
+    let vals = cand.index.entries.values_view()
+    for i in 0..keys.len() {
+        let .Item { scope, ns, name } = keys[i] else { continue }
+        let is_pub = scope is .Public
+        let shadow_ns: Option<str> = if name == "Vec" {
+            if is_pub && ns == "std" && std_vec_lin == .Some(vals[i].lineage) { .None } else { .Some(ns.clone()) }
+        } else if ns == "Vec" || ns.starts_with("Vec.") {
+            .Some("")
+        } else if ns.ends_with(".Vec") {
+            let parent = ns[0..ns.len() - 4]
+            // `std.Vec.*` (including `priv fn std.Vec.*` helpers in `std`) belongs to `std.Vec`.
+            if parent == "std" { .None } else { .Some(parent.clone()) }
+        } else if ns.find_sub_in(0, ns.len(), ".Vec.") is .Some(pos) {
+            let parent = ns[0..pos]
+            if parent == "std" { .None } else { .Some(parent.clone()) }
+        } else { .None }
+        let .Some(sns) = shadow_ns else { continue }
+        match scope {
+            .Public => { let _ = out.public_ns.insert(sns) }
+            .Private { unit_path } => {
+                let pkg = blood.ingest.pkg_id_of_path(pkgs, unit_path)
+                let set = out.private_ns.remove(pkg) ?? Set.new<str>()
+                let _ = set.insert(sns)
+                out.private_ns.insert(pkg, move set)
+            }
+        }
+    }
+    out
+}
+
+priv fn resolve_name_set_handles(
+    wanted: Set<blood_core.DefName>,
+    pub_list: [str],
+    decls: [V2Decl],
+    cand: blood.ingest.Candidate,
+) -> Set<blood.Hash> {
+    let out = Set.new<blood.Hash>()
+    if wanted.is_empty() { return out }
+    for d in decls {
+        if wanted.contains(d.name) && cand.index.entries.get_view(d.key) is .Some(ne) {
+            let _ = out.insert(blood.ingest.slot_target_handle(.Follow { lineage: ne.lineage }))
+        }
+    }
+    for disp in pub_list {
+        if cand.find_public(disp) is .Some(sym) {
+            let _ = out.insert(blood.ingest.slot_target_handle(.Follow { lineage: sym.lineage }))
+        }
+    }
+    out
+}
+
+/// Plan `bytes-to-vec` edits onto `rp` using the strictly discovered `program` (splicing prior
+/// `.Rename` edits when `digest_mode` is `.Verify`). Fails closed into `rp.blocked` (clearing
+/// `rp.files`) with exact `line`, `col`, and byte `offset` on any refusal.
+priv fn apply_bytes_to_vec_plan(
+    mut disk: blood.drive_core.Disk, root: str, move program: blood.drive_core.PkgProgram,
+    filters: [(str, str)], opts: RewriteOptions, digest_mode: DigestMode,
+    fmt: blood.diag.RenderFormat, mut rp: RewritePlan,
+) -> Result<(), blood.diag.Rendered> needs { std.os.Libc } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let (env, store_lease, scratch_db) = match move open_rewrite_check_env(mut disk, root, opts, fmt) {
+            .Ok(triple) => move triple
+            .Err(err) => return .Err(err)
+        }
+        defer release_cli_store_lease(move store_lease)
+        defer { if scratch_db is .Some(dir) { std.os.remove_all(dir) ?? () } }
+
+        let (base_overrides, _) = if digest_mode is .Verify {
+            match build_planned_overrides(mut disk, root, opts.max_file_bytes, fmt, rp, .PostRename) {
+                .Ok(pair) => pair
+                .Err(err) => return .Err(err)
+            }
+        } else { (Vec.new<Qv2Override>(), Map.new<str, str>()) }
+
+        let read = match prepare_rewrite_read(mut env, root, program.clone(), base_overrides, fmt) {
+            .Ok(r) => r
+            .Err(.StageRejected { rendered, .. } | .Fatal(rendered)) => return .Err(rendered)
+        }
+        if reconcile_rewrite_digests(read.program, read.observed, digest_mode, fmt, mut rp) is .Err(err) {
+            read.cs.close()
+            return .Err(err)
+        }
+        let check_facts = match (try collect_bytes_to_vec_check_facts(mut read, rp.digests, filters)) {
+            .Ok(v) => v
+            .Err(fault) => {
+                read.cs.close()
+                return .Err(rewrite_error("resolve_failed", qv2_b2b_qfault(fault, .Compact).text.trim(), fmt, 1, [], .Multi))
+            }
+        }
+        let decls = std.mem.take(mut read.decls)
+        read.cs.close()
+
+        let stage_prog = program
+        if env.lib.mount(mut stage_prog) is .Some(reason) {
+            return .Err(rewrite_error("discover_failed", reason, fmt, 1))
+        }
+        let stats = StatCacheV3 {}
+        let capture = query_v2_capture(mut disk, root, stage_prog, mut stats, false)
+        if capture.faults.len() > 0 {
+            let msg = qv2_import_text(.Rejected(capture.faults.clone()), capture.delta, .Compact).trim()
+            return .Err(rewrite_error("resolve_failed", msg, fmt, 1, [], .Multi))
+        }
+        if reconcile_rewrite_digests(stage_prog, prepare_observed_digests(capture), .Verify, fmt, mut rp) is .Err(err) {
+            return .Err(err)
+        }
+        prepare_apply_overrides(mut capture, base_overrides.view_of())
+        let cand = try { env.lib.stage(capture.delta, .WhenClean, ingest_workers(), .Projection {})? } catch {
+            blood.drive_core.Corrupt { what, .. } => return .Err(rewrite_error("resolve_failed", "staging failed: $what", fmt, 1))
+            blood.Unsupported => return .Err(rewrite_error("resolve_failed", "staging hit an unsupported construct", fmt, 1))
+        }
+        if cand.faults.len() > 0 {
+            let msg = qv2_import_text(.Rejected(cand.faults.clone()), capture.delta, .Compact).trim()
+            return .Err(rewrite_error("resolve_failed", msg, fmt, 1, [], .Multi))
+        }
+        if env.lib.first_collision(cand) is .Some(name) {
+            return .Err(rewrite_error("resolve_failed", "staging failed: standard-library name collision on `$name`", fmt, 1))
+        }
+        let shadows = collect_vec_shadows(cand, stage_prog.pkgs)
+        let vec_impl_hashes = resolve_name_set_handles(
+            check_facts.vec_impl_traits, check_facts.pub_vec_impl_traits.view_of(), decls.view_of(), cand,
+        )
+        let cli_derived_hashes = resolve_name_set_handles(
+            check_facts.cli_derived_types, check_facts.pub_cli_derived_types.view_of(), decls.view_of(), cand,
+        )
+        let .Some(proj) = blood.ingest.NameProjector.new(move cand) else {
+            return .Err(rewrite_error("resolve_failed", "staging did not produce projection metadata", fmt, 1))
+        }
+        let planner = blood.rewrite.BytesToVec.new(move vec_impl_hashes, move cli_derived_hashes) { name =>
+            match proj.find_public(name) {
+                .Some(sym) => .Some(blood.ingest.slot_target_handle(.Follow { lineage: sym.lineage }))
+                .None => .None
+            }
+        }
+
+        let session: Option<blood.resolve.Session> = .None
+        let all_blocked: Vec<RewriteBlockedJson> = []
+        let planned: Vec<(str, Vec<blood.rewrite.SpanEdit>)> = []
+        for op in capture.delta.ops {
+            let .Upsert { unit } = op else { continue }
+            if !rp.digests.contains(unit.path) || !matches_any_filter(unit.path, filters) { continue }
+            let facts = check_facts.by_file.remove(unit.path) ?? blood.rewrite.BytesToVec.FileFacts {}
+            if facts.cli_value_sites.is_empty() && !blood.rewrite.BytesToVec.may_match(unit.text) { continue }
+            let ns_shadows = shadows.public_ns.clone()
+            let pkg = blood.ingest.pkg_id_of_path(stage_prog.pkgs, unit.path)
+            if shadows.private_ns.get_view(pkg) is .Some(privs) {
+                for s in privs.items_view() { let _ = ns_shadows.insert(s.clone()) }
+            }
+            facts.vec_shadow_namespaces = move ns_shadows
+            let meta = make_unit(unit, stage_prog.pkgs, filters)
+            let fp = match (try planner.plan_file(unit.text, meta, facts, mut session) { surf =>
+                proj.project(surf, unit.path)
+            }) {
+                .Ok(v) => v
+                .Err(blood.rewrite.Error { message, .. }) =>
+                    return .Err(rewrite_error("resolve_failed", "`${unit.path}`: $message", fmt, 1))
+            }
+            if fp.blocked.len() > 0 {
+                let prior_edits: Vec<blood.rewrite.SpanEdit> = match rp.files.get_view(unit.path) {
+                    .Some(pf) if pf.edits.len() > 0 => pf.edits.clone()
+                    _ => []
+                }
+                let orig_owned: Option<str> = if prior_edits.len() > 0 {
+                    match read_replace_text(mut disk, root, unit.path, opts.max_file_bytes, rp.digests.get_cloned(unit.path), fmt) {
+                        .Ok(t) => .Some(t)
+                        .Err(err) => return .Err(err)
+                    }
+                } else { .None }
+                let loc_text: str = match orig_owned { .Some(t) => t, .None => unit.text }
+                for note in fp.blocked {
+                    let orig_at: Option<u64> = match note.at {
+                        .Some(off) => .Some(if prior_edits.len() > 0 {
+                            blood.rewrite.unshift_span_offset(prior_edits.view_of(), off)
+                        } else { off })
+                        .None => .None
+                    }
+                    let row = to_blocked_json(unit.path, loc_text, orig_at, note.symbol, note.message)
+                    row.offset = orig_at
+                    all_blocked.push(move row)
+                }
+            } else if fp.edits.len() > 0 {
+                planned.push((unit.path.clone(), move fp.edits))
+            }
+        }
+        if all_blocked.len() > 0 {
+            flush_replace_blocked(mut disk, root, opts.max_file_bytes, mut rp, move all_blocked)
+            return .Ok(())
+        }
+        for (path, edits) in move planned {
+            let pf = rp.files.remove(path) ?? PlannedFile {}
+            pf.bytes_to_vec_edits = move edits
+            rp.files.insert(path, move pf)
+        }
+        .Ok(())
+    }
+}

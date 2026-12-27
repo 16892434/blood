@@ -1,0 +1,424 @@
+/// Driver tests for `blood rewrite --pass bytes-to-vec` and `.Pass { name: "bytes-to-vec" }`.
+///
+/// Uses a minimal synthetic `std` package (including `std.bytes.Writer`) so these tests stay fast
+/// and independent of when `std.bytes.Writer` is removed from the real `std/`.
+namespace blood.drive
+
+priv fn run_bytes_to_vec_pass(
+    mut disk: blood.drive_core.Disk, ws: str, db: str, apply: Apply,
+    in_dirs: Vec<str> = ["app"], fmt: blood.diag.RenderFormat = .Compact,
+) -> blood.diag.Rendered needs { std.os.Libc } {
+    run_rewrite_with(mut disk, fmt, RewriteOptions {
+        target: .Pass(.BytesToVec), apply, dirty: .AllowDirty, in_dirs: in_dirs.clone(),
+        root_override: .Some(ws.clone()), db: db.clone(), db_explicit: true, db_from_flag: true,
+    })
+}
+
+priv fn write_synthetic_bytes_std(ws: str) needs { std.sys.Fs } {
+    b2b_put(ws, "workspace.blood", "Workspace {\n    toolchain: \"0.0.25\"\n    members: [\"std\", \"app\"]\n}\n")
+    b2b_put(ws, "std/package.blood", "Package { name: \"std\", trust: .Std }\n")
+    b2b_put(ws, "std/core.blood", """
+        namespace std
+        pub struct NotFound {}
+        pub enum Option<T> { None, Some(T) }
+        pub fn std.buf.new<T>() -> buf<T> = @intrinsic("buf_new")
+        pub fn std.buf.filled<T>(n: u64, move x: T) -> buf<T> = @intrinsic("buf_filled")
+        pub fn std.buf.len<T>(b: buf<T>) -> u64 = @intrinsic("buf_len")
+        pub fn std.buf.get<T>(b: buf<T>, i: u64) -> T = @intrinsic("buf_get")
+        pub fn std.buf.set<T>(mut b: buf<T>, i: u64, move x: T) = @intrinsic("buf_set")
+        pub fn std.buf.push<T>(mut b: buf<T>, move x: T) = @intrinsic("buf_push")
+        pub fn std.buf.slice<T>(b: buf<T>, from: u64, to: u64) -> [T] = @intrinsic("buf_slice")
+        pub fn std.slice.len<T>(xs: [T]) -> u64 = @intrinsic("slice_len")
+
+        @prelude
+        pub struct std.Vec<T> {
+            items: buf<T>
+        }
+        priv fn std.Vec.internal_helper(v: std.Vec<u8>) -> u64 { v.items.len() }
+        pub fn std.Vec.new<T>() -> std.Vec<T> { std.Vec<T> { items: std.buf.new<T>() } }
+        pub fn std.Vec.with_capacity<T>(cap: u64) -> std.Vec<T> { let _ = cap; std.Vec.new<T>() }
+        pub fn std.Vec.len<T>(v: std.Vec<T>) -> u64 { v.items.len() }
+        pub fn std.Vec.push<T>(mut v: std.Vec<T>, move x: T) { v.items.push(move x) }
+        pub fn std.Vec.reserve<T>(mut v: std.Vec<T>, spare: u64) { let _ = spare }
+        pub fn std.Vec.view_of<T>(v: std.Vec<T>) -> [T] { std.buf.slice(v.items, 0, v.items.len()) }
+        pub fn std.Vec.set<T>(mut v: std.Vec<T>, i: u64, move x: T) fails { std.NotFound } {
+            if i >= v.items.len() { fail std.NotFound {} }
+            v.items.set(i, move x)
+        }
+        pub fn std.Vec.zeroed_u8(n: u64) -> std.Vec<u8> { std.Vec<u8> { items: std.buf.filled<u8>(n, 0u8) } }
+        pub fn std.Vec.grow_u8(mut v: std.Vec<u8>, want: u64) { let _ = want }
+        pub fn std.Vec.resize_u8(mut v: std.Vec<u8>, n: u64) { let _ = n }
+        pub fn std.Vec.push_byte(mut v: std.Vec<u8>, x: u8) { v.items.push(x) }
+        pub fn std.Vec.byte(v: std.Vec<u8>, i: u64) -> u8 { v.items.get(i) }
+        pub fn std.Vec.view_range(v: std.Vec<u8>, from: u64, to: u64) -> [u8] { std.buf.slice(v.items, from, to) }
+        pub fn std.Vec.put_u16_le(mut v: std.Vec<u8>, at: u64, x: u16) { let _ = (at, x) }
+        pub fn std.Vec.copy_from_slice(mut v: std.Vec<u8>, at: u64, src: [u8], from: u64, to: u64) {
+            let _ = (at, src, from, to)
+        }
+        pub struct std.bytes.SpareWriter { pub n: u64 }
+        pub fn std.Vec.write_spare_u8(mut v: std.Vec<u8>, max_add: u64, f: |mut std.bytes.SpareWriter| -> ()) -> u64 {
+            let _ = max_add
+            let sw = std.bytes.SpareWriter { n: 0 }
+            f(mut sw)
+            sw.n
+        }
+        pub fn std.bytes.set_byte(mut v: std.Vec<u8>, i: u64, x: u8) { v.items.set(i, x) }
+
+        pub struct std.bytes.Bytes { priv data: buf<u8>, priv len: u64 }
+        pub fn std.bytes.Bytes.new() -> std.bytes.Bytes { std.bytes.Bytes { data: std.buf.new<u8>(), len: 0 } }
+        pub fn std.bytes.Bytes.with_capacity(cap: u64) -> std.bytes.Bytes { let _ = cap; std.bytes.Bytes.new() }
+        pub fn std.bytes.Bytes.zeroed(n: u64) -> std.bytes.Bytes { std.bytes.Bytes { data: std.buf.filled<u8>(n, 0u8), len: n } }
+        pub fn std.bytes.Bytes.from_vec(move v: std.Vec<u8>) -> std.bytes.Bytes {
+            let n = v.items.len()
+            std.bytes.Bytes { data: v.items, len: n }
+        }
+        pub fn std.bytes.Bytes.into_vec(move b: std.bytes.Bytes) -> std.Vec<u8> { std.Vec<u8> { items: b.data } }
+        pub fn std.bytes.Bytes.len(b: std.bytes.Bytes) -> u64 { b.len }
+        pub fn std.bytes.Bytes.reserve(mut b: std.bytes.Bytes, spare: u64) { let _ = spare }
+        pub fn std.bytes.Bytes.grow(mut b: std.bytes.Bytes, want: u64) { let _ = want }
+        pub fn std.bytes.Bytes.resize(mut b: std.bytes.Bytes, n: u64) { let _ = n }
+        pub fn std.bytes.Bytes.set(mut b: std.bytes.Bytes, i: u64, x: u8) { b.data.set(i, x) }
+        pub fn std.bytes.Bytes.push_byte(mut b: std.bytes.Bytes, x: u8) { b.data.push(x); b.len = b.len + 1 }
+        pub fn std.bytes.Bytes.byte(b: std.bytes.Bytes, i: u64) -> u8 { b.data.get(i) }
+        pub fn std.bytes.Bytes.view_range(b: std.bytes.Bytes, from: u64, to: u64) -> [u8] { std.buf.slice(b.data, from, to) }
+        pub fn std.bytes.Bytes.write_spare(mut b: std.bytes.Bytes, max_add: u64, f: |mut std.bytes.SpareWriter| -> ()) -> u64 {
+            let _ = max_add
+            let sw = std.bytes.SpareWriter { n: 0 }
+            f(mut sw)
+            sw.n
+        }
+
+        pub struct std.bytes.Writer { priv buf: std.bytes.Bytes }
+        pub fn std.bytes.Writer.new() -> std.bytes.Writer { std.bytes.Writer { buf: std.bytes.Bytes.new() } }
+        pub fn std.bytes.Writer.with_capacity(cap: u64) -> std.bytes.Writer { std.bytes.Writer { buf: std.bytes.Bytes.with_capacity(cap) } }
+        pub fn std.bytes.Writer.into_vec(move w: std.bytes.Writer) -> std.Vec<u8> { w.buf.into_vec() }
+        pub fn std.bytes.Writer.push_u8(mut w: std.bytes.Writer, x: u8) { w.buf.push_byte(x) }
+        pub fn std.bytes.Writer.put_u8(mut w: std.bytes.Writer, at: u64, x: u8) { w.buf.set(at, x) }
+        pub fn std.bytes.Writer.put_u16_le(mut w: std.bytes.Writer, at: u64, x: u16) { let _ = (at, x) }
+        pub fn std.bytes.Writer.put_bytes(mut w: std.bytes.Writer, at: u64, xs: [u8]) { let _ = (at, xs) }
+        pub fn std.bytes.Writer.resize(mut w: std.bytes.Writer, n: u64) { w.buf.resize(n) }
+
+        pub struct std.ffi.StringPool { priv bytes: std.bytes.Bytes }
+        """)
+    b2b_put(ws, "std/cli.blood", """
+        namespace cli
+        pub trait Value {
+            fn tag() -> u64
+        }
+        pub trait Command {
+            fn name() -> str
+        }
+        impl Value for u8 { fn tag() -> u64 { 1 } }
+        impl<T: Value> Value for std.Vec<T> { fn tag() -> u64 { 2 } }
+        impl Value for std.bytes.Bytes { fn tag() -> u64 { 3 } }
+        pub fn parse_val<T: Value>() -> u64 { T.tag() }
+        pub struct Matches { pub n: u64 }
+        pub fn Matches.get_val<T: Value>(m: Matches) -> u64 { m.n + T.tag() }
+        pub struct CliBox<T: Value> { pub n: u64 }
+        """)
+    b2b_put(ws, "app/package.blood", "Package { name: \"app\" }\n")
+}
+
+priv fn workspace_issues(
+    mut disk: blood.drive_core.Disk, ws: str, db: str,
+) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let .Ok(discovered) = discover_rewrite_program(mut disk, ws) else { return "<prepare-failed>" }
+    let opts = RewriteOptions {
+        target: .Pass(.BytesToVec), apply: .DryRun, dirty: .AllowDirty, in_dirs: [],
+        root_override: .Some(ws.clone()), db: db.clone(), db_explicit: true, db_from_flag: true,
+    }
+    let .Ok((env, lease, scratch)) = move open_rewrite_check_env(mut disk, ws, opts, .Compact) else { return "<prepare-failed>" }
+    defer release_cli_store_lease(move lease)
+    defer { if scratch is .Some(dir) { std.os.remove_all(dir) ?? () } }
+    let .Ok(read) = prepare_rewrite_read(mut env, ws, move discovered.program, [], .Compact) else { return "<prepare-failed>" }
+    let out = ""
+    for issue in read.cs.result.issues {
+        let who = match issue.member_id() {
+            .Some(mid) => match read.cs.binding(mid) {
+                .Some(nm) => blood.declared_join(nm.ns, nm.label)
+                .None => "<unbound>"
+            }
+            .None => "<group>"
+        }
+        out.push("$who;")
+        if qv2_diagnostic_groups(issue) is .Some(gs) {
+            for g in gs { out.push("${blood.diag.hydrate_fault_with_peers(g, .None, Map.new(), 0u32).message}; ") }
+        }
+    }
+    read.cs.close()
+    out
+}
+
+test "rewrite bytes-to-vec CLI help, list, and flag parsing" {
+    assert verb_help("rewrite").contains("bytes-to-vec")
+    let list_txt = render_rewrite_list(.Compact)
+    assert list_txt.code == 0 && list_txt.text.contains("bytes-to-vec\n")
+    let list_json = render_rewrite_list(.Json)
+    assert list_json.code == 0 && list_json.text.contains("\"bytes-to-vec\"")
+    assert parse_rewrite_args(["rewrite", "--pass", "bytes-to-vec"]) is .Ok(CliInvocation {
+        cmd: .Rewrite { target: .Pass(.BytesToVec), apply: .DryRun, dirty: .RequireClean, .. },
+        ..
+    })
+}
+
+test "rewrite bytes-to-vec applies cleanly, preserves distinct callees and shadows, and type-checks" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-rewrite-bytes-to-vec")?
+        defer { let _ = try tmp.close() }
+        let disk = blood.drive_core.system_disk()
+        let ws = "${tmp.path}/ws"
+        let db = "${tmp.path}/absent_db"
+        write_synthetic_bytes_std(ws)
+        // `std.Vec.internal_helper` (`priv fn std.Vec.*`) must not mark `namespace std` shadowed.
+        b2b_put(ws, "std/extra/use_bytes.blood", """
+            namespace std
+            pub fn std.make_extra() -> std.bytes.Bytes { std.bytes.Bytes.new() }
+            """)
+        b2b_put(ws, "app/lib.blood", """
+            namespace app
+            pub struct State { pub buf: std.bytes.Bytes, pub idx: u64, pub val: u8 }
+            pub struct Other { pub n: u64 }
+            pub fn Other.set(mut o: Other, i: u64, v: u8) { let _ = v; o.n = i }
+            pub fn Other.grow(mut o: Other, n: u64) { o.n = n }
+            pub trait Setter { fn set(mut x: Self, i: u64, v: u8) }
+            pub fn call_trait_set<T: Setter>(mut x: T) { x.set(0, 1u8) }
+            pub trait Sink { fn size(x: Self) -> u64 }
+            impl Sink for std.bytes.Bytes { fn size(x: std.bytes.Bytes) -> u64 { x.len() } }
+            pub fn take_view(v: Vec<u8>) -> u64 { v.len() }
+            pub fn take_slice(xs: [u8]) -> u64 { xs.len() }
+            pub fn take_move(move v: Vec<u8>) -> u64 { v.len() }
+            pub enum Flag { A, B }
+
+            pub fn exercise(
+                cond: bool, flag: Flag, xs: [u8],
+                move b1: std.bytes.Bytes, move b2: std.bytes.Bytes,
+                move b3: std.bytes.Bytes, move b4: std.bytes.Bytes,
+                move b5: std.bytes.Bytes, move b6: std.bytes.Bytes,
+                move b7: std.bytes.Bytes, move b8: std.bytes.Bytes,
+                move opt: Option<Vec<u8>>,
+            ) -> Vec<u8> fails { std.NotFound } {
+                let b = std.bytes.Bytes.with_capacity(8)
+                b.reserve(4)
+                b.grow(16)
+                b.resize(4)
+                b.push_byte(1u8)
+                let _ = b.write_spare(4) { mut sw => sw.n = 2 }
+                b.set(0, 9u8)
+                match flag {
+                    .A => b.set(1, 2u8)
+                    .B => ()
+                }
+                let _ = b.view_range(0, 1)
+                let _ = b.byte(0)
+                let s = State { buf: std.bytes.Bytes.zeroed(4), idx: 1, val: 7u8 }
+                s.buf.set(s.idx, s.val)
+                let w = std.bytes.Writer.new()
+                w.resize(4)
+                w.push_u8(3u8)
+                w.put_u8(0, 4u8)
+                w.put_u16_le(0, 5u16)
+                w.put_bytes(0, xs)
+                let wv = w.into_vec()
+                std.bytes.set_byte(mut wv, 0, 6u8)
+                wv.set(0, 8u8)?
+                let raw = std.buf.filled<u8>(2, 0u8)
+                raw.set(0, 1u8)
+                let o = Other { n: 0 }
+                o.set(0, 1u8)
+                o.grow(2)
+                let _ = take_view(b1.into_vec())
+                let _ = take_move(b2.into_vec())
+                let _ = take_view(if cond { b3.into_vec() } else { b4.into_vec() })
+                let _ = take_move(if cond { b5.into_vec() } else { b6.into_vec() })
+                let _ = take_slice(b7.into_vec())
+                let wrapped = Option.Some(b8.into_vec())
+                let vs = Vec.new<Vec<u8>>()
+                vs.push(s.buf.into_vec())
+                let lz: std.bytes.Bytes = .zeroed(2)
+                let lf: std.bytes.Bytes = .from_vec(move wv)
+                let fb = opt ?? lf.into_vec()
+                let _ = (raw, o, wrapped, vs, lz, fb)
+                b.into_vec()
+            }
+            """)
+        // Sibling file in `namespace app.sh` shadows `Vec` privately in the same package.
+        b2b_put(ws, "app/sh_def.blood", "namespace app.sh\npriv struct Vec { priv n: u64 }\n")
+        b2b_put(ws, "app/sh_use.blood", "namespace app.sh\npub fn mk() -> std.bytes.Bytes { std.bytes.Bytes.new() }\n")
+
+        let res = run_bytes_to_vec_pass(mut disk, ws, db, .Commit, ["app", "std/extra"])
+        if res.code != 0 { assert "code=${res.code}: ${res.text}" == "" }
+
+        let lib = std.sys.Fs.read_text("$ws/app/lib.blood")?
+        assert lib.contains("impl Sink for Vec<u8>")
+        assert lib.contains("let b = Vec.with_capacity<u8>(8)")
+        assert lib.contains("b.reserve(4)") && lib.contains("b.grow_u8(16)") && lib.contains("b.resize_u8(4)")
+        assert lib.contains("b.push_byte(1u8)") && lib.contains("b.write_spare_u8(4)")
+        assert lib.contains("b[0] = 9u8") && lib.contains(".A => b[1] = 2u8")
+        assert lib.contains("s.buf[s.idx] = s.val")
+        assert lib.contains("w.resize_u8(4)") && lib.contains("w.push(3u8)") && lib.contains("w[0] = 4u8")
+        assert lib.contains("w.copy_from_slice(0, xs, 0, xs.len())")
+        assert lib.contains("let wv = move w") && lib.contains("wv[0] = 6u8")
+        assert lib.contains("wv.set(0, 8u8)?") && lib.contains("raw.set(0, 1u8)")
+        assert lib.contains("o.set(0, 1u8)") && lib.contains("o.grow(2)") && lib.contains("x.set(0, 1u8)")
+        assert lib.contains("take_view(b1)") && lib.contains("take_move(move b2)")
+        assert lib.contains("take_view(if cond { b3 } else { b4 })")
+        assert lib.contains("take_move(if cond { move b5 } else { move b6 })")
+        assert lib.contains("take_slice(b7)")
+        assert lib.contains("Option.Some(move b8)")
+        assert lib.contains("vs.push(move s.buf)")
+        assert lib.contains("let lz: Vec<u8> = .zeroed_u8(2)")
+        assert lib.contains("let lf: Vec<u8> = move wv")
+        assert lib.contains("move b\n")
+
+        let sh_use = std.sys.Fs.read_text("$ws/app/sh_use.blood")?
+        assert sh_use.contains("-> std.Vec<u8>") && sh_use.contains("std.Vec.new<u8>()")
+        let extra = std.sys.Fs.read_text("$ws/std/extra/use_bytes.blood")?
+        assert extra.contains("-> Vec<u8>") && extra.contains("Vec.new<u8>()")
+
+        // Post-apply workspace type-checks cleanly and is idempotent.
+        assert workspace_issues(mut disk, ws, db) == ""
+        let dry = run_bytes_to_vec_pass(mut disk, ws, db, .DryRun, ["app", "std/extra"], .Json)
+        assert dry.code == 0 && dry.text.contains("\"files\":[]")
+    }
+}
+
+test "rewrite bytes-to-vec fails closed atomically with exact offsets and composes" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-rewrite-bytes-to-vec-block")?
+        defer { let _ = try tmp.close() }
+        let disk = blood.drive_core.system_disk()
+        let db = "${tmp.path}/absent_db"
+        let ok_src = "namespace app\npub fn ok() -> std.bytes.Bytes { std.bytes.Bytes.new() }\n"
+
+        // 1. Unresolved receiver in `bad.blood` leaves `ok.blood` untouched and reports exact offset.
+        let ws1 = "${tmp.path}/ws1"
+        write_synthetic_bytes_std(ws1)
+        let bad1 = "namespace app\npub fn bad(mut x: u64) { x.set(0, 1u8) }\n"
+        let want1 = bad1.find_sub_in(0, bad1.len(), "x.set(0, 1u8)") ?? 0
+        b2b_put(ws1, "app/ok.blood", ok_src)
+        b2b_put(ws1, "app/bad.blood", bad1)
+        let r1 = run_bytes_to_vec_pass(mut disk, ws1, db, .Commit, ["app"], .Compact)
+        assert r1.code == 1 && r1.text.contains("app/bad.blood:2:") && r1.text.contains("(offset $want1)")
+        let r1j = run_bytes_to_vec_pass(mut disk, ws1, db, .Commit, ["app"], .Json)
+        assert r1j.code == 1 && r1j.text.contains("\"offset\":$want1") && r1j.text.contains("\"applied\":false")
+        assert std.sys.Fs.read_text("$ws1/app/ok.blood")? == ok_src
+        assert std.sys.Fs.read_text("$ws1/app/bad.blood")? == bad1
+
+        // 2. `cli.Value` evidence: direct call, open-dot call, and `.Header` witness_impls.
+        let ws2 = "${tmp.path}/ws2"
+        write_synthetic_bytes_std(ws2)
+        b2b_put(ws2, "app/ok.blood", ok_src)
+        b2b_put(ws2, "app/direct.blood", "namespace app\npub fn d() -> u64 { cli.parse_val<std.bytes.Bytes>() }\n")
+        b2b_put(ws2, "app/dot.blood", "namespace app\npub fn m(x: cli.Matches) -> u64 { x.get_val<std.bytes.Bytes>() }\n")
+        b2b_put(ws2, "app/hdr.blood", "namespace app\npub struct H { pub b: cli.CliBox<std.bytes.Bytes> }\n")
+        let r2 = run_bytes_to_vec_pass(mut disk, ws2, db, .Commit, ["app"], .Compact)
+        assert r2.code == 1
+        assert r2.text.contains("app/direct.blood:")
+        assert r2.text.contains("app/dot.blood:")
+        assert r2.text.contains("app/hdr.blood:")
+        assert std.sys.Fs.read_text("$ws2/app/ok.blood")? == ok_src
+
+        // 3. `impl` collisions: `Vec<u8>`, `Vec<T>`, `priv` trait, and paired `Bytes` + `Writer`.
+        let ws3 = "${tmp.path}/ws3"
+        write_synthetic_bytes_std(ws3)
+        b2b_put(ws3, "app/impls.blood", """
+            namespace app
+            pub trait PubT { fn a() -> u64 }
+            impl PubT for Vec<u8> { fn a() -> u64 { 1 } }
+            impl PubT for std.bytes.Bytes { fn a() -> u64 { 2 } }
+            pub trait GenT { fn a() -> u64 }
+            impl<T> GenT for Vec<T> { fn a() -> u64 { 1 } }
+            impl GenT for std.bytes.Bytes { fn a() -> u64 { 2 } }
+            priv trait PrivT { fn a() -> u64 }
+            impl PrivT for Vec<u8> { fn a() -> u64 { 1 } }
+            impl PrivT for std.bytes.Bytes { fn a() -> u64 { 2 } }
+            pub trait PairT { fn a() -> u64 }
+            impl PairT for std.bytes.Bytes { fn a() -> u64 { 1 } }
+            impl PairT for std.bytes.Writer { fn a() -> u64 { 2 } }
+            """)
+        let r3 = run_bytes_to_vec_pass(mut disk, ws3, db, .Commit, ["app"], .Compact)
+        assert r3.code == 1
+        assert r3.text.contains("app/impls.blood:4:")
+        assert r3.text.contains("app/impls.blood:7:")
+        assert r3.text.contains("app/impls.blood:10:")
+        assert r3.text.contains("app/impls.blood:12:")
+        assert r3.text.contains("app/impls.blood:13:")
+
+        // 4. `extern service` `Bytes`/`StringPool` and case-variant `Package.blood` refusal.
+        let ws4 = "${tmp.path}/ws4"
+        write_synthetic_bytes_std(ws4)
+        b2b_put(ws4, "app/ffi.blood", """
+            namespace app
+            extern service C {
+                fn a(mut out: std.bytes.Bytes) = "c_a"
+                fn b(mut out: std.ffi.StringPool) = "c_b"
+            }
+            """)
+        let r4 = run_bytes_to_vec_pass(mut disk, ws4, db, .Commit, ["app"], .Compact)
+        assert r4.code == 1 && r4.text.contains("app/ffi.blood:3:") && r4.text.contains("app/ffi.blood:4:")
+
+        let ws5 = "${tmp.path}/ws5"
+        write_synthetic_bytes_std(ws5)
+        b2b_put(ws5, "app/sub/Package.blood", "namespace app.sub\npub fn mk() -> std.bytes.Bytes { std.bytes.Bytes.new() }\n")
+        let r5 = run_bytes_to_vec_pass(mut disk, ws5, db, .Commit, ["app"], .Json)
+        assert r5.code == 1 && r5.text.contains("path_denied")
+
+        // 5. Same-package `priv` root-namespace `Vec` shadow emits `std.Vec<u8>`.
+        let ws6 = "${tmp.path}/ws6"
+        write_synthetic_bytes_std(ws6)
+        b2b_put(ws6, "app/root_vec.blood", "priv struct Vec { priv n: u64 }\n")
+        b2b_put(ws6, "app/use.blood", "namespace app\npub fn mk() -> std.bytes.Bytes { std.bytes.Bytes.new() }\n")
+        let r6 = run_bytes_to_vec_pass(mut disk, ws6, db, .Commit, ["app"])
+        assert r6.code == 0 && std.sys.Fs.read_text("$ws6/app/use.blood")?.contains("std.Vec<u8>")
+
+        // 6. Composition: `.Rename` + `bytes-to-vec` + `leading-dot`, plus unshifted blocked offset.
+        let ws7 = "${tmp.path}/ws7"
+        write_synthetic_bytes_std(ws7)
+        b2b_put(ws7, "app/comp.blood", """
+            namespace app
+            @derive(Copy)
+            pub enum Color { Red, Blue }
+            pub fn old_fn() -> u64 { 1 }
+            pub fn run() -> (Color, std.bytes.Bytes) {
+                let _ = old_fn()
+                let c: Color = Color.Red
+                let b = std.bytes.Bytes.zeroed(2)
+                b.set(0, 5u8)
+                (c, b)
+            }
+            """)
+        let mig_path = "${tmp.path}/mig.blood"
+        b2b_put(tmp.path, "mig.blood", """
+            Migration {
+                rules: [
+                    .Pass { name: "leading-dot" },
+                    .Pass { name: "bytes-to-vec" },
+                    .Rename { from: "app.old_fn", to: "app.much_longer_new_fn" },
+                ]
+            }
+            """)
+        let r7 = run_rewrite_with(mut disk, .Compact, RewriteOptions {
+            target: .File { path: mig_path.clone(), from: .None }, apply: .Commit, dirty: .AllowDirty,
+            in_dirs: ["app"], root_override: .Some(ws7.clone()), db: db.clone(), db_explicit: true, db_from_flag: true,
+        })
+        assert r7.code == 0
+        let comp = std.sys.Fs.read_text("$ws7/app/comp.blood")?
+        assert comp.contains("much_longer_new_fn()") && comp.contains("let c: Color = .Red")
+        assert comp.contains("Vec.zeroed_u8(2)") && comp.contains("b[0] = 5u8")
+        assert workspace_issues(mut disk, ws7, db) == ""
+
+        let ws8 = "${tmp.path}/ws8"
+        write_synthetic_bytes_std(ws8)
+        let src8 = "namespace app\npub fn old_fn() -> u64 { 1 }\npub fn run(mut b: std.bytes.Bytes) { let _ = old_fn(); b.set(b.len() - 1, 0u8) }\n"
+        let want8 = src8.find_sub_in(0, src8.len(), "b.set(b.len() - 1, 0u8)") ?? 0
+        b2b_put(ws8, "app/shift.blood", src8)
+        let r8 = run_rewrite_with(mut disk, .Json, RewriteOptions {
+            target: .File { path: mig_path, from: .None }, apply: .Commit, dirty: .AllowDirty,
+            in_dirs: ["app"], root_override: .Some(ws8.clone()), db: db.clone(), db_explicit: true, db_from_flag: true,
+        })
+        assert r8.code == 1 && r8.text.contains("\"offset\":$want8")
+        assert std.sys.Fs.read_text("$ws8/app/shift.blood")? == src8
+    }
+}

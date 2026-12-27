@@ -78,3 +78,18 @@ pub fn compare_spans(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> Ordering {
 pub fn spans_overlap(prev_lo: u64, prev_hi: u64, lo: u64, hi: u64) -> bool {
     lo < prev_hi || (lo == prev_lo && hi == prev_hi)
 }
+
+/// Map a byte offset in text produced by `apply_span_edits` back to its corresponding offset in
+/// the original input. `edits` must be sorted and non-overlapping (as accepted by `SpanSplicer`).
+pub fn unshift_span_offset(edits: [SpanEdit], new_offset: u64) -> u64 {
+    let src_at: u64 = 0
+    let out_at: u64 = 0
+    for e in edits {
+        let new_lo = out_at + (e.lo - src_at)
+        let new_hi = new_lo + e.after.len()
+        if new_hi <= new_offset { src_at = e.hi; out_at = new_hi; continue }
+        if new_lo <= new_offset { return e.lo }
+        break
+    }
+    src_at + (new_offset - out_at)
+}

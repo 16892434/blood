@@ -22,6 +22,7 @@ test "Pass registry resolves canonical names and rejects unknown names" {
     assert Pass.from_name("leading-dot") is .Some(.LeadingDot)
     assert Pass.from_name("callable-type") is .Some(.CallableType)
     assert Pass.from_name("attribute-syntax") is .Some(.AttributeSyntax)
+    assert Pass.from_name("bytes-to-vec") is .Some(.BytesToVec)
     assert Pass.from_name("namespace-semi") is .None
     assert Pass.from_name("explicit-vis") is .None
     assert Pass.from_name("flip-vis") is .None
@@ -34,6 +35,7 @@ test "Pass registry resolves canonical names and rejects unknown names" {
     assert Pass.LeadingDot.name() == "leading-dot"
     assert Pass.CallableType.name() == "callable-type"
     assert Pass.AttributeSyntax.name() == "attribute-syntax"
+    assert Pass.BytesToVec.name() == "bytes-to-vec"
     let want = std.text.join([
         "namespace-semicolon",
         "explicit-visibility",
@@ -41,9 +43,10 @@ test "Pass registry resolves canonical names and rejects unknown names" {
         "leading-dot",
         "callable-type",
         "attribute-syntax",
+        "bytes-to-vec",
     ], ", ")
     assert Pass.names() == want
-    assert Pass.all().len() == 6 && !Pass.all().contains(.FlipVisibility)
+    assert Pass.all().len() == 7 && !Pass.all().contains(.FlipVisibility)
 }
 
 test "Pass.NamespaceSemicolon strips trailing semicolons on top-level namespace lines" {

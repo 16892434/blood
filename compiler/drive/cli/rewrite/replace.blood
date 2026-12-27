@@ -897,7 +897,7 @@ priv enum DigestMode { Seed, Verify }
 
 /// Which already-planned rewrite edits `build_planned_overrides` splices into memory.
 @derive(Copy, Eq)
-priv enum PlannedStage { PostRename, PostReplace }
+priv enum PlannedStage { PostRename, PostBytesToVec, PostReplace }
 
 /// Reconcile pre-override captured local file digests against `rp.digests` (`.Verify`), or populate
 /// `rp.digests` (`.Seed`). Returns each local file's batch name.
@@ -931,8 +931,8 @@ priv fn reconcile_rewrite_digests(
     .Ok(batch_by_path)
 }
 
-/// Splice already-planned `.Rename` (and, on `.PostReplace`, `.Replace`) edits into in-memory
-/// `Qv2Override`s while verifying each file's pinned digest.
+/// Splice already-planned `.Rename`, `bytes-to-vec`, and `.Replace` edits up to `stage` into
+/// in-memory `Qv2Override`s while verifying each file's pinned digest.
 priv fn build_planned_overrides(
     mut disk: blood.drive_core.Disk, root: str, max_bytes: u64, fmt: blood.diag.RenderFormat,
     rp: RewritePlan, stage: PlannedStage,
@@ -940,14 +940,21 @@ priv fn build_planned_overrides(
     let overrides: Vec<Qv2Override> = []
     let post_texts = Map.new<str, str>()
     for (rel, pf) in rp.files.entries_cloned() {
+        let has_b2v = stage is .PostBytesToVec | .PostReplace && pf.bytes_to_vec_edits.len() > 0
         let has_rep = stage is .PostReplace && pf.replace_passes.len() > 0
-        if pf.edits.len() == 0 && !has_rep { continue }
+        if pf.edits.len() == 0 && !has_b2v && !has_rep { continue }
         let cur = match read_replace_text(mut disk, root, rel, max_bytes, rp.digests.get_cloned(rel), fmt) {
             .Ok(t) => t
             .Err(err) => return .Err(err)
         }
         if pf.edits.len() > 0 {
             cur = match (try blood.rewrite.apply_span_edits(cur, pf.edits.clone())) {
+                .Ok(s) => s
+                .Err(blood.rewrite.Error { message, .. }) => return .Err(rewrite_error("invalid_edit", "`$rel`: $message", fmt, 1))
+            }
+        }
+        if has_b2v {
+            cur = match (try blood.rewrite.apply_span_edits(cur, pf.bytes_to_vec_edits.clone())) {
                 .Ok(s) => s
                 .Err(blood.rewrite.Error { message, .. }) => return .Err(rewrite_error("invalid_edit", "`$rel`: $message", fmt, 1))
             }
@@ -1079,7 +1086,7 @@ priv fn apply_replace_plan(
         let is_release_to = opts.target is .To
         for pass in 0..MAX_FIX_PASSES {
             let (overrides, post_texts) = if pass > 0 || had_rename_plan {
-                let stage: PlannedStage = if pass > 0 { .PostReplace } else { .PostRename }
+                let stage: PlannedStage = if pass > 0 { .PostReplace } else { .PostBytesToVec }
                 match build_planned_overrides(mut disk, root, opts.max_file_bytes, fmt, rp, stage) {
                     .Ok(pair) => pair
                     .Err(err) => return .Err(err)
