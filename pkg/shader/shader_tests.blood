@@ -318,3 +318,173 @@ test "load_source rejects ill-typed shaders at their source line while keeping v
     let gpu = load_module("ill_gpu", "${head}if 1i { return vec4f(1.0); }${tail}")?
     assert gpu.runs() == .GpuOnly
 }
+
+test "load_source keeps runtime abstract-int shifts and all-abstract-int vecN for CPU" {
+    let sh_src = "struct Params { u: u32, }\n"
+        .concat("fn shade(uv: vec2f, px: vec2f) -> vec4f {\n")
+        .concat("  let i = u32(px.x) & 7u;\n")
+        .concat("  let m = 1 << i;\n")
+        .concat("  let r = 8 >> i;\n")
+        .concat("  let u: u32 = i + 2u;\n")
+        .concat("  let n31 = 31u;\n")
+        .concat("  let m31 = 1 << n31;\n")
+        .concat("  let pm = 1 << params.u;\n")
+        .concat("  let pr = 8 >> params.u;\n")
+        .concat("  let ok = m == 1i && r == 8i && (1 << u) == 4i && m31 == (-2147483647i - 1i)\n")
+        .concat("    && pm == 2i && pr == 4i;\n")
+        .concat("  return vec4f(select(0.0, 1.0, ok), 0.0, 0.0, 1.0);\n}\n")
+    let sh = load_source("abs_sh_ok", sh_src)?
+    let out: Vec<u8> = []
+    sh.render_cpu([vint(K_U, 1, 1, 0, 0, 0)], 1, 1, 0.0, mut out)?
+    assert out[0] == 255
+    assert load_module("abs_sh_mod", sh_src)?.runs() == .Anywhere
+    assert (try sh.msl()) is .Err(e) && e.msg.contains("constant count")
+
+    let vec_src = "const CV: vec2i = vec2(1, 2);\n"
+        .concat("const CA = vec2(2, 3);\n")
+        .concat("fn pair_ok(a: vec2i) -> vec2i {\n")
+        .concat("  if a.x == 5i && a.y == 6i { return vec2(3, 4); }\n")
+        .concat("  return vec2(0, 0);\n}\n")
+        .concat("fn shade(uv: vec2f, px: vec2f) -> vec4f {\n")
+        .concat("  const LC = vec2(4, 5);\n")
+        .concat("  let v: vec2i = vec2(1, 2);\n")
+        .concat("  let u: vec2u = vec2(1, 2);\n")
+        .concat("  let sp: vec2i = vec2(3);\n")
+        .concat("  let n3: vec3i = vec3(vec2(1, 2), 3);\n")
+        .concat("  let e3 = vec3i(vec2(1, 2), 3);\n")
+        .concat("  let n4: vec4u = vec4(1, 2, 3, 4);\n")
+        .concat("  let ng: vec2i = -vec2(1, 2);\n")
+        .concat("  let sw: vec2i = vec2(1, 2).yx;\n")
+        .concat("  let sx: u32 = vec2(-1, 2).y;\n")
+        .concat("  let sm: vec2i = vec2(1, 2) + vec2(3, 4);\n")
+        .concat("  let sc: vec2i = 2 * CA + LC;\n")
+        .concat("  let c = vec2i(px) + vec2(1, 0);\n")
+        .concat("  let c2: vec2i = vec2(1, 0) + vec2i(px);\n")
+        .concat("  let cl: vec2i = clamp(vec2i(px), vec2(0), vec2(7));\n")
+        .concat("  var acc = vec2i(1, 1); acc += vec2(2, 3);\n")
+        .concat("  let sv = vec2u(1u, 2u) << vec2(1, 2);\n")
+        .concat("  let p = pair_ok(vec2(5, 6));\n")
+        .concat("  let ok = CV.y == 2i && all(v == vec2(1, 2)) && u.y == 2u && sp.x == 3i\n")
+        .concat("    && n3.z == 3i && e3.y == 2i && e3.z == 3i && n4.w == 4u\n")
+        .concat("    && ng.x == -1i && sw.x == 2i && sx == 2u && sm.y == 6i && sc.x == 8i\n")
+        .concat("    && c.x == 1i && c.y == 0i && c2.x == 1i\n")
+        .concat("    && cl.x == 0i && acc.x == 3i && acc.y == 4i && sv.x == 2u && sv.y == 8u\n")
+        .concat("    && p.x == 3i && p.y == 4i;\n")
+        .concat("  return vec4f(select(0.0, 1.0, ok), 0.0, 0.0, 1.0);\n}\n")
+    let vsh = load_source("abs_vec_ok", vec_src)?
+    out.clear()
+    vsh.render_cpu([], 1, 1, 0.0, mut out)?
+    assert out[0] == 255
+    assert load_module("abs_vec_mod", vec_src)?.runs() == .Anywhere
+    assert (try vsh.msl()) is .Err(e) && e.msg.contains("expected vec2i, got vec2f")
+
+    let head = "fn shade(uv: vec2f, px: vec2f) -> vec4f {\n  "
+    let tail = "\n  return vec4f(0.0);\n}\n"
+    let bsh = load_source("abs_vec_bin", "${head}let c = vec2i(px) + vec2(1, 0);${tail}")?
+    assert (try bsh.msl()) is .Err(e) && e.msg.contains("mixed operand types")
+
+    for bad in [
+        "let v: vec2i = vec2f(1.0, 2.0);",
+        "let v: vec2i = vec2f(1, 2);",
+        "let v: vec2i = vec2(1.0, 2.0);",
+        "let v: vec2i = vec2(1, 2.0);",
+        "let c = vec2i(px) + vec2(1.0, 0.0);",
+        "let c = vec2i(px) + vec2f(1, 0);",
+        "let u: vec2u = vec2(-1, 2);",
+        "let u: vec2u = vec2(0, 4294967296);",
+        "let v: vec2i = vec2(2147483648, 0);",
+        "let u = vec2u(1u, 2u) + vec2(-1, 0);",
+        "let u = vec2u(1u, 2u) << vec2(-1, 0);",
+        "var v = vec4u(1u); v.xy <<= vec2(-1, 0);",
+        "let u: vec3u = vec3(vec2(1, -1), 2);",
+        "let v: vec2i = vec3(1, 2, 3);",
+        "let c = min(vec2u(1u, 2u), vec2(-1, 0));",
+        "let m = 1 << -1;",
+        "let m = 1 << 64;",
+        "let m = 1 << 1.0;",
+        "let u = vec3u(vec2(-1, 2), 3);",
+        "let u: vec2u = -vec2(1, 2);",
+        "let u: u32 = vec2(-1, 2).x;",
+        "let u: vec2u = vec2(1, 2) - vec2(3, 0);",
+        "let v: vec2i = vec2(2000000000, 0) + vec2(2000000000, 0);",
+        "let v: vec2i = vec2(1 << 62, 0) * vec2(4, 0);",
+        "let v: vec2i = vec2(1, 2) / vec2(0, 1);",
+        "let m = 1 << 1i;",
+        "let n = 1i; let m = 1 << n;",
+        "const N: u32 = 31u; let m = 1 << N;",
+        "let m = 1 << i32(px.x);",
+        "let m = 1 << vec2u(1u, 2u);",
+        "let m = 2147483648 << (u32(px.x) & 7u);",
+        "let m: u32 = 1 << (u32(px.x) & 7u);",
+    ] {
+        let r = try load_source("abs_bad", "${head}${bad}${tail}")
+        assert r is .Err(e) && e.line == 2
+    }
+}
+
+test "load_source folds scalar abstract-int vecN swizzle shift counts" {
+    let src = "fn shade(uv: vec2f, px: vec2f) -> vec4f {\n"
+        .concat("  const S = vec2(1, 2).y;\n")
+        .concat("  let m = 1 << vec2(1, 2).x;\n")
+        .concat("  let r = 8 >> vec2(1, 2).x;\n")
+        .concat("  let c = 1 << S;\n")
+        .concat("  let u: u32 = 1 << vec2(31, 0).x;\n")
+        .concat("  let ok = m == 2i && r == 4i && c == 4i && u == 2147483648u;\n")
+        .concat("  return vec4f(select(0.0, 1.0, ok), 0.0, 0.0, 1.0);\n}\n")
+    let sh = load_source("abs_swz_sh_ok", src)?
+    let out: Vec<u8> = []
+    sh.render_cpu([], 1, 1, 0.0, mut out)?
+    assert out[0] == 255
+    let msl_res = try sh.msl()
+    assert msl_res is .Err
+    if msl_res is .Err(e) {
+        assert e.msg.contains("constant count")
+    }
+
+    let tsrc = "fn shade(uv: vec2f, px: vec2f) -> vec4f {\n"
+        .concat("  const S: u32 = vec2(1, 2).x;\n")
+        .concat("  const X = vec2(1, 2).y;\n")
+        .concat("  const SX: u32 = X;\n")
+        .concat("  let m: u32 = 1 << S;\n")
+        .concat("  let mx: u32 = 1 << SX;\n")
+        .concat("  let ok = m == 2u && mx == 4u;\n")
+        .concat("  return vec4f(select(0.0, 1.0, ok), 0.0, 0.0, 1.0);\n}\n")
+    let tsh = load_source("abs_swz_sh_typed_ok", tsrc)?
+    out.clear()
+    tsh.render_cpu([], 1, 1, 0.0, mut out)?
+    assert out[0] == 255
+    let tmsl = try tsh.msl()
+    assert tmsl is .Err
+    if tmsl is .Err(e) {
+        assert e.msg.contains("expected u32, got f32")
+    }
+
+    let head = "fn shade(uv: vec2f, px: vec2f) -> vec4f {\n  "
+    let tail = "\n  return vec4f(0.0);\n}\n"
+    for bad in [
+        "let m = 1 << vec2(-1, 2).x;",
+        "let m = 1 << vec2(64, 2).x;",
+        "const S: u32 = vec2(64, 2).x; let m = 1 << S;",
+    ] {
+        let r = try load_source("abs_swz_sh_oor", "${head}${bad}${tail}")
+        assert r is .Err
+        if r is .Err(e) {
+            assert e.line == 2
+            assert e.msg.contains("out of range")
+        }
+    }
+    for bad in [
+        "let m = 1 << vec2(31, 0).x;",
+        "let m = 1 << vec2(1, 2);",
+        "let m = vec2(1, 2).x << 1u;",
+        "const S: i32 = vec2(1, 2).x; let m = 1 << S;",
+        "const S: u32 = vec2(-1, 2).x;",
+        "const X = vec2(1, 2).x; let m = X << 1;",
+    ] {
+        let r = try load_source("abs_swz_sh_bad", "${head}${bad}${tail}")
+        assert r is .Err
+        if r is .Err(e) {
+            assert e.line == 2
+        }
+    }
+}

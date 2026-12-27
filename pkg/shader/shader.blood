@@ -149,7 +149,7 @@ pub fn load_source(id: str, source: str) -> Shader fails { Error } {
     try { eval_consts(mut prog)? } catch { e => fail rebase(e, head_lines, body_lines) }
     let schema: Schema = derive_schema(source, prog, head_lines)?
     try {
-        let _ = check_shader_prog(prog, schema)?
+        let _ = check_shader_prog(prog, schema, .Load)?
     } catch { e => fail rebase(e, head_lines, body_lines) }
     let wgsl = bounded_module_with(assembled, toks.view_of(), prog.params_line != 0, guards)?
     Shader { id: id.clone(), key: std.hash.fnv1a(wgsl), wgsl, prog, schema, runs: .Anywhere, head_lines, body_lines }
