@@ -366,11 +366,9 @@ priv fn write_mask(q: Query) -> Vec<bool> {
             if !expr_args_in_bounds(q.args.len(), base, k) {
                 true
             } else {
-                let any = false
                 for j in 0..k {
-                    if cols_reach(q, q.args[base + j]) { any = true; break }
-                }
-                any
+                    if cols_reach(q, q.args[base + j]) { break true }
+                } else { false }
             }
         } else {
             cols_reach(q, enclosing_sub_target(q, sub.target))
