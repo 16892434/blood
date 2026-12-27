@@ -2367,6 +2367,7 @@ namespace std
 pub trait Default { fn default() -> Self }
 impl Default for u64 { fn default() -> Self { 0u64 } }
 impl Default for bool { fn default() -> Self { true } }
+impl Default for [u64; 1] { fn default() -> Self { [0u64] } }
 """
 
 priv fn generic_update_run(body: str, extra: str = "") -> u64 fails {
@@ -2856,6 +2857,42 @@ test "generic struct update seeds type arguments from move, field, and call base
     assert wb_d.cfg.evidence.len() == wb_s.cfg.evidence.len()
     let bad_view_move = "let b: Pair<u64, bool> = Pair { a: 2, b: true }\nlet v: view Pair<u64, bool> = b\nlet _ = Pair { a: 1u64, ..move v }\n0"
     assert generic_update_code(bad_view_move)? == "type_mismatch"
+
+    let list_extra = """
+        ${GENERIC_UPDATE_SCOPE_EXTRA}
+        impl MakeCfg for [u64; 1] { fn make() -> Config<[u64; 1]> { Config { a: [0u64], b: true } } }
+        pub fn make_pair_u32() -> Pair<u32, bool> { Pair { a: 0u32, b: true } }
+        """
+    let r_arr = generic_update_code("let p = Pair { a: [1u64], ..Pair { a: [0], b: true } }; p.a[0]", list_extra)?
+    let r_arr_rev = generic_update_code("let p = Pair { a: [0], ..Pair { a: [1u64], b: true } }; p.a[0]", list_extra)?
+    let r_bytes = generic_update_code("let p = Pair { a: b\"hi\", ..Pair { a: [0, 0], b: true } }; if p.a[0] == 104u8 { 1u64 } else { 0u64 }", list_extra)?
+    let r_cfg_arr = generic_update_code("let c = Config { a: [1u64], ..MakeCfg.make() }; c.a[0]", list_extra)?
+    let r_wd_def = generic_update_code("let w = WithDef { a: [1u64], ..std.Default.default() }; w.a[0]", list_extra)?
+    let r_wd_try = generic_update_code("let a = try { (WithDef { a: [1u64], ..mk_try_fail()? }).a } catch { E => [0u64] }; a[0]", list_extra)?
+    let r_cfg_bare = generic_update_code("let c = Config { a: 2, ..MakeCfg.make() }; let _ = c; 0u64", list_extra)?
+    let r_u32 = generic_update_code("let p = Pair { a: 2, ..make_pair_u32() }; if p.a == 2u32 { 1u64 } else { 0u64 }", list_extra)?
+    let da_src = """
+        namespace s
+        const CA: u64 = 1u64
+        const CB: bool = true
+        struct DA { pub x: u64 = CA }
+        struct DB { pub x: bool = CB }
+        @derive(Copy)
+        enum Opt<T> { None, Some { value: T } }
+        struct Pair<A, B> { pub a: A, pub b: B }
+        fn mk_opt(_d: DA) -> Pair<Opt<u64>, u64> { Pair { a: .Some(0u64), b: 1u64 } }
+        fn probe() -> u64 { let q = Pair { a: { let _ = DB {}; .None }, ..mk_opt(DA {}) }; q.b }
+        """
+    let (da_d, da_s) = seal_recheck_traits(da_src)?
+    assert r_arr == "ok"
+    assert r_arr_rev == "ok"
+    assert r_bytes == "ok"
+    assert r_cfg_arr == "ok"
+    assert r_wd_def == "ok"
+    assert r_wd_try == "ok"
+    assert r_cfg_bare == "type_argument"
+    assert r_u32 == "ok"
+    assert da_d.cfg.header.hash == da_s.cfg.header.hash
 
     let seal_head = """
         namespace s

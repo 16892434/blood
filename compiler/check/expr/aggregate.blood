@@ -984,8 +984,8 @@ priv fn agg_update_named_local(
 
 /// Seed open generic slots from a direct `Local`/`Param` base via `fill_nominal_from_open` without
 /// visiting `e` or emitting IR, so overridden fields see concrete types and link open base vars
-/// while keeping written-fields-before-base order. Non-local bases are checked after written fields
-/// in `agg_check_open_base`.
+/// while keeping written-fields-before-base order. Non-local bases are checked after eager written
+/// fields in `agg_check_open_base`, before filling any deferred hint-needing fields.
 priv fn agg_seed_update_base(
     env: Env, mut s: State, r: Request, owner: Target, mut pending: Infer,
     e: std.meta.Expr, at: blood.Site,
@@ -1006,78 +1006,43 @@ priv struct AggDeferredField {
     priv field_ty: blood.TyId
     priv value: std.meta.Expr
     priv mark: CMark
-    priv lookup_at: u64
     priv gap: Option<(blood.cfg.BlockId, blood.cfg.BlockId)>
 }
 
-/// Whether a written struct-update field's result needs an expected type, so it waits in a
-/// `CfgBuilder.record_gap` block until `agg_check_open_base` seeds open generic slots from `..base`.
+/// Whether a written struct-update field's result cannot synthesize without an expected type, so it
+/// waits in a `CfgBuilder.record_gap` block until `agg_check_open_base` seeds open generic slots
+/// from `..base`. Bare untyped scalars stay eager on `infer_open_lit_mode`, and `.List` literals
+/// with an independently typed first item (such as `[1u64]` or `b"..."`) stay eager so `..base`
+/// can infer from their synthesized array type.
 priv fn agg_field_needs_hint(env: Env, e: std.meta.Expr) -> bool {
-    if sibling_typed(env, e) || blood.resolve.expr_result_has_open_dot(env.d, e) { return true }
-    let work: Vec<u64> = [e.id]
+    let work: Vec<std.meta.Expr> = [e]
     let left = env.d.exprs.len()
     while work.len() != 0 {
         let cur = work.pop() ?? break
-        if left == 0 || cur >= env.d.exprs.len() { return false }
+        if left == 0 || cur.id >= env.d.exprs.len() { return false }
         left -= 1
-        match env.d.exprs[cur] {
-            .Block { has_tail: true, tail, .. } => work.push(tail.id)
-            .Let { body, .. } | .Destructure { body, .. }
-            | .Defer { body, .. } | .Errdefer { body, .. }
-            | .Region { body } | .ProvideItems { body, .. }
-            | .Move { value: body } => work.push(body.id)
-            .If { then_branch, else_branch, .. } => {
-                work.push(then_branch.id)
-                work.push(else_branch.id)
+        let node = env.d.exprs[cur.id]
+        if expr_push_result_children(node, mut work) is .Some { continue }
+        match node {
+            .List { items, clause: .None } => {
+                if items.len() == 0 { return true }
+                if items[0] is .Value { expr: first } {
+                    let (lit, _) = scalar_peel_neg(env, first)
+                    if scalar_untyped(env, lit) { return true }
+                    work.push(first)
+                }
             }
-            .Match { arms, .. } => for arm in arms { work.push(arm.body.id) }
-            .Try { body, arms, .. } => {
-                work.push(body.id)
-                for arm in arms { work.push(arm.body.id) }
-            }
-            .List | .Closure => return true
-            _ => ()
+            .Closure => return true
+            _ => if blood.resolve.expr_result_has_open_dot(env.d, cur) { return true }
         }
     }
     false
 }
 
-/// Splice `s.impl_lookups` appended while filling `deferred` (in `ranges`, starting at `base_end`)
-/// back to each field's recorded `lookup_at` offset in one linear pass so closing slot order and
-/// `cfg.header.hash` match sealed recheck.
-priv fn agg_splice_impl_lookups(
-    mut s: State,
-    deferred: Vec<AggDeferredField>,
-    ranges: Vec<(u64, u64)>,
-    base_end: u64,
-) {
-    let total = s.impl_lookups.len()
-    if deferred.len() == 0 || total <= base_end { return }
-    let first = deferred[0].lookup_at
-    if first >= base_end { return }
-    let tail: Vec<blood.ImplLookup> = Vec.with_capacity(total - first)
-    let cursor = first
-    for t in 0..deferred.len() {
-        let cut = deferred[t].lookup_at
-        while cursor < cut && cursor < base_end {
-            tail.push(s.impl_lookups[cursor].clone())
-            cursor += 1
-        }
-        let (lo, hi) = ranges[t]
-        for j in lo..hi {
-            if j < total { tail.push(s.impl_lookups[j].clone()) }
-        }
-    }
-    while cursor < base_end {
-        tail.push(s.impl_lookups[cursor].clone())
-        cursor += 1
-    }
-    s.impl_lookups.truncate(first)
-    s.impl_lookups.append_move(move tail)
-}
-
 /// Fill written struct-update fields deferred into `record_gap` blocks in written order after
 /// `agg_check_open_base` has seeded `pending`, keeping written-fields-before-base CFG order.
+/// Closing-slot order is canonicalized in `compact_closing_cfg`, so `cfg.header.hash` does not
+/// depend on emission order.
 priv fn agg_fill_deferred_fields(
     env: Env,
     mut s: State,
@@ -1087,11 +1052,8 @@ priv fn agg_fill_deferred_fields(
     deferred: Vec<AggDeferredField>,
     mut values: Vec<CArg>,
 ) fails { blood.Rejected, blood.Unsupported } {
-    let base_end = s.impl_lookups.len()
-    let ranges: Vec<(u64, u64)> = Vec.with_capacity(deferred.len())
     let any_dead = false
     for df in deferred {
-        let lo = s.impl_lookups.len()
         let saved_at = s.b.at
         let saved_span = s.b.span
         defer {
@@ -1103,7 +1065,8 @@ priv fn agg_fill_deferred_fields(
                 s.b.enter(entry)?
                 let n = fill_nominal_field(env, mut s, r, owner, mut pending, df.field_ty, df.value)?
                 let a = v_operand(mut s, df.mark, n)?
-                if s.b.is_dead() {
+                if s.b.is_dead() || v_is_dead(s, n) {
+                    if !s.b.is_dead() { s.b.end(blood.cfg.Term.Unreachable)? }
                     any_dead = true
                 } else {
                     s.b.end(blood.cfg.Term.Goto { to: cont })?
@@ -1117,9 +1080,7 @@ priv fn agg_fill_deferred_fields(
             }
         }
         values[df.pos] = arg
-        ranges.push((lo, s.impl_lookups.len()))
     }
-    agg_splice_impl_lookups(mut s, deferred, ranges, base_end)
     if any_dead && !s.b.is_dead() {
         s.b.end(blood.cfg.Term.Unreachable)?
     }
@@ -1226,9 +1187,7 @@ pub fn agg_build(env: Env, mut s: State, r: Request, owner: Target, mut pending:
             }
             let pos = values.len()
             values.push(v_carg_at(m, 0, blood.Binder.View))
-            deferred.push(AggDeferredField {
-                pos, field_ty: decl[i].ty, value: f.value, mark: m, lookup_at: s.impl_lookups.len(), gap,
-            })
+            deferred.push(AggDeferredField { pos, field_ty: decl[i].ty, value: f.value, mark: m, gap })
         } else {
             let n = fill_nominal_field(env, mut s, r, owner, mut pending, decl[i].ty, f.value)?
             values.push(v_operand(mut s, m, n)?)

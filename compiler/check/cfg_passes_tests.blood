@@ -117,7 +117,9 @@ pub fn cp_compact(env: Env, graph: blood.cfg.Cfg) needs { std.test.Asserts } fai
     let step_cfg: Option<blood.cfg.Cfg> = Option.None
     let step_lookups: Vec<blood.ImplLookup> = []
     let used = compact_closing_cfg(env, mut g, mut lookups, mut ops, mut op_lookups, mut provides, mut step_cfg, mut step_lookups)?
-    assert used == before
+    let expected = before.clone()
+    sort_closing_used(env.sigs, mut expected)?
+    assert used == expected
     let closed = env.clone()
     closed.sigs.slot.truncate(env.d.slots.len())
     for slot in used { closed.sigs.slot.push(env.sigs.slot[slot.to_u64()]) }
