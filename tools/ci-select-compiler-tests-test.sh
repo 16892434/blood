@@ -3826,6 +3826,25 @@ std/sys/tls_roots_tests.blood
 EOF
 done
 
+# 51b. Editing std/sys/process/spawn.blood also selects std/rt/args_tests.blood,
+# which spawns a child with cmd.env = .None and non-UTF-8 environment entries.
+init_repo r51_spawn_env
+put_file r51_spawn_env std/sys/process/spawn.blood 'fn sp() -> u32 { 1 }'
+put_file r51_spawn_env std/sys/process/spawn_tests.blood 'test "sp" {}'
+put_file r51_spawn_env std/rt/args_tests.blood 'test "a" {}'
+commit_all r51_spawn_env base
+put_file r51_spawn_env std/sys/process/spawn.blood 'fn sp() -> u32 { 2 }'
+commit_all r51_spawn_env edit-spawn
+check_select r51_spawn_env "spawn.blood selects spawn_tests and std/rt/args_tests" HEAD~1 HEAD 0 <<'EOF'
+std/rt/args_tests.blood
+std/sys/process/spawn_tests.blood
+EOF
+put_file r51_spawn_env std/sys/process/spawn_tests.blood 'test "sp2" {}'
+commit_all r51_spawn_env edit-spawn-test
+check_select r51_spawn_env "spawn_tests.blood edit stays direct-only" HEAD~1 HEAD 0 <<'EOF'
+std/sys/process/spawn_tests.blood
+EOF
+
 # 52. Editing link_proof/prove.blood, link_proof.blood, or lld.blood selects
 # compiler/emit/link_proof_compiler_path_tests.blood (while test-only edits stay direct-only).
 if git -C "$repo" ls-files --error-unmatch \
@@ -4043,6 +4062,9 @@ put_file r55 std/sys_host_tests.blood 'test "sh" {}'
 put_file r55 std/json/schema.blood 'fn js() -> u32 { 1 }'
 put_file r55 std/json/schema_tests.blood 'test "js" {}'
 put_file r55 std/json/derive_runtime_tests.blood 'test "dr" {}'
+put_file r55 std/sim/net.blood 'fn sn() -> u32 { 1 }'
+put_file r55 std/sim/net_tests.blood 'test "sn" {}'
+put_file r55 std/sim/net_edge_tests.blood 'test "se" {}'
 put_file r55 std/rt/buf.blood 'fn rb() -> u32 { 1 }'
 put_file r55 std/rt/buf_tests.blood 'test "rb" {}'
 put_file r55 std/rt/io_tests.blood 'test "io" {}'
@@ -4151,6 +4173,13 @@ std/json/derive_runtime_tests.blood
 std/json/schema_tests.blood
 EOF
 
+put_file r55 std/sim/net.blood 'fn sn() -> u32 { 2 }'
+commit_all r55 edit-std-sim-net
+check_select r55 "std/sim/net.blood selects net_tests and net_edge_tests" HEAD~1 HEAD 0 <<'EOF'
+std/sim/net_edge_tests.blood
+std/sim/net_tests.blood
+EOF
+
 put_file r55 std/rt/buf.blood 'fn rb() -> u32 { 2 }'
 commit_all r55 edit-std-rt-buf
 check_select r55 "std/rt/buf.blood selects buf_tests and io_tests" HEAD~1 HEAD 0 <<'EOF'
@@ -4181,6 +4210,9 @@ for _tf in   compiler/eval/interp_scalar_tests.blood   compiler/check/scalar_tes
 do
   put_file r56 "$_tf" 'test "t" {}'
 done
+put_file r56 compiler/lint/copy_rules.blood 'fn f() -> u32 { 1 }'
+put_file r56 compiler/lint/copy_rules/borrow_arg.blood 'fn f() -> u32 { 1 }'
+put_file r56 compiler/lint/copy_rules/extra_tests.blood 'test "t" {}'
 commit_all r56 base
 
 _r56_seq=0
@@ -4223,6 +4255,9 @@ compiler/llvm/variables.blood|compiler/llvm/llvm_metadata_tests.blood
 compiler/dev/worker.blood|compiler/dev/cases_tests.blood compiler/dev/channel_tests.blood
 compiler/dev/cases.blood|compiler/dev/cases_tests.blood compiler/dev/channel_tests.blood
 compiler/lint/types.blood|compiler/drive/cli/eval_dx_tests.blood compiler/lint/fixable_tests.blood
+compiler/lint/copy_rules.blood|compiler/drive/cli/eval_dx_tests.blood compiler/lint/fixable_tests.blood
+compiler/lint/copy_rules/borrow_arg.blood|compiler/drive/cli/eval_dx_tests.blood compiler/lint/fixable_tests.blood
+compiler/lint/copy_rules/extra_tests.blood|compiler/lint/copy_rules/extra_tests.blood
 compiler/drive/lint/fix_plan.blood|compiler/lint/fixable_tests.blood
 compiler/drive/lint/run.blood|compiler/lint/fixable_tests.blood
 compiler/diag/render/human.blood|compiler/diag/scalpel_tests.blood
