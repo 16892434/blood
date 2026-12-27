@@ -389,7 +389,8 @@ priv enum EmitSessionRetention {
 /// Standalone-script source overlay passed by `blood run FILE.blood`: attaches `default_ns` so the
 /// staged unit parses without rewriting source bytes (opting the run out of incremental
 /// stat/checkout reuse and workspace seal acceptance while `default_ns` is non-empty), and remaps
-/// `staged_path` back to `display_path` when rendering compile-time diagnostics.
+/// `staged_path` back to `display_path` when rendering compile-time diagnostics and collecting
+/// emitted unit source coordinates.
 priv struct ScriptSourceOverride {
     priv staged_path: str
     priv display_path: str
@@ -438,6 +439,27 @@ priv fn ScriptSourceOverride.update_staged_units(s: ScriptSourceOverride, mut ca
 priv fn script_source_apply_default_ns(s: ScriptSourceOverride, mut capture: QueryCapture) {
     if s.default_ns == "" { return }
     s.update_staged_units(mut capture, .DefaultNs)
+}
+
+/// Rewrite staged non-`std` `UnitSource.file` entries in place to the sanitized `display_path` so
+/// runtime `dbg(...)`, `assert`, trap sites, and DWARF line entries name the user's script instead
+/// of the ephemeral staged file.
+priv fn script_source_remap_unit_sources(
+    s: ScriptSourceOverride,
+    units: [blood.query.DevRow],
+    mut sources: Map<blood.link.UnitId, compiler.UnitSource>,
+) {
+    let staged = compiler.sanitize_profile_path(s.staged_path)
+    let display = compiler.sanitize_profile_path(s.display_path)
+    if staged == display { return }
+    for row in units {
+        if row.name.pkg == "std" { continue }
+        let .Some(at) = sources.index_of_opt(row.id) else { continue }
+        let vals = sources.values_view_mut()
+        if vals[at].file == staged {
+            vals[at].file = display.clone()
+        }
+    }
 }
 
 priv fn ScriptSourceOverride.remap_diag(s: ScriptSourceOverride, d: blood.Diag) -> blood.Diag {
@@ -712,9 +734,11 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     // An IR seed needs a valid target and SDK, but never asks the host linker for an image.
     if cmd is .Build { kind, out, emit_header, emit_ir, .. } {
         let triple = qv2_target_triple(cmd)
-        // Refuse a header that aliases the library before any store or receipt work can run.
+        // Refuse an invalid output path or target before build-product reuse or compilation.
         let refusal: Option<str> = if emit_ir {
             blood.drive_core.apple_target_refusal(triple)
+        } else if qv2_build_output_dir_refusal(out) is .Some(why) {
+            Option<str>.Some(why)
         } else if emit_header is Option.Some(hp) && qv2_header_output_collision(out, hp) {
             Option<str>.Some { value: QV2_HEADER_OUTPUT_COLLISION_MSG }
         } else if emit_header is .Some(hp) && qv2_pgo_vintage_header_refusal(out, hp) is .Some(why) {
@@ -790,20 +814,32 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     let target_digest = qv2_target_cache_leaf(triple)
     let target_root = qv2_target_cache_root(cache_root, triple)
     if disk.is_system() && (build || image || cmd is .Build { .. }) {
-        if target_digest is .Some(hex) {
-            let probe_leaves: Vec<str> = if image {
-                ["image"]
-            } else if build {
-                ["build", "selected-build"]
-            } else {
-                ["selected-build"]
-            }
-            for leaf in probe_leaves {
-                try {
+        let probe_leaves: Vec<str> = if image {
+            ["image"]
+        } else if build {
+            ["build", "selected-build"]
+        } else {
+            ["selected-build"]
+        }
+        for leaf in probe_leaves {
+            try {
+                if target_digest is .Some(hex) {
                     qv2_check_target_cache_dir(db, hex, leaf, .VerifyExisting)?
-                } catch {
-                    refusal => return qv2_host_refused(refusal, fmt, 2)
+                } else {
+                    check_store_subdir(db, [K2_CACHE_LEAF, leaf.clone()], .Existing)?
+                    if leaf == "build" || leaf == "image" {
+                        check_store_subdir(db, [K2_CACHE_LEAF, leaf.clone(), "cursor"], .Existing)?
+                    }
                 }
+            } catch {
+                refusal => return qv2_host_refused(refusal, fmt, 2)
+            }
+        }
+        if cmd is .Build { emit_ir: false, .. } {
+            try {
+                check_store_subdir(db, ["k2-objects"], .Existing)?
+            } catch {
+                refusal => return qv2_host_refused(refusal, fmt, 2)
             }
         }
     }
@@ -1005,9 +1041,20 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
         stats.dirty = true
     }
     if use_selection {
+        let cursor_dir = "$selection_dir/cursor"
+        // A private `.Selection` cursor lives in `(IMAGE_WRITER, IMAGE_BRANCH)` and never creates
+        // `<db>/k2`, so verify an existing workspace store belongs to `branch` first.
+        if move admit_check_existing_branch(store_dir, writer, label) is .Some(err) {
+            if err is .WrongBranch && daemon is .Some(_) {
+                res_store = move cursor_dir
+                resident = daemon_opt_take_store(mut daemon, res_db, res_branch, res_store)
+                daemon_close_resident_opt(mut resident)
+            }
+            return qv2_run_open_err(err, store_dir, fmt)
+        }
         request.index = .Selection
         request.cache_dir = move selection_dir
-        store_dir = "${request.cache_dir}/cursor"
+        store_dir = move cursor_dir
         active_store_dir = store_dir.clone()
         // Never use a workspace owner for a disposable image cursor.
         writer = blood.query.IMAGE_WRITER
@@ -1042,6 +1089,20 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
                 } else if target_digest is .Some(_) && cmd is .Build { .. } {
                     try {
                         qv2_ensure_db_and_cache(db, euid)?
+                    } catch {
+                        refusal => return qv2_host_refused(refusal, fmt, 2)
+                    }
+                    create_dir = .None
+                    .None
+                } else if request.index is .Selection || cmd is .Build { .. } {
+                    try {
+                        if request.index is .Selection {
+                            let leaf: str = if image { "image" } else { "build" }
+                            check_store_subdir(db, [K2_CACHE_LEAF, leaf.clone()], .CreateMissing)?
+                            check_store_subdir(db, [K2_CACHE_LEAF, leaf, "cursor"], .Existing)?
+                        } else {
+                            check_store_subdir(db, [K2_CACHE_LEAF], .CreateMissing)?
+                        }
                     } catch {
                         refusal => return qv2_host_refused(refusal, fmt, 2)
                     }
@@ -1137,6 +1198,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     request.workers = workers
     let sites = ImportSites {}
     let decls: Vec<V2Decl> = []
+    let scoped_roots: Option<ScopedCheckRoots> = .None
     let changed = Set.new<str>()
     let patch: Option<Vec<blood_core.EditOp>> = .None
     let admit_path = "full"
@@ -1144,11 +1206,11 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     let staged_edit = false
     let pre_edit_pin = blood.query.CacheStamp.of(owner)
     if checkout is .Some(ix) {
-        match checkout_edit_with_disk(
+        match checkout_edit_with_disk_scoped(
             mut disk, root, mut owner, cmd, request, ix, capture.omitted, capture.delta,
             rule, source_request, lib, std_cache, demand,
-            qv2_source_map(program, capture.digests), mut changed, mut prof,
-            mut fallback, mut decls, mut sites,
+            qv2_source_map(program, capture.digests), .Reuse, mut changed, mut prof,
+            mut fallback, mut decls, mut sites, mut scoped_roots,
         ) {
             .Patch(ops) => {
                 patch = .Some(move ops)
@@ -1407,15 +1469,39 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
             }
         }
     }
+    if scoped_roots is .Some(sr) && !qv2_scoped_roots_live(owner, disk, root, request, cmd, sr) {
+        scoped_roots = .None
+        sites.registry_is_subset = false
+        let reloaded: Option<CheckoutCatalog> = match sites.reuse {
+            .Some((reuse_key, _)) => checkout_directory_or_accepted(cache_root, sites.reuse_slot, reuse_key, sites.reuse_backing)
+            .None => .None
+        }
+        let .Some(cat) = move reloaded else {
+            return qv2_host_refused(HostRefusal { text: "unavailable checkout catalog" }, fmt, 1)
+        }
+        decls = move cat.declarations
+    }
+    let scoped_total_decls = decls.len()
+    let scoped_cap_mode: ScopedRootsCapture =
+        if !sites.registry_is_subset && disk.is_system() && policy.write_cap() is .Some(_) &&
+            request.mode is .Incremental && request.index is .BranchGreen &&
+            (sites.reuse is .Some(_) || (sites.library.records() == 0 && sites.pack_base is .None))
+        { .Capture } else { .Skip }
+    let scoped_captured: Option<ScopedCheckRoots> = .None
     if read_stats && records == 0 && sites.reuse is .Some((reuse_key, _)) && !(fmt is .Json) &&
         cmd is .Check { names } && names.len() != 0 {
         if scoped_checkout is .Some(chk) {
             let repeat_chk: Option<blood_core.ContentDigest> = if inv.read_only_store || sites.seal is .Some(_) { .Some(chk) } else { sites.held_checkout }
-            if repeat_chk is .Some(want) && qv2_scoped_repeat_hit(mut owner, request, reuse_key, want, decls, root, names) {
+            let repeat_hit = if repeat_chk is .Some(want) {
+                let (hit, cap) = qv2_scoped_repeat_hit(mut owner, request, reuse_key, want, decls, root, names, scoped_cap_mode, scoped_roots)
+                scoped_captured = move cap
+                hit
+            } else { false }
+            if repeat_hit {
                 if policy.write_cap() is .Some(wcap) {
                     admit_save_stats(wcap, mut disk, stat_path, stat_key, stats)
-                    if !sites.registry_is_subset {
-                        qv2_scoped_decls_write(wcap, cache_root, reuse_key, sites.reuse_slot, [qv2_target(root, arg) for arg in names], decls)
+                    if move scoped_captured is .Some(cap) {
+                        qv2_scoped_decls_write(wcap, cache_root, reuse_key, sites.reuse_slot, scoped_total_decls, move cap)
                     }
                 }
                 qv2_record_seal_hit(mut prof)
@@ -1426,14 +1512,19 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
             }
         }
     }
-    if cmd is .Build || (cmd is .Check { names, .. } && names.len() != 0) {
-        selected = try { qv2_host_roots(mut disk, root, mut owner, mut request, cmd, decls, shape, program.purpose)? }
+    if move scoped_roots is .Some(sr) {
+        try { qv2_apply_scoped_check_roots(mut request, sr.ids.view_of())? }
+            catch { HostRefusal { text, reason } => return qv2_host_refused(HostRefusal { text, reason }, fmt, 1) }
+    } else if cmd is .Build || (cmd is .Check { names, .. } && names.len() != 0) {
+        let (sel, cap) = try { qv2_host_roots(mut disk, root, mut owner, mut request, cmd, decls, shape, program.purpose, scoped_cap_mode)? }
             catch { HostRefusal { text, reason } => return qv2_host_refused(HostRefusal { text, reason }, fmt, 1u8) }
+        selected = move sel
+        scoped_captured = move cap
     }
-    if !sites.registry_is_subset && sites.reuse is .Some((reuse_key, _)) &&
-        cmd is .Check { names, .. } && names.len() != 0 && policy.write_cap() is .Some(wcap)
+    if sites.reuse is .Some((reuse_key, _)) && policy.write_cap() is .Some(wcap) &&
+        std.mem.take(mut scoped_captured) is .Some(cap)
     {
-        qv2_scoped_decls_write(wcap, cache_root, reuse_key, sites.reuse_slot, [qv2_target(root, arg) for arg in names], decls)
+        qv2_scoped_decls_write(wcap, cache_root, reuse_key, sites.reuse_slot, scoped_total_decls, move cap)
     }
     if request.index is .BranchGreen && cmd is .Build {
         request.cache_dir = "$target_root/selected-build"
@@ -1450,7 +1541,15 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
             } catch {
                 refusal => return qv2_host_refused(refusal, fmt, 2)
             }
-        } else if !(is_sys_cross && request.index is .Selection) {
+        } else if disk.is_system() && !(is_sys_cross && request.index is .Selection) {
+            if request.cache_dir != "" {
+                try {
+                    check_store_path_under(db, request.cache_dir, .CreateMissing)?
+                } catch {
+                    refusal => return qv2_host_refused(refusal, fmt, 2)
+                }
+            }
+        } else if !disk.is_system() {
             qv2_mkdir(mut disk, request.cache_dir)
         }
     }
@@ -1458,7 +1557,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
         let wanted = qv2_prepare_wanted(decls.view_of(), [qv2_target(root, arg) for arg in names])
         let labels: Vec<str> = []
         for d in decls {
-            if qv2_wanted_args(d, blood.declared_join(d.name.ns, d.name.label), wanted, request.scope) { labels.push(d.store_name.clone()) }
+            if qv2_wanted_args(d, wanted, request.scope) { labels.push(d.store_name.clone()) }
         }
         labels.sort()
         let digest = blood.digest("b2.drive.roots.v1", blood_core.packed(labels))
@@ -1509,15 +1608,32 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
                     let stage_table: Option<CatalogImage> = if checkout is .Some {
                         let moved_decls = std.mem.replace<Vec<V2Decl>>(mut decls, [])
                         let moved_runtime = std.mem.replace<Vec<blood.query.RuntimeRoot>>(mut closed.runtime, [])
-                        .Some(pack_catalog_with(sites.library, CheckoutCatalog { declarations: move moved_decls, runtime: move moved_runtime }))
+                        .Some(pack_catalog_with(
+                            sites.library,
+                            CheckoutCatalog {
+                                declarations: move moved_decls, runtime: move moved_runtime,
+                            },
+                            sites.pack_base,
+                        ))
                     } else { .None }
+                    let stage_key: Option<blood_core.ContentDigest> = match stage_table {
+                        .Some(t) => .Some(t.key)
+                        .None => .None
+                    }
                     seed_publish_ns = admit_publish_staged(
                         wcap, mut disk, db, branch, root, cache_root,
                         mut owner, stage_pin, request, checkout, move stage_table, .None,
                         [], sites, program, capture.digests, changed, lib,
                         stat_path, stat_key, stats, mut prof, mut phase, true,
                     )
+                    if stage_key is .Some(sk) && sites.library.records() == 0 && sites.pack_base is .None &&
+                        std.mem.take(mut scoped_captured) is .Some(cap) &&
+                        qv2_names_root(owner) == .Some(cap.names_root)
+                    {
+                        qv2_scoped_decls_write(wcap, cache_root, sk, .Staged, scoped_total_decls, move cap)
+                    }
                     decls = []
+                    sites.pack_base = .None
                     admit_remember_root(scap, mut disk, db, branch, root)
                 } else if admit_staged_commit_uncertain(pub_err) {
                     observed_anchor = .None
@@ -1552,7 +1668,13 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
             let staged_bytes = move sites.reuse_bytes
             sites.reuse_bytes = .None
             CatalogImage { key, fresh: move staged_bytes }
-        } else { pack_catalog_with(sites.library, move CheckoutCatalog { declarations: move decls, runtime: move closed.runtime }) }
+        } else {
+            pack_catalog_with(
+                sites.library,
+                move CheckoutCatalog { declarations: move decls, runtime: move closed.runtime },
+                sites.pack_base,
+            )
+        }
         if accept_head || can_stage_catalog {
             table.pkg_params = catalog_pkg_params(request.parameters)
         }
@@ -1726,6 +1848,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
                 let text_dir = if request.index is .BranchGreen { cache_root.clone() } else { request.cache_dir.clone() }
                 let ch = move changed
                 let built = qv2_lazy_sites_for(move text_dir, sites.reuse_slot, ix.policy, cat_key, move ch, lib)
+                built.std_backing = query_std_backing(lib)
                 if capture.digests.len() == program.files.len() {
                     match move lazy_paths {
                         .Some(idx) => {
@@ -1807,6 +1930,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
             digests: capture.digests
             emit_retention: opts.emit_retention
             output_mode: opts.output_mode
+            script_source: opts.script_source
         }
         product.cc_capture = opts.cc_capture
         let built = try qv2_artifacts(mut cs, artifacts_env, mut sites, mut lazy, mut disk, mut prof, mut phase, mut product, move prefetched_links)
@@ -1861,7 +1985,9 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
             let source_files = qv2_source_map(program, capture.digests)
             let missing_list = missing_names.items()
             let text_dir = if request.index is .BranchGreen { cache_root } else { request.cache_dir }
-            if checkout_text_issue_paths(text_dir, sites.reuse_slot, catalog_key, missing_names) is .Some(paths) {
+            if checkout_text_issue_paths(
+                text_dir, sites.reuse_slot, catalog_key, missing_names, query_std_backing(lib),
+            ) is .Some(paths) {
                 if checkout_text_load_paths(text_dir, ix.policy, catalog_key, source_files, paths, mut sites) {
                     let complete = true
                     for name in missing_list {
