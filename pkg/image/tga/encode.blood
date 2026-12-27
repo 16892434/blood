@@ -1,0 +1,150 @@
+namespace image
+
+priv fn tga_push_u16(mut out: Vec<u8>, value: u32) {
+    out.push((value & 0xffu32).to_u8())
+    out.push(((value >> 8u32) & 0xffu32).to_u8())
+}
+
+priv fn tga_encode_unit(source: view Image, color: TgaColor, origin: TgaOrigin, k: u64) -> [u8; 4] {
+    let w = source.w.to_u64()
+    let stored_row = k / w
+    let x = k % w
+    let y = match origin {
+        .BottomLeft => source.h.to_u64() - 1u64 - stored_row,
+        .TopLeft => stored_row,
+    }
+    let off = (y * w + x) * 4u64
+    let px = source.pixels.view_of()
+    let unit: [u8; 4] = [0u8; 4]
+    match color {
+        .Gray => {
+            unit[0] = px[off]
+        },
+        .Rgb => {
+            unit[0] = px[off + 2u64]
+            unit[1] = px[off + 1u64]
+            unit[2] = px[off]
+        },
+        .Rgba => {
+            unit[0] = px[off + 2u64]
+            unit[1] = px[off + 1u64]
+            unit[2] = px[off]
+            unit[3] = px[off + 3u64]
+        },
+    }
+    unit
+}
+
+priv fn tga_unit_eq(a: [u8; 4], b: [u8; 4], unit: u64) -> bool {
+    let i: u64 = 0u64
+    while i < unit {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn tga_rle_pack(
+    source: view Image,
+    color: TgaColor,
+    origin: TgaOrigin,
+    unit: u64,
+    count: u64,
+    mut out: Vec<u8>,
+) {
+    let at: u64 = 0u64
+    while at < count {
+        let first = tga_encode_unit(source, color, origin, at)
+        let run: u64 = 1u64
+        while run < 128u64 && at + run < count {
+            let next = tga_encode_unit(source, color, origin, at + run)
+            if !tga_unit_eq(first, next, unit) { break }
+            run += 1u64
+        }
+        if run >= 2u64 {
+            out.push((0x80u32 | (run - 1u64).to_u32()).to_u8())
+            out.push_bytes(first[0..unit])
+            at += run
+            continue
+        }
+        let start = at
+        let lit: u64 = 1u64
+        at += 1u64
+        while lit < 128u64 && at < count {
+            let a = tga_encode_unit(source, color, origin, at)
+            if at + 1u64 < count {
+                let b = tga_encode_unit(source, color, origin, at + 1u64)
+                if tga_unit_eq(a, b, unit) { break }
+            }
+            lit += 1u64
+            at += 1u64
+        }
+        out.push((lit - 1u64).to_u8())
+        for k in start..at {
+            let pixel = tga_encode_unit(source, color, origin, k)
+            out.push_bytes(pixel[0..unit])
+        }
+    }
+}
+
+/// Encodes a straight RGBA8 frame as an uncompressed or RLE TGA in gray, RGB or RGBA.
+pub fn tga_encode(source: view Image, options: TgaEncodeOptions) -> Vec<u8> fails { Error } {
+    if source.w > 65_535u32 || source.h > 65_535u32 {
+        fail Error.PixelLimit { w: source.w, h: source.h }
+    }
+    let _ = source_bytes(source, MAX_RASTER_PIXELS)?
+    let unit: u64 = match options.color {
+        .Gray => 1u64,
+        .Rgb => 3u64,
+        .Rgba => 4u64,
+    }
+    let depth: u8 = match options.color {
+        .Gray => 8u8,
+        .Rgb => 24u8,
+        .Rgba => 32u8,
+    }
+    let alpha_bits: u8 = match options.color {
+        .Gray | .Rgb => 0u8,
+        .Rgba => 8u8,
+    }
+    let origin_bits: u8 = match options.origin {
+        .BottomLeft => 0u8,
+        .TopLeft => 0x20u8,
+    }
+    let image_type: u8 = match options.color {
+        .Gray => match options.rle {
+            .Uncompressed => 3u8,
+            .Rle => 11u8,
+        },
+        .Rgb | .Rgba => match options.rle {
+            .Uncompressed => 2u8,
+            .Rle => 10u8,
+        },
+    }
+    let descriptor = alpha_bits | origin_bits
+    let count = source.w.to_u64() * source.h.to_u64()
+    let capacity = 18u64 + count * unit + count / 128u64 + 2u64
+    let out: Vec<u8> = Vec.with_capacity_u8(capacity)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(image_type)
+    tga_push_u16(mut out, 0u32)
+    tga_push_u16(mut out, 0u32)
+    out.push(0u8)
+    tga_push_u16(mut out, 0u32)
+    tga_push_u16(mut out, 0u32)
+    tga_push_u16(mut out, source.w)
+    tga_push_u16(mut out, source.h)
+    out.push(depth)
+    out.push(descriptor)
+    match options.rle {
+        .Uncompressed => {
+            for k in 0..count {
+                let pixel = tga_encode_unit(source, options.color, options.origin, k)
+                out.push_bytes(pixel[0..unit])
+            }
+        },
+        .Rle => tga_rle_pack(source, options.color, options.origin, unit, count, mut out),
+    }
+    out
+}

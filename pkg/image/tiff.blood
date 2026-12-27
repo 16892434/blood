@@ -1,0 +1,725 @@
+namespace image
+
+/// Byte order declared by the TIFF header (`II` little endian or `MM` big endian).
+@derive(Eq, Show, Copy)
+pub enum TiffByteOrder { Little, Big }
+
+/// Strip compression supported by the encoder.
+@derive(Eq, Show, Copy)
+pub enum TiffCompression { Uncompressed, PackBits, Deflate }
+
+/// Sample organization across strips.
+@derive(Eq, Show, Copy)
+pub enum TiffPlanar { Chunky, Planar }
+
+/// Encoder layout selection.
+@derive(Copy, Eq, Show)
+pub struct TiffEncodeOptions {
+    pub byte_order: TiffByteOrder = .Little
+    pub compression: TiffCompression = .Deflate
+    pub planar: TiffPlanar = .Chunky
+}
+
+pub fn TiffEncodeOptions.default() -> TiffEncodeOptions { TiffEncodeOptions {} }
+
+/// One tag's value array: `count` values of `kind` starting at byte offset `start`.
+@derive(Copy, Eq, Show)
+priv struct TiffValues {
+    start: u64,
+    count: u64,
+    kind: u16,
+}
+
+/// Validated TIFF layout shared by [[tiff_probe]], [[tiff_decode]] and [[tiff_decode_16]].
+@derive(Eq, Show)
+priv struct TiffLayout {
+    order: TiffByteOrder,
+    w: u32,
+    h: u32,
+    bits: u8,
+    compression: u16,
+    photometric: u16,
+    samples: u16,
+    planar: TiffPlanar,
+    predictor: u8,
+    rows_per_strip: u32,
+    strips: u64,
+    palette: Option<TiffValues>,
+    strip_offsets: TiffValues,
+    strip_counts: TiffValues,
+    has_alpha: bool,
+}
+
+/// Geometry of one strip after resolving planar plane and row range.
+@derive(Copy, Eq, Show)
+priv struct TiffStrip {
+    plane: u64,
+    y0: u64,
+    rows: u64,
+    row_samples: u64,
+    row_bytes: u64,
+}
+
+@inline
+priv fn tiff_u16(order: TiffByteOrder, data: [u8], at: u64) -> u32 {
+    match order {
+        .Little => le16(data, at),
+        .Big => be16(data, at),
+    }
+}
+
+@inline
+priv fn tiff_u32(order: TiffByteOrder, data: [u8], at: u64) -> u32 {
+    match order {
+        .Little => le32(data, at),
+        .Big => be32(data, at),
+    }
+}
+
+priv fn tiff_type_size(kind: u16) -> u64 fails { Error } {
+    match kind {
+        1u16 | 2u16 | 6u16 | 7u16 => 1u64,
+        3u16 | 8u16 => 2u64,
+        4u16 | 9u16 | 11u16 => 4u64,
+        5u16 | 10u16 | 12u16 => 8u64,
+        _ => fail Error.Malformed,
+    }
+}
+
+priv fn tiff_values(data: [u8], order: TiffByteOrder, entry_at: u64, kind: u16, count: u32) -> TiffValues fails { Error } {
+    let size = tiff_type_size(kind)?
+    let n = count.to_u64()
+    let bytes = size * n
+    if bytes <= 4u64 {
+        return TiffValues { start: entry_at + 8u64, count: n, kind }
+    }
+    let off = tiff_u32(order, data, entry_at + 8u64).to_u64()
+    require(data, off, bytes)?
+    TiffValues { start: off, count: n, kind }
+}
+
+priv fn tiff_value(list: TiffValues, data: [u8], order: TiffByteOrder, index: u64) -> u32 fails { Error } {
+    if index >= list.count { fail Error.Malformed }
+    match list.kind {
+        1u16 => data[list.start + index].to_u32(),
+        3u16 => tiff_u16(order, data, list.start + index * 2u64),
+        4u16 => tiff_u32(order, data, list.start + index * 4u64),
+        _ => fail Error.Malformed,
+    }
+}
+
+priv fn tiff_scalar(data: [u8], order: TiffByteOrder, entry_at: u64, kind: u16, count: u32) -> u32 fails { Error } {
+    if kind != 3u16 && kind != 4u16 { fail Error.Malformed }
+    let values = tiff_values(data, order, entry_at, kind, count)?
+    if values.count != 1u64 { fail Error.Malformed }
+    tiff_value(values, data, order, 0u64)?
+}
+
+/// Walks the IFD chain once, rejecting out-of-bounds next pointers, cycles and runaway page counts.
+priv fn tiff_check_chain(data: [u8], order: TiffByteOrder, first: u64, max_pages: u64) fails { Error } {
+    let seen: Vec<u64> = []
+    let at = first
+    let pages: u64 = 0u64
+    while at != 0u64 {
+        pages += 1u64
+        if pages > max_pages { fail Error.Malformed }
+        let i: u64 = 0u64
+        while i < seen.len() {
+            if seen[i] == at { fail Error.Malformed }
+            i += 1u64
+        }
+        if at < 8u64 { fail Error.Malformed }
+        require(data, at, 2u64)?
+        let entries = tiff_u16(order, data, at).to_u64()
+        require(data, at + 2u64, entries * 12u64 + 4u64)?
+        seen.push(at)
+        at = tiff_u32(order, data, at + 2u64 + entries * 12u64).to_u64()
+    }
+}
+
+priv fn tiff_parse(data: [u8], caps: Caps) -> TiffLayout fails { Error } {
+    require(data, 0u64, 8u64)?
+    if !is_tiff(data) { fail Error.Malformed }
+    let order: TiffByteOrder = if data[0] == 'I' { .Little } else { .Big }
+    if tiff_u16(order, data, 2u64) != 42u32 { fail Error.Malformed }
+    let ifd = tiff_u32(order, data, 4u64).to_u64()
+    if ifd < 8u64 { fail Error.Malformed }
+    tiff_check_chain(data, order, ifd, caps.max_chunks)?
+    require(data, ifd, 2u64)?
+    let count = tiff_u16(order, data, ifd).to_u64()
+    if count == 0u64 { fail Error.Malformed }
+    require(data, ifd + 2u64, count * 12u64 + 4u64)?
+    let width: u32 = 0u32
+    let has_width = false
+    let height: u32 = 0u32
+    let has_height = false
+    let bits_value = TiffValues { start: 0u64, count: 0u64, kind: 0u16 }
+    let has_bits = false
+    let compression: u16 = 1u16
+    let photometric: u16 = 0u16
+    let has_photometric = false
+    let samples: u32 = 1u32
+    let strip_offsets = TiffValues { start: 0u64, count: 0u64, kind: 0u16 }
+    let has_offsets = false
+    let rows_per_strip: u32 = 0xffff_ffffu32
+    let strip_counts = TiffValues { start: 0u64, count: 0u64, kind: 0u16 }
+    let has_counts = false
+    let planar_value: u32 = 1u32
+    let predictor: u32 = 1u32
+    let palette: Option<TiffValues> = .None
+    let extra_samples = TiffValues { start: 0u64, count: 0u64, kind: 0u16 }
+    let has_extra = false
+    let sample_format = TiffValues { start: 0u64, count: 0u64, kind: 0u16 }
+    let has_format = false
+    let i: u64 = 0u64
+    while i < count {
+        let e = ifd + 2u64 + i * 12u64
+        let tag = tiff_u16(order, data, e)
+        let kind = tiff_u16(order, data, e + 2u64).to_u16()
+        let n = tiff_u32(order, data, e + 4u64)
+        if tag == 256u16 {
+            width = tiff_scalar(data, order, e, kind, n)?
+            has_width = true
+        } else if tag == 257u16 {
+            height = tiff_scalar(data, order, e, kind, n)?
+            has_height = true
+        } else if tag == 258u16 {
+            if kind != 3u16 { fail Error.Malformed }
+            bits_value = tiff_values(data, order, e, kind, n)?
+            has_bits = true
+        } else if tag == 259u16 {
+            compression = tiff_scalar(data, order, e, kind, n)?.to_u16()
+        } else if tag == 262u16 {
+            photometric = tiff_scalar(data, order, e, kind, n)?.to_u16()
+            has_photometric = true
+        } else if tag == 273u16 {
+            if kind != 3u16 && kind != 4u16 { fail Error.Malformed }
+            strip_offsets = tiff_values(data, order, e, kind, n)?
+            has_offsets = true
+        } else if tag == 277u16 {
+            samples = tiff_scalar(data, order, e, kind, n)?
+        } else if tag == 278u16 {
+            rows_per_strip = tiff_scalar(data, order, e, kind, n)?
+        } else if tag == 279u16 {
+            if kind != 3u16 && kind != 4u16 { fail Error.Malformed }
+            strip_counts = tiff_values(data, order, e, kind, n)?
+            has_counts = true
+        } else if tag == 284u16 {
+            planar_value = tiff_scalar(data, order, e, kind, n)?
+        } else if tag == 317u16 {
+            predictor = tiff_scalar(data, order, e, kind, n)?
+        } else if tag == 320u16 {
+            if kind != 3u16 { fail Error.Malformed }
+            palette = .Some(tiff_values(data, order, e, kind, n)?)
+        } else if tag == 338u16 {
+            if kind != 3u16 { fail Error.Malformed }
+            extra_samples = tiff_values(data, order, e, kind, n)?
+            has_extra = true
+        } else if tag == 339u16 {
+            if kind != 3u16 { fail Error.Malformed }
+            sample_format = tiff_values(data, order, e, kind, n)?
+            has_format = true
+        } else {
+            let _ignored = tiff_values(data, order, e, kind, n)?
+        }
+        i += 1u64
+    }
+    if !has_width || !has_height || !has_bits || !has_photometric || !has_offsets || !has_counts {
+        fail Error.Malformed
+    }
+    if photometric > 3u16 { fail Error.Unsupported }
+    if width == 0u32 || height == 0u32 { fail Error.Malformed }
+    if samples == 0u32 || samples > 4u32 { fail Error.Unsupported }
+    let base_channels: u32 = match photometric {
+        0u16 | 1u16 => 1u32,
+        2u16 => 3u32,
+        3u16 => 1u32,
+        _ => fail Error.Unsupported,
+    }
+    if photometric == 3u16 {
+        if samples != 1u32 { fail Error.Malformed }
+    } else if photometric == 2u16 {
+        if samples != 3u32 && samples != 4u32 { fail Error.Unsupported }
+    } else if samples != 1u32 && samples != 2u32 {
+        fail Error.Unsupported
+    }
+    let bcount = bits_value.count
+    if bcount != samples.to_u64() && bcount != 1u64 { fail Error.Malformed }
+    let first_bits = tiff_value(bits_value, data, order, 0u64)?
+    if first_bits != 8u32 && first_bits != 16u32 { fail Error.Unsupported }
+    let bi: u64 = 1u64
+    while bi < bcount {
+        if tiff_value(bits_value, data, order, bi)? != first_bits { fail Error.Malformed }
+        bi += 1u64
+    }
+    let bits = first_bits.to_u8()
+    if photometric == 3u16 && bits != 8u8 { fail Error.Unsupported }
+    let has_alpha = samples > base_channels
+    if has_extra {
+        let expected_extra = samples - base_channels
+        if extra_samples.count != expected_extra.to_u64() { fail Error.Malformed }
+        let ei: u64 = 0u64
+        while ei < extra_samples.count {
+            let v = tiff_value(extra_samples, data, order, ei)?
+            if v > 2u32 { fail Error.Malformed }
+            ei += 1u64
+        }
+    }
+    if has_format {
+        if sample_format.count != samples.to_u64() && sample_format.count != 1u64 { fail Error.Malformed }
+        let fi: u64 = 0u64
+        while fi < sample_format.count {
+            if tiff_value(sample_format, data, order, fi)? != 1u32 { fail Error.Unsupported }
+            fi += 1u64
+        }
+    }
+    let compression_ok = compression == 1u16 || compression == 5u16 || compression == 8u16
+        || compression == 32773u16 || compression == 32946u16
+    if !compression_ok { fail Error.Unsupported }
+    if predictor != 1u32 && predictor != 2u32 { fail Error.Unsupported }
+    if predictor == 2u32 && compression != 5u16 && compression != 8u16 && compression != 32946u16 {
+        fail Error.Unsupported
+    }
+    let planar: TiffPlanar = if planar_value == 1u32 { .Chunky } else if planar_value == 2u32 { .Planar }
+        else { fail Error.Unsupported }
+    if rows_per_strip == 0u32 { fail Error.Malformed }
+    let _header = new_header(.Tiff, width, height, samples.to_u8(), has_alpha, caps)?
+    let planes: u64 = match planar {
+        .Chunky => 1u64,
+        .Planar => samples.to_u64(),
+    }
+    let h64 = height.to_u64()
+    let rps64 = rows_per_strip.to_u64()
+    let strips_per_plane = (h64 + rps64 - 1u64) / rps64
+    let strips = strips_per_plane * planes
+    if strips > caps.max_chunks { fail Error.Malformed }
+    if strip_offsets.count != strips || strip_counts.count != strips { fail Error.Malformed }
+    let si: u64 = 0u64
+    while si < strips {
+        let off = tiff_value(strip_offsets, data, order, si)?.to_u64()
+        let cnt = tiff_value(strip_counts, data, order, si)?.to_u64()
+        require(data, off, cnt)?
+        si += 1u64
+    }
+    if photometric == 3u16 {
+        let .Some(pal) = palette else { fail Error.Malformed }
+        let entries = 1u64 << bits.to_u64()
+        if pal.count != entries * 3u64 { fail Error.Malformed }
+    }
+    TiffLayout {
+        order,
+        w: width,
+        h: height,
+        bits,
+        compression,
+        photometric,
+        samples: samples.to_u16(),
+        planar,
+        predictor: predictor.to_u8(),
+        rows_per_strip,
+        strips,
+        palette,
+        strip_offsets,
+        strip_counts,
+        has_alpha,
+    }
+}
+
+pub fn tiff_probe(data: [u8], caps: Caps) -> Header fails { Error } {
+    let layout = tiff_parse(data, caps)?
+    new_header(.Tiff, layout.w, layout.h, layout.samples.to_u8(), layout.has_alpha, caps)?
+}
+
+priv fn tiff_strip_geometry(layout: TiffLayout, index: u64) -> TiffStrip fails { Error } {
+    let planes: u64 = match layout.planar {
+        .Chunky => 1u64,
+        .Planar => layout.samples.to_u64(),
+    }
+    let strips_per_plane = layout.strips / planes
+    if strips_per_plane == 0u64 { fail Error.Malformed }
+    let plane = index / strips_per_plane
+    let in_plane = index % strips_per_plane
+    let rps64 = layout.rows_per_strip.to_u64()
+    let y0 = in_plane * rps64
+    let h64 = layout.h.to_u64()
+    if y0 >= h64 { fail Error.Malformed }
+    let rows = std.num.min<u64>(rps64, h64 - y0)
+    let plane_samples: u64 = match layout.planar {
+        .Chunky => layout.samples.to_u64(),
+        .Planar => 1u64,
+    }
+    let row_samples = layout.w.to_u64() * plane_samples
+    let bytes_per_sample = layout.bits.to_u64() / 8u64
+    TiffStrip { plane, y0, rows, row_samples, row_bytes: row_samples * bytes_per_sample }
+}
+
+priv fn tiff_lzw_bits(src: [u8], bitpos: u64, width: u64) -> Option<u32> {
+    let total_bits = src.len() * 8u64
+    if bitpos > total_bits || width > total_bits - bitpos { return .None }
+    let byte_at = bitpos / 8u64
+    let bit_off = bitpos % 8u64
+    let b0 = src[byte_at].to_u64()
+    let b1 = if byte_at + 1u64 < src.len() { src[byte_at + 1u64].to_u64() } else { 0u64 }
+    let b2 = if byte_at + 2u64 < src.len() { src[byte_at + 2u64].to_u64() } else { 0u64 }
+    let word = (b0 << 16u64) | (b1 << 8u64) | b2
+    let shift = 24u64 - bit_off - width
+    let mask = (1u64 << width) - 1u64
+    .Some(((word >> shift) & mask).to_u32())
+}
+
+/// TIFF LZW (MSB-first codes, 9..12-bit early change) with a bounded output window.
+priv fn tiff_lzw_decode(src: [u8], expected: u64) -> Vec<u8> fails { Error } {
+    let buf: Vec<u8> = Vec.filled(expected, 0u8)
+    let dst = buf.view_of_mut()
+    let suffix = [0u8; 4096]
+    let prefix = [0xffffu16; 4096]
+    let first = [0u8; 4096]
+    let lens = [0u16; 4096]
+    for li in 0..256u64 {
+        suffix[li] = li.to_u8()
+        prefix[li] = 0xffffu16
+        first[li] = li.to_u8()
+        lens[li] = 1u16
+    }
+    let stack = [0u8; 4096]
+    let bitpos: u64 = 0u64
+    let code_size: u64 = 9u64
+    let next_code: u64 = 258u64
+    let prev: i64 = -1i64
+    let pos: u64 = 0u64
+    while true {
+        let word = match tiff_lzw_bits(src, bitpos, code_size) {
+            .Some(v) => v,
+            .None => fail Error.Malformed,
+        }
+        bitpos += code_size
+        let code = word.to_u64()
+        if code == 257u64 { break }
+        if code == 256u64 {
+            code_size = 9u64
+            next_code = 258u64
+            prev = -1i64
+            continue
+        }
+        if prev < 0i64 {
+            if code >= 256u64 || pos >= expected { fail Error.Malformed }
+            dst[pos] = code.to_u8()
+            pos += 1u64
+            prev = code.to_i64()
+            continue
+        }
+        let prev_code = prev.to_u64()
+        let emit_code: u64 = 0u64
+        if code < next_code {
+            emit_code = code
+            if next_code < 4096u64 {
+                let c0 = first[code]
+                suffix[next_code] = c0
+                prefix[next_code] = prev_code.to_u16()
+                first[next_code] = first[prev_code]
+                lens[next_code] = lens[prev_code].wrapping_add(1u16)
+                next_code += 1u64
+            }
+        } else if code == next_code && next_code < 4096u64 {
+            let c0 = first[prev_code]
+            suffix[next_code] = c0
+            prefix[next_code] = prev_code.to_u16()
+            first[next_code] = first[prev_code]
+            lens[next_code] = lens[prev_code].wrapping_add(1u16)
+            next_code += 1u64
+            emit_code = code
+        } else {
+            fail Error.Malformed
+        }
+        let len = lens[emit_code].to_u64()
+        if len == 0u64 || len > 4096u64 { fail Error.Malformed }
+        if pos > expected || len > expected - pos { fail Error.Malformed }
+        let cur = emit_code
+        let k: u64 = len
+        while k > 0u64 {
+            stack[k - 1u64] = suffix[cur]
+            let p = prefix[cur]
+            if p != 0xffffu16 {
+                cur = p.to_u64()
+            } else if k != 1u64 {
+                fail Error.Malformed
+            }
+            k -= 1u64
+        }
+        for si in 0..len {
+            dst[pos + si] = stack[si]
+        }
+        pos += len
+        prev = emit_code.to_i64()
+        if next_code == 511u64 && code_size == 9u64 {
+            code_size = 10u64
+        } else if next_code == 1023u64 && code_size == 10u64 {
+            code_size = 11u64
+        } else if next_code == 2047u64 && code_size == 11u64 {
+            code_size = 12u64
+        }
+    }
+    if pos != expected { fail Error.Malformed }
+    buf
+}
+
+priv fn tiff_packbits_decode(src: [u8], expected: u64) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.filled(expected, 0u8)
+    let dst = out.view_of_mut()
+    let pos: u64 = 0u64
+    let at: u64 = 0u64
+    while pos < expected {
+        if at >= src.len() { fail Error.Malformed }
+        let n = src[at].to_u32()
+        at += 1u64
+        if n == 128u32 { continue }
+        if n < 128u32 {
+            let run = n.to_u64() + 1u64
+            if run > expected - pos || run > src.len() - at { fail Error.Malformed }
+            for i in 0..run { dst[pos + i] = src[at + i] }
+            pos += run
+            at += run
+        } else {
+            let run = (257u32 - n).to_u64()
+            if run > expected - pos || at >= src.len() { fail Error.Malformed }
+            let value = src[at]
+            at += 1u64
+            for i in 0..run { dst[pos + i] = value }
+            pos += run
+        }
+    }
+    out
+}
+
+priv fn tiff_zlib_decode(src: [u8], expected: u64) -> Vec<u8> fails { Error } {
+    let opts = std.compress.deflate.Options {
+        max_out: expected,
+        max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS,
+        size_hint: expected,
+    }
+    let out = try { std.compress.deflate.inflate_zlib(src, opts)? } catch {
+        std.compress.deflate.Error.UnsupportedDictionary => fail Error.Unsupported,
+        std.compress.deflate.Error.Malformed => fail Error.Malformed,
+        std.compress.deflate.Error.Truncated => fail Error.Malformed,
+        std.compress.deflate.Error.OutputTooLarge => fail Error.Malformed,
+        std.compress.deflate.Error.ChecksumMismatch => fail Error.Malformed,
+        std.compress.deflate.Error.BlockLimit => fail Error.Malformed,
+    }
+    if out.len() != expected { fail Error.Malformed }
+    out
+}
+
+priv fn tiff_unpredict(mut raw: [u8], layout: TiffLayout, strip: TiffStrip) {
+    let stride: u64 = match layout.planar {
+        .Chunky => layout.samples.to_u64(),
+        .Planar => 1u64,
+    }
+    let y: u64 = 0u64
+    if layout.bits == 8u8 {
+        while y < strip.rows {
+            let base = y * strip.row_bytes
+            let j = stride
+            while j < strip.row_samples {
+                raw[base + j] = raw[base + j].wrapping_add(raw[base + j - stride])
+                j += 1u64
+            }
+            y += 1u64
+        }
+    } else {
+        while y < strip.rows {
+            let base = y * strip.row_bytes
+            let j = stride
+            while j < strip.row_samples {
+                let cur_at = base + j * 2u64
+                let prev_at = base + (j - stride) * 2u64
+                let cur = tiff_u16(layout.order, raw, cur_at)
+                let prev = tiff_u16(layout.order, raw, prev_at)
+                let sum = ((cur + prev) & 0xffffu32).to_u16()
+                match layout.order {
+                    .Little => std.bytes.store_u16_le_slice(mut raw, cur_at, sum),
+                    .Big => std.bytes.store_u16_be_slice(mut raw, cur_at, sum),
+                }
+                j += 1u64
+            }
+            y += 1u64
+        }
+    }
+}
+
+priv fn tiff_load_strip(data: [u8], layout: TiffLayout, index: u64, strip: TiffStrip) -> Vec<u8> fails { Error } {
+    let expected = strip.rows * strip.row_bytes
+    let off = tiff_value(layout.strip_offsets, data, layout.order, index)?.to_u64()
+    let cnt = tiff_value(layout.strip_counts, data, layout.order, index)?.to_u64()
+    require(data, off, cnt)?
+    let src = data[off..off + cnt]
+    let raw: Vec<u8> = match layout.compression {
+        1u16 => {
+            if cnt < expected { fail Error.Malformed }
+            let out: Vec<u8> = Vec.with_capacity_u8(expected)
+            out.push_bytes(src[0..expected])
+            out
+        },
+        32773u16 => tiff_packbits_decode(src, expected)?,
+        5u16 => tiff_lzw_decode(src, expected)?,
+        8u16 => tiff_zlib_decode(src, expected)?,
+        32946u16 => tiff_zlib_decode(src, expected)?,
+        _ => fail Error.Unsupported,
+    }
+    if layout.predictor == 2u8 {
+        {
+            let rv = raw.view_of_mut()
+            tiff_unpredict(mut rv, layout, strip)
+        }
+    }
+    raw
+}
+
+priv fn tiff_decode_8(data: [u8], layout: TiffLayout) -> Image fails { Error } {
+    let bytes = pixel_bytes(layout.w, layout.h, MAX_RASTER_PIXELS)?
+    let pixels: Vec<u8> = Vec.filled(bytes, 0u8)
+    let dst = pixels.view_of_mut()
+    let w64 = layout.w.to_u64()
+    let lut = [0u32; 256]
+    if layout.photometric == 3u16 {
+        let .Some(pal) = layout.palette else { fail Error.Malformed }
+        let entries = 1u64 << layout.bits.to_u64()
+        let li: u64 = 0u64
+        while li < 256u64 {
+            let r = (tiff_value(pal, data, layout.order, li)? >> 8).to_u8()
+            let g = (tiff_value(pal, data, layout.order, entries + li)? >> 8).to_u8()
+            let b = (tiff_value(pal, data, layout.order, entries * 2u64 + li)? >> 8).to_u8()
+            lut[li] = rgba_word(r, g, b, 255u8)
+            li += 1u64
+        }
+    }
+    let index: u64 = 0u64
+    while index < layout.strips {
+        let strip = tiff_strip_geometry(layout, index)?
+        let raw = tiff_load_strip(data, layout, index, strip)?
+        let rv = raw.view_of()
+        let y: u64 = 0u64
+        while y < strip.rows {
+            let raw_row = y * strip.row_bytes
+            let out_row = (strip.y0 + y) * w64 * 4u64
+            let x: u64 = 0u64
+            while x < w64 {
+                let at = out_row + x * 4u64
+                if layout.planar == .Planar {
+                    let c = strip.plane
+                    let v = rv[raw_row + x]
+                    if layout.photometric == 3u16 {
+                        std.bytes.store_u32_le_slice(mut dst, at, lut[v.to_u64()])
+                    } else if layout.photometric == 2u16 {
+                        if c < 3u64 { dst[at + c] = v } else { dst[at + 3u64] = v }
+                    } else {
+                        if c == 0u64 {
+                            let gray = if layout.photometric == 0u16 { 255u8.wrapping_sub(v) } else { v }
+                            dst[at] = gray
+                            dst[at + 1u64] = gray
+                            dst[at + 2u64] = gray
+                        } else {
+                            dst[at + 3u64] = v
+                        }
+                    }
+                } else {
+                    let src = raw_row + x * layout.samples.to_u64()
+                    if layout.photometric == 3u16 {
+                        std.bytes.store_u32_le_slice(mut dst, at, lut[rv[src].to_u64()])
+                    } else if layout.photometric == 2u16 {
+                        dst[at] = rv[src]
+                        dst[at + 1u64] = rv[src + 1u64]
+                        dst[at + 2u64] = rv[src + 2u64]
+                        if layout.samples == 4u16 { dst[at + 3u64] = rv[src + 3u64] }
+                    } else {
+                        let g = if layout.photometric == 0u16 { 255u8.wrapping_sub(rv[src]) } else { rv[src] }
+                        dst[at] = g
+                        dst[at + 1u64] = g
+                        dst[at + 2u64] = g
+                        if layout.samples == 2u16 { dst[at + 3u64] = rv[src + 1u64] }
+                    }
+                }
+                x += 1u64
+            }
+            y += 1u64
+        }
+        index += 1u64
+    }
+    if !layout.has_alpha {
+        let pcount = w64 * layout.h.to_u64()
+        let pi: u64 = 0u64
+        while pi < pcount {
+            dst[pi * 4u64 + 3u64] = 255u8
+            pi += 1u64
+        }
+    }
+    Image { w: layout.w, h: layout.h, pixels: move pixels }
+}
+
+priv fn tiff_decode_16_layout(data: [u8], caps: Caps, layout: TiffLayout) -> Image16 fails { Error } {
+    if layout.bits != 16u8 { fail Error.Unsupported }
+    let color: ColorType16 = match layout.photometric {
+        0u16 | 1u16 => {
+            if layout.samples == 1u16 { .Gray } else if layout.samples == 2u16 { .GrayAlpha }
+            else { fail Error.Unsupported }
+        },
+        2u16 => {
+            if layout.samples == 3u16 { .Rgb } else if layout.samples == 4u16 { .Rgba }
+            else { fail Error.Unsupported }
+        },
+        _ => fail Error.Unsupported,
+    }
+    let total = pixel_samples16(layout.w, layout.h, color, caps.max_pixels)?
+    let samples: Vec<u16> = Vec.filled<u16>(total, 0u16)
+    let dst = samples.view_of_mut()
+    let w64 = layout.w.to_u64()
+    let channels = color.channels().to_u64()
+    let index: u64 = 0u64
+    while index < layout.strips {
+        let strip = tiff_strip_geometry(layout, index)?
+        let raw = tiff_load_strip(data, layout, index, strip)?
+        let rv = raw.view_of()
+        let y: u64 = 0u64
+        while y < strip.rows {
+            let raw_row = y * strip.row_bytes
+            let out_row = (strip.y0 + y) * w64
+            let x: u64 = 0u64
+            while x < w64 {
+                let pixel = (out_row + x) * channels
+                if layout.planar == .Planar {
+                    let c = strip.plane
+                    let at = raw_row + x * 2u64
+                    let raw_v = tiff_u16(layout.order, rv, at)
+                    let v = if layout.photometric == 0u16 && c == 0u64 { 65535u32 - raw_v } else { raw_v }
+                    dst[pixel + c] = v.to_u16()
+                } else {
+                    let at = raw_row + x * layout.samples.to_u64() * 2u64
+                    let c: u64 = 0u64
+                    while c < channels {
+                        let raw_v = tiff_u16(layout.order, rv, at + c * 2u64)
+                        let v = if layout.photometric == 0u16 && c == 0u64 { 65535u32 - raw_v } else { raw_v }
+                        dst[pixel + c] = v.to_u16()
+                        c += 1u64
+                    }
+                }
+                x += 1u64
+            }
+            y += 1u64
+        }
+        index += 1u64
+    }
+    Image16 { width: layout.w, height: layout.h, color, samples: move samples }
+}
+
+pub fn tiff_decode_16(data: [u8], caps: Caps) -> Image16 fails { Error } {
+    let layout = tiff_parse(data, caps)?
+    tiff_decode_16_layout(data, caps, layout)?
+}
+
+pub fn tiff_decode(data: [u8], caps: Caps) -> Image fails { Error } {
+    let layout = tiff_parse(data, caps)?
+    if layout.bits == 16u8 {
+        let wide = tiff_decode_16_layout(data, caps, layout)?
+        return wide.to_rgba8()?
+    }
+    tiff_decode_8(data, layout)?
+}

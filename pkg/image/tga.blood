@@ -1,0 +1,386 @@
+namespace image
+
+@derive(Eq, Show, Copy)
+pub enum TgaColor { Gray, Rgb, Rgba }
+
+@derive(Eq, Show, Copy)
+pub enum TgaRle { Uncompressed, Rle }
+
+@derive(Eq, Show, Copy)
+pub enum TgaOrigin { BottomLeft, TopLeft }
+
+@derive(Copy, Eq, Show)
+pub struct TgaEncodeOptions {
+    pub color: TgaColor = .Rgba
+    pub rle: TgaRle = .Uncompressed
+    pub origin: TgaOrigin = .BottomLeft
+}
+
+pub fn TgaEncodeOptions.default() -> TgaEncodeOptions { TgaEncodeOptions {} }
+
+@derive(Eq, Show, Copy)
+priv enum TgaAlphaMode { Opaque, Straight, Premultiplied }
+
+@derive(Copy)
+priv struct TgaLayout {
+    priv header: Header,
+    priv image_type: u8,
+    priv color_map_first: u32,
+    priv color_map_len: u32,
+    priv color_map_bits: u8,
+    priv color_map_at: u64,
+    priv data_at: u64,
+    priv limit: u64,
+    priv pixel_depth: u8,
+    priv descriptor: u8,
+    priv unit: u64,
+    priv rle: bool,
+    priv alpha_mode: TgaAlphaMode,
+}
+
+priv fn tga_footer_start(data: [u8]) -> Option<u64> {
+    if data.len() < 26u64 { return .None }
+    let start = data.len() - 26u64
+    if std.bytes.eq(data[start + 8u64..data.len()], b"TRUEVISION-XFILE.\x00") { .Some(start) } else { .None }
+}
+
+priv fn tga_footer_mode(data: [u8], footer: Option<u64>) -> Option<TgaAlphaMode> fails { Error } {
+    let .Some(start) = footer else { return .None }
+    let ext = le32(data, start).to_u64()
+    if ext == 0u64 { return .None }
+    if ext > start || start - ext < 495u64 { fail Error.Malformed }
+    if le16(data, ext) != 495u32 { fail Error.Malformed }
+    match data[ext + 494u64] {
+        0 | 1 => .Some(TgaAlphaMode.Opaque),
+        2 | 3 => .Some(TgaAlphaMode.Straight),
+        4 => .Some(TgaAlphaMode.Premultiplied),
+        _ => fail Error.Malformed,
+    }
+}
+
+priv fn tga_map_entry_bytes(bits: u8) -> u64 fails { Error } {
+    match bits {
+        15 | 16 => 2u64,
+        24 => 3u64,
+        32 => 4u64,
+        _ => fail Error.Unsupported,
+    }
+}
+
+priv fn tga_layout(data: [u8], caps: Caps) -> TgaLayout fails { Error } {
+    require(data, 0u64, 18u64)?
+    let footer = tga_footer_start(data)
+    let limit = match footer {
+        .Some(start) => {
+            if start < 18u64 { fail Error.Malformed }
+            start
+        },
+        .None => data.len(),
+    }
+    let footer_mode = tga_footer_mode(data, footer)?
+    let id_len = data[0].to_u64()
+    let cmap_type = data[1]
+    if cmap_type > 1u8 { fail Error.Unsupported }
+    let image_type = data[2]
+    let cmap_first = le16(data, 3u64)
+    let cmap_len = le16(data, 5u64)
+    let cmap_bits = data[7]
+    let raw_w = le16(data, 12u64)
+    let raw_h = le16(data, 14u64)
+    let depth = data[16]
+    let descriptor = data[17]
+    if raw_w == 0u32 || raw_h == 0u32 { fail Error.Malformed }
+    if descriptor & 0xc0u8 != 0u8 { fail Error.Malformed }
+    let attr_bits = descriptor & 0x0fu8
+    if attr_bits > 8u8 { fail Error.Malformed }
+    let is_rle = match image_type {
+        1 | 2 | 3 => false,
+        9 | 10 | 11 => true,
+        _ => fail Error.Unsupported,
+    }
+    let is_color_mapped = image_type == 1u8 || image_type == 9u8
+    let is_true_color = image_type == 2u8 || image_type == 10u8
+    let is_gray = image_type == 3u8 || image_type == 11u8
+
+    let map_at = 18u64
+    let map_len = cmap_len.to_u64()
+    let map_bytes: u64 = if cmap_type == 1u8 {
+        if map_len == 0u64 { fail Error.Malformed }
+        if cmap_first.to_u64() + map_len > 65_536u64 { fail Error.Malformed }
+        let entry_bytes = tga_map_entry_bytes(cmap_bits)?
+        let bytes = map_len * entry_bytes
+        if map_at > limit || bytes > limit - map_at { fail Error.Malformed }
+        bytes
+    } else { 0u64 }
+    let id_at = map_at + map_bytes
+    if id_len > limit - id_at { fail Error.Malformed }
+    let data_at = id_at + id_len
+
+    let storage_alpha = false
+    let desc_alpha = false
+    if is_color_mapped {
+        if cmap_type != 1u8 { fail Error.Malformed }
+        if depth != 8u8 && depth != 16u8 { fail Error.Unsupported }
+        match cmap_bits {
+            15 | 16 => {
+                if attr_bits > 1u8 { fail Error.Malformed }
+                storage_alpha = true
+                desc_alpha = attr_bits > 0u8
+            },
+            24 => {
+                if attr_bits != 0u8 { fail Error.Malformed }
+            },
+            32 => {
+                storage_alpha = true
+                desc_alpha = attr_bits > 0u8
+            },
+            _ => fail Error.Unsupported,
+        }
+    } else if is_true_color {
+        match depth {
+            15 | 16 => {
+                if attr_bits > 1u8 { fail Error.Malformed }
+                storage_alpha = true
+                desc_alpha = attr_bits > 0u8
+            },
+            24 => {
+                if attr_bits != 0u8 { fail Error.Malformed }
+            },
+            32 => {
+                storage_alpha = true
+                desc_alpha = attr_bits > 0u8
+            },
+            _ => fail Error.Unsupported,
+        }
+    } else if is_gray {
+        if depth == 8u8 {
+            if attr_bits != 0u8 { fail Error.Malformed }
+        } else if depth == 16u8 {
+            if attr_bits != 0u8 && attr_bits != 8u8 { fail Error.Malformed }
+            storage_alpha = true
+            desc_alpha = attr_bits == 8u8
+        } else {
+            fail Error.Unsupported
+        }
+    } else {
+        fail Error.Unsupported
+    }
+
+    let alpha_mode = match footer_mode {
+        .Some(mode) => if storage_alpha { mode } else { TgaAlphaMode.Opaque },
+        .None => if desc_alpha { TgaAlphaMode.Straight } else { TgaAlphaMode.Opaque },
+    }
+    let has_alpha = alpha_mode != .Opaque
+    let channels: u8 = if is_color_mapped { 1u8 }
+        else if is_true_color { if has_alpha { 4u8 } else { 3u8 } }
+        else { if depth == 16u8 && has_alpha { 2u8 } else { 1u8 } }
+    let w = raw_w
+    let h = raw_h
+    let _ = pixel_bytes(w, h, caps.max_pixels)?
+    let header = new_header(.Tga, w, h, channels, has_alpha, caps)?
+    let unit: u64 = if is_true_color {
+        if depth == 24u8 { 3u64 } else if depth == 32u8 { 4u64 } else { 2u64 }
+    } else if depth == 16u8 { 2u64 } else { 1u64 }
+    TgaLayout {
+        header,
+        image_type,
+        color_map_first: cmap_first,
+        color_map_len: cmap_len,
+        color_map_bits: cmap_bits,
+        color_map_at: map_at,
+        data_at,
+        limit,
+        pixel_depth: depth,
+        descriptor,
+        unit,
+        rle: is_rle,
+        alpha_mode,
+    }
+}
+
+priv fn tga_expand5(value: u32) -> u8 {
+    (value * 255u32 / 31u32).to_u8()
+}
+
+priv fn tga_finish_rgba(r: u8, g: u8, b: u8, a: u8, mode: TgaAlphaMode) -> u32 {
+    if mode == .Premultiplied {
+        if a == 0u8 { return rgba_word(0, 0, 0, 0) }
+        if a != 255u8 {
+            let av = a.to_u32()
+            let ur = (r.to_u32() * 255u32 + av / 2u32) / av
+            let ug = (g.to_u32() * 255u32 + av / 2u32) / av
+            let ub = (b.to_u32() * 255u32 + av / 2u32) / av
+            let cr = if ur > 255u32 { 255u8 } else { ur.to_u8() }
+            let cg = if ug > 255u32 { 255u8 } else { ug.to_u8() }
+            let cb = if ub > 255u32 { 255u8 } else { ub.to_u8() }
+            return rgba_word(cr, cg, cb, a)
+        }
+    }
+    rgba_word(r, g, b, a)
+}
+
+priv fn tga_pixel_rgba(data: [u8], layout: TgaLayout, at: u64) -> u32 fails { Error } {
+    let mode = layout.alpha_mode
+    if layout.image_type == 1u8 || layout.image_type == 9u8 {
+        let index = if layout.pixel_depth == 8u8 { data[at].to_u32() } else { le16(data, at) }
+        if index < layout.color_map_first || index - layout.color_map_first >= layout.color_map_len {
+            fail Error.Malformed
+        }
+        let entry_bytes = tga_map_entry_bytes(layout.color_map_bits)?
+        let entry_at = layout.color_map_at + (index - layout.color_map_first).to_u64() * entry_bytes
+        let word = match layout.color_map_bits {
+            15 | 16 => {
+                let p = le16(data, entry_at)
+                let b = tga_expand5(p & 31u32)
+                let g = tga_expand5((p >> 5u32) & 31u32)
+                let r = tga_expand5((p >> 10u32) & 31u32)
+                let a = if mode != .Opaque { if p & 0x8000u32 != 0u32 { 255u8 } else { 0u8 } } else { 255u8 }
+                tga_finish_rgba(r, g, b, a, mode)
+            },
+            24 => {
+                let b = data[entry_at]
+                let g = data[entry_at + 1u64]
+                let r = data[entry_at + 2u64]
+                tga_finish_rgba(r, g, b, 255u8, mode)
+            },
+            32 => {
+                let b = data[entry_at]
+                let g = data[entry_at + 1u64]
+                let r = data[entry_at + 2u64]
+                let a = if mode != .Opaque { data[entry_at + 3u64] } else { 255u8 }
+                tga_finish_rgba(r, g, b, a, mode)
+            },
+            _ => fail Error.Unsupported,
+        }
+        return word
+    }
+    if layout.image_type == 2u8 || layout.image_type == 10u8 {
+        let word = match layout.pixel_depth {
+            15 | 16 => {
+                let p = le16(data, at)
+                let b = tga_expand5(p & 31u32)
+                let g = tga_expand5((p >> 5u32) & 31u32)
+                let r = tga_expand5((p >> 10u32) & 31u32)
+                let a = if mode != .Opaque { if p & 0x8000u32 != 0u32 { 255u8 } else { 0u8 } } else { 255u8 }
+                tga_finish_rgba(r, g, b, a, mode)
+            },
+            24 => {
+                let b = data[at]
+                let g = data[at + 1u64]
+                let r = data[at + 2u64]
+                tga_finish_rgba(r, g, b, 255u8, mode)
+            },
+            32 => {
+                let b = data[at]
+                let g = data[at + 1u64]
+                let r = data[at + 2u64]
+                let a = if mode != .Opaque { data[at + 3u64] } else { 255u8 }
+                tga_finish_rgba(r, g, b, a, mode)
+            },
+            _ => fail Error.Unsupported,
+        }
+        return word
+    }
+    let g = data[at]
+    let a = if layout.pixel_depth == 16u8 && mode != .Opaque { data[at + 1u64] } else { 255u8 }
+    tga_finish_rgba(g, g, g, a, mode)
+}
+
+priv fn tga_dest_offset(k: u64, w: u64, h: u64, descriptor: u8) -> u64 {
+    let row = k / w
+    let col = k % w
+    let y = if descriptor & 0x20u8 != 0u8 { row } else { h - 1u64 - row }
+    let x = if descriptor & 0x10u8 != 0u8 { w - 1u64 - col } else { col }
+    (y * w + x) * 4u64
+}
+
+priv fn tga_validate_rle(data: [u8], at_start: u64, limit: u64, count: u64, unit: u64) fails { Error } {
+    let at = at_start
+    let left = count
+    while left > 0u64 {
+        if at >= limit { fail Error.Malformed }
+        let header = data[at]
+        at += 1u64
+        let packet = (header & 0x7fu8).to_u64() + 1u64
+        if packet > left { fail Error.Malformed }
+        let need = if header & 0x80u8 != 0u8 { unit } else { packet * unit }
+        if need > limit - at { fail Error.Malformed }
+        at += need
+        left -= packet
+    }
+}
+
+priv fn tga_decode_uncompressed(data: [u8], layout: TgaLayout, count: u64) -> Vec<u8> fails { Error } {
+    let need = count * layout.unit
+    if layout.data_at > layout.limit || need > layout.limit - layout.data_at { fail Error.Malformed }
+    let pixels: Vec<u8> = Vec.filled(count * 4u64, 0u8)
+    let dst = pixels.view_of_mut()
+    let w = layout.header.w.to_u64()
+    let h = layout.header.h.to_u64()
+    for k in 0..count {
+        let word = tga_pixel_rgba(data, layout, layout.data_at + k * layout.unit)?
+        std.bytes.store_u32_le_slice(mut dst, tga_dest_offset(k, w, h, layout.descriptor), word)
+    }
+    pixels
+}
+
+priv fn tga_decode_rle(data: [u8], layout: TgaLayout, count: u64) -> Vec<u8> fails { Error } {
+    let pixels: Vec<u8> = Vec.filled(count * 4u64, 0u8)
+    let dst = pixels.view_of_mut()
+    let w = layout.header.w.to_u64()
+    let h = layout.header.h.to_u64()
+    let at = layout.data_at
+    let k: u64 = 0u64
+    while k < count {
+        if at >= layout.limit { fail Error.Malformed }
+        let header = data[at]
+        at += 1u64
+        let packet = (header & 0x7fu8).to_u64() + 1u64
+        if packet > count - k { fail Error.Malformed }
+        if header & 0x80u8 != 0u8 {
+            if layout.unit > layout.limit - at { fail Error.Malformed }
+            let word = tga_pixel_rgba(data, layout, at)?
+            at += layout.unit
+            for j in 0..packet {
+                let idx = k + j
+                std.bytes.store_u32_le_slice(mut dst, tga_dest_offset(idx, w, h, layout.descriptor), word)
+            }
+        } else {
+            let need = packet * layout.unit
+            if need > layout.limit - at { fail Error.Malformed }
+            for j in 0..packet {
+                let idx = k + j
+                let word = tga_pixel_rgba(data, layout, at + j * layout.unit)?
+                std.bytes.store_u32_le_slice(mut dst, tga_dest_offset(idx, w, h, layout.descriptor), word)
+            }
+            at += need
+        }
+        k += packet
+    }
+    pixels
+}
+
+/// Validates the TGA header, color map, image ID, footer bounds, pixel budget and raster payload.
+pub fn tga_probe(data: [u8], caps: Caps) -> Header fails { Error } {
+    let layout = tga_layout(data, caps)?
+    let count = layout.header.w.to_u64() * layout.header.h.to_u64()
+    if !layout.rle {
+        let need = count * layout.unit
+        if layout.data_at > layout.limit || need > layout.limit - layout.data_at { fail Error.Malformed }
+    } else {
+        tga_validate_rle(data, layout.data_at, layout.limit, count, layout.unit)?
+    }
+    layout.header
+}
+
+/// Decodes a TGA image into straight RGBA8, applying origin flags, palette entries and alpha.
+pub fn tga_decode(data: [u8], caps: Caps) -> Image fails { Error } {
+    let layout = tga_layout(data, caps)?
+    let count = layout.header.w.to_u64() * layout.header.h.to_u64()
+    let pixels = if !layout.rle {
+        tga_decode_uncompressed(data, layout, count)?
+    } else {
+        tga_decode_rle(data, layout, count)?
+    }
+    Image { w: layout.header.w, h: layout.header.h, pixels: move pixels }
+}

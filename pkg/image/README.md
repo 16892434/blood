@@ -27,6 +27,8 @@ doesn't certify the raster. `image.probe` returns `None` on any inspection error
 | BMP | Indexed, RLE4/8, RGB and bitfields, top-down/bottom-up | `bmp_encode(src)` writes 32-bit V4 BGRA with explicit alpha mask |
 | QOI | RGB/RGBA, both colorspace hints | `qoi_encode(src)` writes RGBA with sRGB hint |
 | PPM | P3/P6, comments and maxima 1–65,535 | `ppm_encode(src)` writes binary P6, 8 bits/sample |
+| TIFF | Baseline TIFF 6.0 (`II`/`MM`): 8/16-bit gray, RGB, RGBA and palette; strips, chunky and planar; Uncompressed, PackBits, LZW with horizontal differencing, Deflate | `tiff_encode(src, color, options)` writes 8-bit; `tiff_encode_16(src, options)` writes 16-bit. `TiffEncodeOptions` selects byte order, Uncompressed/PackBits/Deflate and chunky/planar |
+| TGA | Truevision TGA: color-mapped, true-color and grayscale (uncompressed and RLE), 8/15/16/24/32-bit, origin flags, TGA 2.0 footer alpha | `tga_encode(src, options)` writes gray, RGB or RGBA; `TgaEncodeOptions` selects color, uncompressed/RLE and top-left/bottom-left origin |
 
 For 4:2:0, each 2×2 group of pixels shares a pair of chroma samples.
 The encoder extends the last row and column at odd edges.
@@ -34,6 +36,19 @@ JPEG and PPM keep the straight color channels and discard alpha. Use
 `image.flatten_rgba(src, 0xffffff)` first to composite onto white. GIF refuses
 unrepresentable colors with `Unsupported`; quantization is a caller decision.
 PPM scales against the declared maximum, rounding ties to even.
+
+`png_decode_16(bytes, caps)` returns an `Image16` with exact big-endian 16-bit
+samples for 16-bit grayscale, gray-alpha, RGB and RGBA PNGs, including Adam7 and
+all five filter types; tRNS promotes gray to gray-alpha and RGB to RGBA. Its
+`color` is `.Gray`, `.GrayAlpha`, `.Rgb` or `.Rgba`, and `samples` stores
+native-endian values row by row. `png_encode_16(src)` writes a 16-bit PNG using
+the existing filter and zlib path. `Image16.to_rgba8(src)` returns straight RGBA8
+by keeping each sample's high byte. `Image16.validate` and `pixel_samples16`
+enforce `Caps.max_pixels` and the 256 MiB 16-bit raster ceiling.
+
+`tiff_decode_16(bytes, caps)` returns an `Image16` for 16-bit TIFF samples;
+`tiff_decode` returns RGBA8 for all supported TIFF layouts. `tiff_probe` and
+`tga_probe` validate headers for `inspect` and `probe`.
 
 For PNG, `decode` and `png_decode(bytes, caps, .Libpng)` compare the original
 samples to the tRNS key, then strip the low byte of 16-bit samples.
@@ -127,7 +142,7 @@ A corrupt stream can return `Malformed`; an unknown mode or coding returns
 
 The `image.abi` header is 16 bytes, little endian: u32 width, u32 height,
 u8 format, u8 source channels, u8 alpha hint and five zero bytes. Format IDs:
-1 PNG, 2 JPEG, 3 GIF, 4 WebP, 5 BMP, 6 QOI, 7 PPM. The exported C and
+1 PNG, 2 JPEG, 3 GIF, 4 WebP, 5 BMP, 6 QOI, 7 PPM, 8 TIFF, 9 TGA. The exported C and
 WebAssembly symbols (`img_probe`, `img_normalize`, `img_root`) live in the
 nested `pkg/image/cabi` package (`namespace image.cabi`) so `pkg/image` needs
 no `ffi` declaration.

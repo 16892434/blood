@@ -1,0 +1,381 @@
+namespace image.tests
+
+priv fn png16_paeth(a: i32, b: i32, c: i32) -> i32 {
+    let p = a + b - c
+    let pa = if p > a { p - a } else { a - p }
+    let pb = if p > b { p - b } else { b - p }
+    let pc = if p > c { p - c } else { c - p }
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+priv fn png16_apply_filter(filter: u8, cur: [u8], above: [u8], bpp: u64, mut dst: [u8]) {
+    for i in 0..cur.len() {
+        let x = cur[i].to_i32()
+        let left = if i >= bpp { cur[i - bpp].to_i32() } else { 0i32 }
+        let up = above[i].to_i32()
+        let diag = if i >= bpp { above[i - bpp].to_i32() } else { 0i32 }
+        let pred = match filter {
+            0u8 => 0i32,
+            1u8 => left,
+            2u8 => up,
+            3u8 => (left + up) >> 1,
+            _ => png16_paeth(left, up, diag),
+        }
+        dst[i] = ((x - pred + 256) & 255).to_u8()
+    }
+}
+
+priv fn png16_pick_filter(kind: u8, oy: u32) -> u8 {
+    if kind <= 4u8 { kind } else { (oy % 5u32).to_u8() }
+}
+
+priv fn png16_append_pass(
+    mut out: Vec<u8>,
+    samples: [u16],
+    w: u32,
+    channels: u32,
+    x0: u32,
+    y0: u32,
+    dx: u32,
+    dy: u32,
+    pw: u32,
+    ph: u32,
+    filter_kind: u8,
+) {
+    if pw == 0 || ph == 0 { return }
+    let ch = channels.to_u64()
+    let bpp = ch * 2u64
+    let row_bytes = pw.to_u64() * bpp
+    let w64 = w.to_u64()
+    let cur: Vec<u8> = Vec.filled(row_bytes, 0u8)
+    let prev: Vec<u8> = Vec.filled(row_bytes, 0u8)
+    let dst: Vec<u8> = Vec.filled(row_bytes, 0u8)
+    {
+        let cur_s = cur.view_of_mut()
+        let prev_s = prev.view_of_mut()
+        let dst_s = dst.view_of_mut()
+        for py in 0..ph.to_u64() {
+            let oy = y0 + py.to_u32() * dy
+            for px in 0..pw.to_u64() {
+                let ox = x0 + px.to_u32() * dx
+                let sbase = (oy.to_u64() * w64 + ox.to_u64()) * ch
+                let bbase = px * bpp
+                for c in 0..ch {
+                    let v = samples[sbase + c]
+                    cur_s[bbase + c * 2u64] = (v >> 8).to_u8()
+                    cur_s[bbase + c * 2u64 + 1u64] = (v & 0xffu16).to_u8()
+                }
+            }
+            let filter = png16_pick_filter(filter_kind, oy)
+            png16_apply_filter(filter, cur_s, prev_s, bpp, mut dst_s)
+            out.push(filter)
+            out.push_bytes(dst_s[0..row_bytes])
+            let _ = std.slice.copy_bytes(mut prev_s[0..row_bytes], cur_s)
+        }
+    }
+}
+
+priv fn png16_stream(samples: [u16], w: u32, h: u32, channels: u32, interlace: u8, filter_kind: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if interlace == 0u8 {
+        png16_append_pass(mut out, samples, w, channels, 0u32, 0u32, 1u32, 1u32, w, h, filter_kind)
+        return out
+    }
+    let passes: [[u32; 4]; 7] = [
+        [0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4],
+        [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2],
+    ]
+    for pass in passes {
+        let pw = if w <= pass[0] { 0u32 } else { (w - pass[0] + pass[2] - 1u32) / pass[2] }
+        let ph = if h <= pass[1] { 0u32 } else { (h - pass[1] + pass[3] - 1u32) / pass[3] }
+        png16_append_pass(mut out, samples, w, channels, pass[0], pass[1], pass[2], pass[3], pw, ph, filter_kind)
+    }
+    out
+}
+
+priv fn png16_build(
+    w: u32,
+    h: u32,
+    depth: u8,
+    color: u8,
+    interlace: u8,
+    plte: [u8],
+    trns: [u8],
+    zdata: [u8],
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(128u64 + zdata.len())
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let ihdr: Vec<u8> = Vec.with_capacity_u8(13)
+    put_be32(mut ihdr, w)
+    put_be32(mut ihdr, h)
+    ihdr.push(depth)
+    ihdr.push(color)
+    ihdr.push(0)
+    ihdr.push(0)
+    ihdr.push(interlace)
+    chunk(mut out, b"IHDR", ihdr)
+    if plte.len() > 0u64 { chunk(mut out, b"PLTE", plte) }
+    if trns.len() > 0u64 { chunk(mut out, b"tRNS", trns) }
+    chunk(mut out, b"IDAT", zdata)
+    chunk(mut out, b"IEND", b"")
+    out
+}
+
+priv fn png16_build_raw(w: u32, h: u32, color: u8, interlace: u8, trns: [u8], raw: [u8]) -> Vec<u8> {
+    png16_build(w, h, 16u8, color, interlace, b"", trns, zlib_stored(raw))
+}
+
+priv fn png16_samples(w: u32, h: u32, channels: u32) -> Vec<u16> {
+    let values: [u16; 10] = [
+        0x0000u16, 0xffffu16, 0x1200u16, 0x1201u16, 0x8001u16,
+        0x8000u16, 0x00ffu16, 0xff00u16, 0x0100u16, 0x0001u16,
+    ]
+    let n = w.to_u64() * h.to_u64() * channels.to_u64()
+    let out: Vec<u16> = []
+    for i in 0..n { out.push(values[i % 10u64]) }
+    out
+}
+
+priv fn png16_channels(color: u8) -> u32 {
+    match color {
+        0u8 => 1u32,
+        2u8 => 3u32,
+        4u8 => 2u32,
+        _ => 4u32,
+    }
+}
+
+priv fn png16_color_type(color: u8) -> image.ColorType16 {
+    match color {
+        0u8 => .Gray,
+        2u8 => .Rgb,
+        4u8 => .GrayAlpha,
+        _ => .Rgba,
+    }
+}
+
+priv fn png16_assert_slice(got: [u16], expected: [u16]) {
+    assert got.len() == expected.len()
+    for i in 0..expected.len() { assert got[i] == expected[i] }
+}
+
+priv fn png16_assert_samples(decoded: image.Image16, expected: [u16], color: image.ColorType16, w: u32, h: u32) {
+    assert decoded.width == w && decoded.height == h && decoded.color == color
+    png16_assert_slice(decoded.samples.view_of(), expected)
+}
+
+test "16-bit PNG round-trips all four color types with exact low-byte differences and odd dimensions" {
+    let caps = image.Caps.default()
+    let dimensions: [[u32; 2]; 4] = [[5, 3], [7, 5], [3, 1], [1, 9]]
+    let colors: [u8; 4] = [0u8, 2u8, 4u8, 6u8]
+    for dim in dimensions {
+        let w = dim[0]
+        let h = dim[1]
+        for color_byte in colors {
+            let channels = png16_channels(color_byte)
+            let color = png16_color_type(color_byte)
+            let samples = png16_samples(w, h, channels)
+            let src = image.Image16 { width: w, height: h, color, samples: samples.clone() }
+            let encoded = image.png_encode_16(src)?
+            assert encoded.len() > 57u64
+            assert encoded[24] == 16u8
+            assert encoded[25] == color_byte
+            let decoded = image.png_decode_16(encoded.view_of(), caps)?
+            png16_assert_samples(decoded, samples.view_of(), color, w, h)
+
+            let narrow = image.decode(encoded.view_of(), caps)?
+            let narrow_src = image.Image16 { width: w, height: h, color, samples: samples.clone() }
+            let rgba8 = narrow_src.to_rgba8()?
+            assert std.bytes.eq(narrow.pixels, rgba8.pixels)
+        }
+    }
+
+    let gray = image.Image16 {
+        width: 5u32,
+        height: 1u32,
+        color: .Gray,
+        samples: [0x0000u16, 0xffffu16, 0x1200u16, 0x1201u16, 0x8001u16],
+    }
+    let gray_png = image.png_encode_16(gray)?
+    let gray_out = image.png_decode_16(gray_png.view_of(), caps)?
+    assert gray_out.samples[0] == 0x0000u16 && gray_out.samples[1] == 0xffffu16
+    assert gray_out.samples[2] == 0x1200u16 && gray_out.samples[3] == 0x1201u16
+    assert gray_out.samples[4] == 0x8001u16
+
+    let alpha = image.Image16 {
+        width: 3u32,
+        height: 1u32,
+        color: .GrayAlpha,
+        samples: [0x1200u16, 0x1201u16, 0x0000u16, 0xffffu16, 0x8001u16, 0x8000u16],
+    }
+    let alpha_png = image.png_encode_16(alpha)?
+    let alpha_out = image.png_decode_16(alpha_png.view_of(), caps)?
+    png16_assert_slice(alpha_out.samples.view_of(), [
+        0x1200u16, 0x1201u16, 0x0000u16, 0xffffu16, 0x8001u16, 0x8000u16,
+    ])
+}
+
+test "16-bit PNG decode reads big-endian samples and encode writes them big-endian" {
+    let caps = image.Caps.default()
+    let direct = png16_build_raw(1u32, 1u32, 0u8, 0u8, b"", b"\x00\x12\x34")
+    let decoded = image.png_decode_16(direct.view_of(), caps)?
+    assert decoded.color == .Gray && decoded.samples.len() == 1u64
+    assert decoded.samples[0] == 0x1234u16
+
+    let swapped = png16_build_raw(1u32, 1u32, 0u8, 0u8, b"", b"\x00\x34\x12")
+    let swapped_out = image.png_decode_16(swapped.view_of(), caps)?
+    assert swapped_out.samples[0] == 0x3412u16
+
+    let src = image.Image16 { width: 1u32, height: 1u32, color: .Gray, samples: [0x1234u16] }
+    let encoded = image.png_encode_16(src)?
+    assert encoded[24] == 16u8 && encoded[25] == 0u8
+    let idat_len = (encoded[33].to_u64() << 24u64) | (encoded[34].to_u64() << 16u64)
+        | (encoded[35].to_u64() << 8u64) | encoded[36].to_u64()
+    let idat = encoded.view_of()[41u64..41u64 + idat_len]
+    let raw = image.png.inflate_rows(idat, 3u64, 8u64)?
+    assert raw.len() == 3u64
+    assert raw[0] <= 4u8
+    assert raw[1] == 0x12u8 && raw[2] == 0x34u8
+}
+
+test "16-bit PNG decoder reconstructs every filter for all channel counts" {
+    let caps = image.Caps.default()
+    let colors: [u8; 4] = [0u8, 2u8, 4u8, 6u8]
+    for color_byte in colors {
+        let w = 5u32
+        let h = 4u32
+        let channels = png16_channels(color_byte)
+        let color = png16_color_type(color_byte)
+        let samples = png16_samples(w, h, channels)
+        for f in 0..5u64 {
+            let raw = png16_stream(samples.view_of(), w, h, channels, 0u8, f.to_u8())
+            let png = png16_build_raw(w, h, color_byte, 0u8, b"", raw.view_of())
+            let decoded = image.png_decode_16(png.view_of(), caps)?
+            png16_assert_samples(decoded, samples.view_of(), color, w, h)
+        }
+    }
+}
+
+test "16-bit PNG decodes Adam7 interlaced images across pass geometries" {
+    let caps = image.Caps.default()
+    let dims: [[u32; 2]; 4] = [[1, 1], [2, 3], [5, 4], [9, 7]]
+    let colors: [u8; 4] = [0u8, 2u8, 4u8, 6u8]
+    for dim in dims {
+        let w = dim[0]
+        let h = dim[1]
+        for color_byte in colors {
+            let channels = png16_channels(color_byte)
+            let color = png16_color_type(color_byte)
+            let samples = png16_samples(w, h, channels)
+            let raw = png16_stream(samples.view_of(), w, h, channels, 1u8, 5u8)
+            let png = png16_build_raw(w, h, color_byte, 1u8, b"", raw.view_of())
+            let decoded = image.png_decode_16(png.view_of(), caps)?
+            png16_assert_samples(decoded, samples.view_of(), color, w, h)
+        }
+    }
+}
+
+test "16-bit PNG tRNS promotes grayscale to gray-alpha and RGB to RGBA with exact keys" {
+    let caps = image.Caps.default()
+    let gray = image.Image16 {
+        width: 3u32,
+        height: 1u32,
+        color: .Gray,
+        samples: [0x1201u16, 0x1200u16, 0xffffu16],
+    }
+    let gray_raw = png16_stream(gray.samples.view_of(), 3u32, 1u32, 1u32, 0u8, 0u8)
+    let gray_png = png16_build_raw(3u32, 1u32, 0u8, 0u8, b"\x12\x01", gray_raw.view_of())
+    let gray_out = image.png_decode_16(gray_png.view_of(), caps)?
+    assert gray_out.color == .GrayAlpha && gray_out.samples.len() == 6u64
+    png16_assert_slice(gray_out.samples.view_of(), [
+        0x1201u16, 0x0000u16, 0x1200u16, 0xffffu16, 0xffffu16, 0xffffu16,
+    ])
+
+    let rgb = image.Image16 {
+        width: 2u32,
+        height: 1u32,
+        color: .Rgb,
+        samples: [0x1201u16, 0x0000u16, 0xffffu16, 0x1201u16, 0x0000u16, 0xfffeu16],
+    }
+    let rgb_raw = png16_stream(rgb.samples.view_of(), 2u32, 1u32, 3u32, 0u8, 0u8)
+    let rgb_png = png16_build_raw(2u32, 1u32, 2u8, 0u8, b"\x12\x01\x00\x00\xff\xff", rgb_raw.view_of())
+    let rgb_out = image.png_decode_16(rgb_png.view_of(), caps)?
+    assert rgb_out.color == .Rgba && rgb_out.samples.len() == 8u64
+    png16_assert_slice(rgb_out.samples.view_of(), [
+        0x1201u16, 0x0000u16, 0xffffu16, 0x0000u16,
+        0x1201u16, 0x0000u16, 0xfffeu16, 0xffffu16,
+    ])
+}
+
+test "16-bit PNG refuses non-16-bit depths and indexed palette images as unsupported" {
+    let caps = image.Caps.default()
+    let gray8 = png16_build(1u32, 1u32, 8u8, 0u8, 0u8, b"", b"", zlib_stored(b"\x00\x80"))
+    assert (try image.png_decode_16(gray8.view_of(), caps)) is .Err(.Unsupported)
+    let rgba8 = png16_build(1u32, 1u32, 8u8, 6u8, 0u8, b"", b"", zlib_stored(b"\x00\x01\x02\x03\x04"))
+    assert (try image.png_decode_16(rgba8.view_of(), caps)) is .Err(.Unsupported)
+    let indexed = png16_build(1u32, 1u32, 8u8, 3u8, 0u8, b"\xff\x00\x00", b"", zlib_stored(b"\x00\x00"))
+    assert (try image.png_decode_16(indexed.view_of(), caps)) is .Err(.Unsupported)
+    let gray1 = png16_build(1u32, 1u32, 1u8, 0u8, 0u8, b"", b"", zlib_stored(b"\x00\x80"))
+    assert (try image.png_decode_16(gray1.view_of(), caps)) is .Err(.Unsupported)
+}
+
+test "16-bit PNG rejects truncated data, bad CRCs, invalid filters and missing rows" {
+    let caps = image.Caps.default()
+    let samples: Vec<u16> = [0x1200u16, 0x1201u16, 0x8001u16, 0xffffu16, 0x0000u16, 0xffffu16, 0x1234u16, 0x5678u16]
+    let src = image.Image16 { width: 2u32, height: 2u32, color: .GrayAlpha, samples }
+    let valid = image.png_encode_16(src)?
+    let half = valid.len() / 2u64
+    assert (try image.png_decode_16(valid.view_of()[0..half], caps)) is .Err(.Malformed)
+    assert (try image.png_decode_16(valid.view_of()[0..valid.len() - 1u64], caps)) is .Err(.Malformed)
+
+    let idat_len = (valid[33].to_u64() << 24u64) | (valid[34].to_u64() << 16u64)
+        | (valid[35].to_u64() << 8u64) | valid[36].to_u64()
+    let crc_at = 41u64 + idat_len
+    let bad_crc = valid.clone()
+    bad_crc[crc_at] = bad_crc[crc_at] ^ 1u8
+    assert (try image.png_decode_16(bad_crc.view_of(), caps)) is .Err(.Malformed)
+
+    let bad_ihdr = valid.clone()
+    bad_ihdr[20] = bad_ihdr[20] ^ 1u8
+    assert (try image.png_decode_16(bad_ihdr.view_of(), caps)) is .Err(.Malformed)
+
+    let bad_filter = png16_build_raw(1u32, 1u32, 0u8, 0u8, b"", b"\x05\x12\x34")
+    assert (try image.png_decode_16(bad_filter.view_of(), caps)) is .Err(.Malformed)
+
+    let short_rows = png16_build_raw(2u32, 2u32, 0u8, 0u8, b"", b"\x00\x12\x34")
+    assert (try image.png_decode_16(short_rows.view_of(), caps)) is .Err(.Malformed)
+
+    let extra_rows = png16_build_raw(1u32, 1u32, 0u8, 0u8, b"", b"\x00\x12\x34\x00\x56\x78")
+    assert (try image.png_decode_16(extra_rows.view_of(), caps)) is .Err(.Malformed)
+}
+
+test "16-bit PNG enforces pixel caps and the 16-bit sample ceiling before allocation" {
+    let samples: Vec<u16> = [0x1234u16, 0x5678u16, 0x9abcu16, 0xdef0u16]
+    let src = image.Image16 { width: 2u32, height: 2u32, color: .Gray, samples }
+    let encoded = image.png_encode_16(src)?
+    assert (try image.png_decode_16(encoded.view_of(), image.Caps { max_pixels: 3u64 }))
+        is .Err(.PixelLimit { w: 2u32, h: 2u32 })
+    assert (try image.png_decode_16(encoded.view_of(), image.Caps.default())) is .Ok(_)
+
+    let bomb = png16_build(100000u32, 100000u32, 16u8, 6u8, 0u8, b"", b"", zlib_stored(b""))
+    assert (try image.png_decode_16(bomb.view_of(), image.Caps.default()))
+        is .Err(.PixelLimit { w: 100000u32, h: 100000u32 })
+
+    let wide_cap = image.Caps { max_pixels: 100_000_000u64 }
+    let sample_ceiling = png16_build(8192u32, 8192u32, 16u8, 6u8, 0u8, b"", b"", zlib_stored(b""))
+    assert (try image.png_decode_16(sample_ceiling.view_of(), wide_cap))
+        is .Err(.PixelLimit { w: 8192u32, h: 8192u32 })
+}
+
+test "16-bit PNG encoder rejects zero dimensions and mismatched sample counts" {
+    let zero_w = image.Image16 { width: 0u32, height: 1u32, color: .Gray, samples: [] }
+    assert (try image.png_encode_16(zero_w)) is .Err(.Unsupported)
+    let zero_h = image.Image16 { width: 1u32, height: 0u32, color: .Rgba, samples: [] }
+    assert (try image.png_encode_16(zero_h)) is .Err(.Unsupported)
+    let missing_samples: Vec<u16> = [0u16, 0u16, 0u16]
+    let missing = image.Image16 { width: 2u32, height: 2u32, color: .Rgba, samples: missing_samples }
+    assert (try image.png_encode_16(missing)) is .Err(.Malformed)
+    let extra_samples: Vec<u16> = [0u16, 0u16]
+    let extra = image.Image16 { width: 1u32, height: 1u32, color: .Gray, samples: extra_samples }
+    assert (try image.png_encode_16(extra)) is .Err(.Malformed)
+}

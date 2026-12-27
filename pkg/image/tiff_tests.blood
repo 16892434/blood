@@ -1,0 +1,771 @@
+namespace image.tests
+
+priv fn tiff_put16(mut out: Vec<u8>, order: image.TiffByteOrder, value: u16) {
+    match order {
+        .Little => out.push_u16_le(value),
+        .Big => out.push_u16_be(value),
+    }
+}
+
+priv fn tiff_put32(mut out: Vec<u8>, order: image.TiffByteOrder, value: u32) {
+    match order {
+        .Little => out.push_u32_le(value),
+        .Big => out.push_u32_be(value),
+    }
+}
+
+priv fn tiff_write_entry_short(mut out: Vec<u8>, order: image.TiffByteOrder, tag: u16, value: u16) {
+    tiff_put16(mut out, order, tag)
+    tiff_put16(mut out, order, 3u16)
+    tiff_put32(mut out, order, 1u32)
+    tiff_put16(mut out, order, value)
+    out.push(0u8)
+    out.push(0u8)
+}
+
+priv fn tiff_write_entry_short2(mut out: Vec<u8>, order: image.TiffByteOrder, tag: u16, a: u16, b: u16) {
+    tiff_put16(mut out, order, tag)
+    tiff_put16(mut out, order, 3u16)
+    tiff_put32(mut out, order, 2u32)
+    tiff_put16(mut out, order, a)
+    tiff_put16(mut out, order, b)
+}
+
+priv fn tiff_write_entry_long(mut out: Vec<u8>, order: image.TiffByteOrder, tag: u16, value: u32) {
+    tiff_put16(mut out, order, tag)
+    tiff_put16(mut out, order, 4u16)
+    tiff_put32(mut out, order, 1u32)
+    tiff_put32(mut out, order, value)
+}
+
+priv fn tiff_write_entry_offsets(mut out: Vec<u8>, order: image.TiffByteOrder, tag: u16, kind: u16, count: u32, offset: u32) {
+    tiff_put16(mut out, order, tag)
+    tiff_put16(mut out, order, kind)
+    tiff_put32(mut out, order, count)
+    tiff_put32(mut out, order, offset)
+}
+
+/// Builds a TIFF whose strip payloads are supplied verbatim so tests can craft
+/// compression, predictor, planar and malformed layouts independently of the encoder.
+priv fn tiff_build(
+    order: image.TiffByteOrder,
+    w: u32,
+    h: u32,
+    bits: u16,
+    photometric: u16,
+    samples: u16,
+    compression: u16,
+    predictor: u16,
+    planar: u16,
+    rows_per_strip: u32,
+    payloads: Vec<Vec<u8>>,
+    colormap: [u8],
+) -> Vec<u8> {
+    let strips = payloads.len()
+    let entries: u64 = if colormap.len() > 0u64 { 12u64 } else { 11u64 }
+    let ifd_bytes = 2u64 + entries * 12u64 + 4u64
+    let bps_bytes = if samples > 2u16 { samples.to_u64() * 2u64 } else { 0u64 }
+    let bps_off = 8u64 + ifd_bytes
+    let offs_off = bps_off + bps_bytes
+    let cnts_off = offs_off + (if strips > 1u64 { strips * 4u64 } else { 0u64 })
+    let cmap_off = cnts_off + (if strips > 1u64 { strips * 4u64 } else { 0u64 })
+    let pixel_start = cmap_off + colormap.len()
+    let blob: Vec<u8> = []
+    let rel: Vec<u64> = Vec.with_capacity<u64>(strips)
+    let lens: Vec<u32> = Vec.with_capacity<u32>(strips)
+    for payload in payloads {
+        rel.push(blob.len())
+        lens.push(payload.len().to_u32())
+        blob.push_bytes(payload.view_of())
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(pixel_start + blob.len())
+    match order {
+        .Little => { out.push('I'); out.push('I') },
+        .Big => { out.push('M'); out.push('M') },
+    }
+    tiff_put16(mut out, order, 42u16)
+    tiff_put32(mut out, order, 8u32)
+    tiff_put16(mut out, order, entries.to_u16())
+    tiff_write_entry_long(mut out, order, 256u16, w)
+    tiff_write_entry_long(mut out, order, 257u16, h)
+    if samples == 1u16 {
+        tiff_write_entry_short(mut out, order, 258u16, bits)
+    } else if samples == 2u16 {
+        tiff_write_entry_short2(mut out, order, 258u16, bits, bits)
+    } else {
+        tiff_write_entry_offsets(mut out, order, 258u16, 3u16, samples.to_u32(), bps_off.to_u32())
+    }
+    tiff_write_entry_short(mut out, order, 259u16, compression)
+    tiff_write_entry_short(mut out, order, 262u16, photometric)
+    if strips == 1u64 {
+        tiff_write_entry_long(mut out, order, 273u16, (pixel_start + rel[0]).to_u32())
+    } else {
+        tiff_write_entry_offsets(mut out, order, 273u16, 4u16, strips.to_u32(), offs_off.to_u32())
+    }
+    tiff_write_entry_short(mut out, order, 277u16, samples)
+    tiff_write_entry_long(mut out, order, 278u16, rows_per_strip)
+    if strips == 1u64 {
+        tiff_write_entry_long(mut out, order, 279u16, lens[0])
+    } else {
+        tiff_write_entry_offsets(mut out, order, 279u16, 4u16, strips.to_u32(), cnts_off.to_u32())
+    }
+    tiff_write_entry_short(mut out, order, 284u16, planar)
+    tiff_write_entry_short(mut out, order, 317u16, predictor)
+    if colormap.len() > 0u64 {
+        tiff_write_entry_offsets(mut out, order, 320u16, 3u16, (colormap.len() / 2u64).to_u32(), cmap_off.to_u32())
+    }
+    tiff_put32(mut out, order, 0u32)
+    if samples > 2u16 {
+        let c: u64 = 0u64
+        while c < samples.to_u64() {
+            tiff_put16(mut out, order, bits)
+            c += 1u64
+        }
+    }
+    if strips > 1u64 {
+        let i: u64 = 0u64
+        while i < strips {
+            tiff_put32(mut out, order, (pixel_start + rel[i]).to_u32())
+            i += 1u64
+        }
+        let j: u64 = 0u64
+        while j < strips {
+            tiff_put32(mut out, order, lens[j])
+            j += 1u64
+        }
+    }
+    out.push_bytes(colormap)
+    out.push_bytes(blob.view_of())
+    out
+}
+
+/// Locates a first-IFD tag entry and returns its byte offset.
+priv fn tiff_entry_at(data: [u8], order: image.TiffByteOrder, tag: u16) -> Option<u64> {
+    if data.len < 8u64 { return .None }
+    let ifd = match order {
+        .Little => std.bytes.load_u32_le(data, 4u64),
+        .Big => std.bytes.load_u32_be(data, 4u64),
+    }.to_u64()
+    if ifd + 2u64 > data.len { return .None }
+    let count = match order {
+        .Little => std.bytes.load_u16_le(data, ifd).to_u64(),
+        .Big => std.bytes.load_u16_be(data, ifd).to_u64(),
+    }
+    let i: u64 = 0u64
+    while i < count {
+        let e = ifd + 2u64 + i * 12u64
+        if e + 12u64 > data.len { return .None }
+        let t = match order {
+            .Little => std.bytes.load_u16_le(data, e),
+            .Big => std.bytes.load_u16_be(data, e),
+        }
+        if t == tag { return .Some(e) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn tiff_hex_val(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10u8 } else { c - 'A' + 10u8 }
+}
+
+priv fn tiff_hex_decode(text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(text.len() / 2u64)
+    let i: u64 = 0u64
+    while i + 1u64 < text.len() {
+        let hi = tiff_hex_val(text.byte(i))
+        let lo = tiff_hex_val(text.byte(i + 1u64))
+        out.push((hi << 4u8) | lo)
+        i += 2u64
+    }
+    out
+}
+
+priv fn tiff_cut_tail(data: Vec<u8>) -> Vec<u8> {
+    let cut: Vec<u8> = Vec.with_capacity_u8(data.len() - 4u64)
+    cut.push_bytes(data.view_of()[0..data.len() - 4u64])
+    cut
+}
+
+priv fn tiff_patch_le16(mut data: Vec<u8>, at: u64, value: u16) {
+    data[at] = value.to_u8()
+    data[at + 1u64] = (value >> 8).to_u8()
+}
+
+priv fn tiff_patch_le32(mut data: Vec<u8>, at: u64, value: u32) {
+    data[at] = value.to_u8()
+    data[at + 1u64] = (value >> 8).to_u8()
+    data[at + 2u64] = (value >> 16).to_u8()
+    data[at + 3u64] = (value >> 24).to_u8()
+}
+
+priv fn tiff_packbits_pack(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let value = raw[i]
+        let run: u64 = 1u64
+        while run < 128u64 && i + run < n && raw[i + run] == value { run += 1u64 }
+        if run >= 3u64 {
+            out.push((257u64 - run).to_u8())
+            out.push(value)
+            i += run
+        } else {
+            let start = i
+            let lit: u64 = 0u64
+            while lit < 128u64 && i < n {
+                if lit >= 1u64 && i + 2u64 < n && raw[i] == raw[i + 1u64] && raw[i] == raw[i + 2u64] { break }
+                i += 1u64
+                lit += 1u64
+            }
+            out.push((lit - 1u64).to_u8())
+            let j: u64 = 0u64
+            while j < lit {
+                out.push(raw[start + j])
+                j += 1u64
+            }
+        }
+    }
+    out
+}
+
+priv fn tiff_lzw_emit(mut out: Vec<u8>, acc: u64, bits: u64, code: u32, width: u64) -> (u64, u64) {
+    let joined = (acc << width) | code.to_u64()
+    let total = bits + width
+    let left = total
+    while left >= 8u64 {
+        left -= 8u64
+        out.push((joined >> left).to_u8())
+    }
+    let rem = if left == 0u64 { 0u64 } else { joined & ((1u64 << left) - 1u64) }
+    (rem, left)
+}
+
+/// Encodes bytes as TIFF LZW (MSB-first, early change) for handcrafted fixtures.
+priv fn tiff_lzw_pack(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let dict: Map<u64, u32> = Map.new<u64, u32>()
+    let acc: u64 = 0u64
+    let nbits: u64 = 0u64
+    let width: u64 = 9u64
+    let next_code: u32 = 258u32
+    let first = tiff_lzw_emit(mut out, acc, nbits, 256u32, width)
+    acc = first.0
+    nbits = first.1
+    if raw.len() == 0u64 {
+        let last = tiff_lzw_emit(mut out, acc, nbits, 257u32, width)
+        acc = last.0
+        nbits = last.1
+        if nbits > 0u64 { out.push((acc << (8u64 - nbits)).to_u8()) }
+        return out
+    }
+    let wcode: u32 = raw[0].to_u32()
+    let i: u64 = 1u64
+    while i < raw.len() {
+        let c = raw[i].to_u32()
+        let key = (wcode.to_u64() << 8u64) | c.to_u64()
+        let found = dict.lookup(key)
+        if found is .Some(code) {
+            wcode = code
+        } else {
+            let emitted = tiff_lzw_emit(mut out, acc, nbits, wcode, width)
+            acc = emitted.0
+            nbits = emitted.1
+            if next_code < 4096u32 {
+                dict.insert(key, next_code)
+                next_code += 1u32
+                if next_code == 512u32 && width == 9u64 { width = 10u64 }
+                else if next_code == 1024u32 && width == 10u64 { width = 11u64 }
+                else if next_code == 2048u32 && width == 11u64 { width = 12u64 }
+            } else {
+                let cleared = tiff_lzw_emit(mut out, acc, nbits, 256u32, width)
+                acc = cleared.0
+                nbits = cleared.1
+                dict.clear()
+                next_code = 258u32
+                width = 9u64
+            }
+            wcode = c
+        }
+        i += 1u64
+    }
+    let tail = tiff_lzw_emit(mut out, acc, nbits, wcode, width)
+    acc = tail.0
+    nbits = tail.1
+    let eoi = tiff_lzw_emit(mut out, acc, nbits, 257u32, width)
+    acc = eoi.0
+    nbits = eoi.1
+    if nbits > 0u64 { out.push((acc << (8u64 - nbits)).to_u8()) }
+    out
+}
+
+priv fn tiff_predict_forward(mut raw: Vec<u8>, bits: u8, order: image.TiffByteOrder, samples: u64, row_samples: u64, rows: u64) {
+    let row_bytes = row_samples * (bits.to_u64() / 8u64)
+    let y: u64 = 0u64
+    if bits == 8u8 {
+        while y < rows {
+            let base = y * row_bytes
+            let j = row_samples
+            while j > samples {
+                let at = base + j - 1u64
+                raw[at] = raw[at].wrapping_sub(raw[at - samples])
+                j -= 1u64
+            }
+            y += 1u64
+        }
+    } else {
+        while y < rows {
+            let base = y * row_bytes
+            let j = row_samples
+            while j > samples {
+                let cur_at = base + (j - 1u64) * 2u64
+                let prev_at = base + (j - 1u64 - samples) * 2u64
+                let cur = match order {
+                    .Little => std.bytes.load_u16_le(raw, cur_at).to_u32(),
+                    .Big => std.bytes.load_u16_be(raw, cur_at).to_u32(),
+                }
+                let prev = match order {
+                    .Little => std.bytes.load_u16_le(raw, prev_at).to_u32(),
+                    .Big => std.bytes.load_u16_be(raw, prev_at).to_u32(),
+                }
+                let diff = ((cur.wrapping_sub(prev)) & 0xffffu32).to_u16()
+                match order {
+                    .Little => std.bytes.store_u16_le_slice(mut raw, cur_at, diff),
+                    .Big => std.bytes.store_u16_be_slice(mut raw, cur_at, diff),
+                }
+                j -= 1u64
+            }
+            y += 1u64
+        }
+    }
+}
+
+pub fn tiff_rgba_image(w: u32, h: u32, seed: u64) -> image.Image {
+    let pixels: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4u64)
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            let n = y.to_u64() * w.to_u64() + x.to_u64()
+            pixels.push(((n * 37u64 + seed * 11u64 + 1u64) & 255u64).to_u8())
+            pixels.push(((n * 73u64 + seed * 29u64 + 7u64) & 255u64).to_u8())
+            pixels.push(((n * 19u64 + seed * 53u64 + 113u64) & 255u64).to_u8())
+            pixels.push(((n * 41u64 + seed * 61u64 + 199u64) & 255u64).to_u8())
+            x += 1u32
+        }
+        y += 1u32
+    }
+    image.Image { w, h, pixels }
+}
+
+pub fn tiff_image16(w: u32, h: u32, color: image.ColorType16) -> image.Image16 {
+    let channels = color.channels().to_u64()
+    let count = w.to_u64() * h.to_u64() * channels
+    let samples: Vec<u16> = Vec.with_capacity<u16>(count)
+    let pixels = w.to_u64() * h.to_u64()
+    let i: u64 = 0u64
+    while i < pixels {
+        let c: u64 = 0u64
+        while c < channels {
+            let v = (i * 613u64 + c * 9973u64 + 0x8001u64) & 0xffffu64
+            samples.push(v.to_u16())
+            c += 1u64
+        }
+        i += 1u64
+    }
+    image.Image16 { width: w, height: h, color, samples }
+}
+
+priv fn tiff_expected_rgba(source: view image.Image, color: image.ColorType16) -> Vec<u8> {
+    let count = source.w.to_u64() * source.h.to_u64()
+    let out: Vec<u8> = Vec.with_capacity_u8(count * 4u64)
+    let i: u64 = 0u64
+    while i < count {
+        let p = i * 4u64
+        let r = source.pixels[p]
+        let g = source.pixels[p + 1u64]
+        let b = source.pixels[p + 2u64]
+        let a = source.pixels[p + 3u64]
+        match color {
+            .Gray => { out.push(r); out.push(r); out.push(r); out.push(255u8) },
+            .GrayAlpha => { out.push(r); out.push(r); out.push(r); out.push(a) },
+            .Rgb => { out.push(r); out.push(g); out.push(b); out.push(255u8) },
+            .Rgba => { out.push(r); out.push(g); out.push(b); out.push(a) },
+        }
+        i += 1u64
+    }
+    out
+}
+
+test "tiff encodes and decodes 8-bit gray, gray-alpha, RGB and RGBA across byte orders, compression and planar layouts" {
+    let source = tiff_rgba_image(13u32, 11u32, 3u64)
+    let caps = image.Caps.default()
+    let colors: [image.ColorType16; 4] = [.Gray, .GrayAlpha, .Rgb, .Rgba]
+    let orders: [image.TiffByteOrder; 2] = [.Little, .Big]
+    let comps: [image.TiffCompression; 3] = [.Uncompressed, .PackBits, .Deflate]
+    let planars: [image.TiffPlanar; 2] = [.Chunky, .Planar]
+    for color in colors {
+        let expected = tiff_expected_rgba(source, color)
+        for order in orders {
+            for comp in comps {
+                for planar in planars {
+                    let opts = image.TiffEncodeOptions {
+                        byte_order: order,
+                        compression: comp,
+                        planar: planar,
+                    }
+                    let data = image.tiff_encode(source, color, opts)?
+                    match order {
+                        .Little => assert data[0] == 'I' && data[1] == 'I',
+                        .Big => assert data[0] == 'M' && data[1] == 'M',
+                    }
+                    let header = image.inspect(data, caps)?
+                    assert header.format == .Tiff
+                    assert header.w == 13u32 && header.h == 11u32
+                    assert header.channels == color.channels()
+                    assert header.has_alpha == color.has_alpha()
+                    assert image.tiff_probe(data, caps)? == header
+                    let frame = image.decode(data, caps)?
+                    assert frame.pixels == expected
+                    let direct = image.tiff_decode(data, caps)?
+                    assert direct.pixels == expected
+                }
+            }
+        }
+    }
+}
+
+test "tiff round-trips 16-bit samples exactly across byte order, compression and planar layouts" {
+    let caps = image.Caps.default()
+    let colors: [image.ColorType16; 4] = [.Gray, .GrayAlpha, .Rgb, .Rgba]
+    let orders: [image.TiffByteOrder; 2] = [.Little, .Big]
+    let comps: [image.TiffCompression; 3] = [.Uncompressed, .PackBits, .Deflate]
+    let planars: [image.TiffPlanar; 2] = [.Chunky, .Planar]
+    for color in colors {
+        let source = tiff_image16(9u32, 7u32, color)
+        let expected8 = source.to_rgba8()?
+        for order in orders {
+            for comp in comps {
+                for planar in planars {
+                    let opts = image.TiffEncodeOptions {
+                        byte_order: order,
+                        compression: comp,
+                        planar: planar,
+                    }
+                    let data = image.tiff_encode_16(source, opts)?
+                    match order {
+                        .Little => assert data[0] == 'I' && data[1] == 'I',
+                        .Big => assert data[0] == 'M' && data[1] == 'M',
+                    }
+                    let header = image.inspect(data, caps)?
+                    assert header.format == .Tiff && header.w == 9u32 && header.h == 7u32
+                    assert header.channels == color.channels() && header.has_alpha == color.has_alpha()
+                    let wide = image.tiff_decode_16(data, caps)?
+                    assert wide.width == 9u32 && wide.height == 7u32 && wide.color == color
+                    assert wide.samples == source.samples
+                    let frame = image.decode(data, caps)?
+                    assert frame.pixels == expected8.pixels
+                }
+            }
+        }
+    }
+}
+
+test "tiff encodes multi-strip images that decode identically in 8-bit and 16-bit planar layouts" {
+    let caps = image.Caps.default()
+    let source = tiff_rgba_image(64u32, 64u32, 7u64)
+    let opts = image.TiffEncodeOptions {
+        byte_order: .Big,
+        compression: .Deflate,
+        planar: .Planar,
+    }
+    let data = image.tiff_encode(source, .Rgba, opts)?
+    let frame = image.decode(data, caps)?
+    assert frame.pixels == source.pixels
+    let source16 = tiff_image16(48u32, 40u32, .Rgba)
+    let opts16 = image.TiffEncodeOptions {
+        byte_order: .Little,
+        compression: .PackBits,
+        planar: .Planar,
+    }
+    let data16 = image.tiff_encode_16(source16, opts16)?
+    let wide = image.tiff_decode_16(data16, caps)?
+    assert wide.samples == source16.samples
+    let opts16b = image.TiffEncodeOptions {
+        byte_order: .Big,
+        compression: .Uncompressed,
+        planar: .Chunky,
+    }
+    let data16b = image.tiff_encode_16(source16, opts16b)?
+    let flat = image.decode(data16b, caps)?
+    assert flat.pixels == source16.to_rgba8()?.pixels
+}
+
+test "tiff decodes handcrafted multi-strip uncompressed, PackBits and tag 32946 Deflate strips" {
+    let caps = image.Caps.default()
+    let w = 5u32
+    let h = 5u32
+    let source = tiff_rgba_image(w, h, 11u64)
+    let rows_per_strip = 2u32
+    let p0: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * 2u64 * 4u64)
+    let p1: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * 2u64 * 4u64)
+    let p2: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * 4u64)
+    let y: u32 = 0u32
+    while y < h {
+        let row: u64 = y.to_u64() * w.to_u64() * 4u64
+        let row_slice: [u8] = source.pixels[row..row + w.to_u64() * 4u64]
+        if y < 2u32 { p0.push_bytes(row_slice) } else if y < 4u32 { p1.push_bytes(row_slice) } else { p2.push_bytes(row_slice) }
+        y += 1u32
+    }
+    let raw = tiff_build(.Little, w, h, 8u16, 2u16, 4u16, 1u16, 1u16, 1u16, rows_per_strip,
+        [p0.clone(), p1.clone(), p2.clone()], [])
+    assert image.decode(raw, caps)?.pixels == source.pixels
+    let packed = tiff_build(.Big, w, h, 8u16, 2u16, 4u16, 32773u16, 1u16, 1u16, rows_per_strip,
+        [tiff_packbits_pack(p0.view_of()), tiff_packbits_pack(p1.view_of()), tiff_packbits_pack(p2.view_of())], [])
+    assert image.decode(packed, caps)?.pixels == source.pixels
+    let deflated = tiff_build(.Little, w, h, 8u16, 2u16, 4u16, 32946u16, 1u16, 1u16, rows_per_strip,
+        [std.compress.deflate.deflate_zlib(p0.view_of()), std.compress.deflate.deflate_zlib(p1.view_of()),
+         std.compress.deflate.deflate_zlib(p2.view_of())], [])
+    assert image.decode(deflated, caps)?.pixels == source.pixels
+    let header = image.inspect(deflated, caps)?
+    assert header.format == .Tiff && header.w == w && header.h == h && header.channels == 4 && header.has_alpha
+}
+
+test "tiff decodes PackBits no-op packets and bounded literal and repeat runs" {
+    let payload: Vec<u8> = [0x80u8, 0x00, 0xf0, 0x00, 0x11, 0x80, 0x00, 0x22, 0xfe, 0x33]
+    let data = tiff_build(.Little, 6u32, 1u32, 8u16, 1u16, 1u16, 32773u16, 1u16, 1u16, 1u32, [payload], [])
+    let frame = image.decode(data, image.Caps.default())?
+    assert frame.pixels == [
+        240u8, 240, 240, 255, 17, 17, 17, 255, 34, 34, 34, 255,
+        51, 51, 51, 255, 51, 51, 51, 255, 51, 51, 51, 255,
+    ]
+}
+
+test "tiff decodes LZW with horizontal differencing predictor across code size growth" {
+    let caps = image.Caps.default()
+    let w = 64u32
+    let h = 32u32
+    let source = tiff_rgba_image(w, h, 19u64)
+    let raw = source.pixels.clone()
+    let row_samples = w.to_u64() * 4u64
+    let predicted = raw.clone()
+    tiff_predict_forward(mut predicted, 8u8, .Little, 4u64, row_samples, h.to_u64())
+    let packed = tiff_lzw_pack(predicted.view_of())
+    let data = tiff_build(.Little, w, h, 8u16, 2u16, 4u16, 5u16, 2u16, 1u16, h,
+        [packed], [])
+    assert image.decode(data, caps)?.pixels == raw
+    let plain = tiff_lzw_pack(raw.view_of())
+    let data2 = tiff_build(.Big, w, h, 8u16, 2u16, 4u16, 5u16, 1u16, 1u16, h,
+        [plain], [])
+    assert image.decode(data2, caps)?.pixels == raw
+}
+
+test "tiff decodes 16-bit LZW with predictor in both byte orders" {
+    let caps = image.Caps.default()
+    let source = tiff_image16(20u32, 9u32, .Rgba)
+    let orders: [image.TiffByteOrder; 2] = [.Little, .Big]
+    for order in orders {
+        let chunky: Vec<u8> = Vec.with_capacity_u8(source.samples.len() * 2u64)
+        for v in source.samples {
+            match order {
+                .Little => chunky.push_u16_le(v),
+                .Big => chunky.push_u16_be(v),
+            }
+        }
+        let predicted = chunky.clone()
+        tiff_predict_forward(mut predicted, 16u8, order, 4u64, 20u64 * 4u64, 9u64)
+        let packed = tiff_lzw_pack(predicted.view_of())
+        let data = tiff_build(order, 20u32, 9u32, 16u16, 2u16, 4u16, 5u16, 2u16, 1u16, 9u32,
+            [packed], [])
+        let wide = image.tiff_decode_16(data, caps)?
+        assert wide.color == .Rgba && wide.samples == source.samples
+    }
+}
+
+test "tiff decodes 8-bit palette colormaps through PackBits and Deflate strips" {
+    let caps = image.Caps.default()
+    let cmap_bytes = 3u64 * 256u64 * 2u64
+    let cmap: Vec<u8> = Vec.with_capacity_u8(cmap_bytes)
+    let comp: u64 = 0u64
+    while comp < 3u64 {
+        let i: u64 = 0u64
+        while i < 256u64 {
+            let value = (((i * 37u64 + comp * 91u64 + 5u64) & 255u64) * 257u64).to_u16()
+            cmap.push_u16_le(value)
+            i += 1u64
+        }
+        comp += 1u64
+    }
+    let w = 16u32
+    let h = 9u32
+    let indices: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64())
+    let n = w.to_u64() * h.to_u64()
+    let k: u64 = 0u64
+    while k < n {
+        indices.push(((k * 13u64 + 7u64) & 255u64).to_u8())
+        k += 1u64
+    }
+    let comps: [u16; 2] = [32773u16, 8u16]
+    for code in comps {
+        let payload = if code == 32773u16 { tiff_packbits_pack(indices.view_of()) }
+            else { std.compress.deflate.deflate_zlib(indices.view_of()) }
+        let data = tiff_build(.Little, w, h, 8u16, 3u16, 1u16, code, 1u16, 1u16, h, [payload], cmap.view_of())
+        let frame = image.decode(data, caps)?
+        let idx = indices.view_of()
+        let p: u64 = 0u64
+        while p < n {
+            let i = idx[p].to_u64()
+            let r = ((i * 37u64 + 5u64) & 255u64).to_u8()
+            let g = ((i * 37u64 + 91u64 + 5u64) & 255u64).to_u8()
+            let b = ((i * 37u64 + 182u64 + 5u64) & 255u64).to_u8()
+            assert frame.pixels[p * 4u64] == r
+            assert frame.pixels[p * 4u64 + 1u64] == g
+            assert frame.pixels[p * 4u64 + 2u64] == b
+            assert frame.pixels[p * 4u64 + 3u64] == 255u8
+            p += 1u64
+        }
+        assert (try image.tiff_decode_16(data, caps)) is .Err(.Unsupported)
+    }
+}
+
+test "tiff decodes planar 16-bit multi-strip and white-is-zero gray samples" {
+    let caps = image.Caps.default()
+    let w = 3u32
+    let h = 3u32
+    let samples: Vec<u16> = [0u16, 1, 255, 256, 4096, 32768, 65534, 65535, 1234]
+    let plane_bytes: Vec<u8> = Vec.with_capacity_u8(samples.len() * 2u64)
+    for v in samples {
+        plane_bytes.push_u16_be(v)
+    }
+    let pa: Vec<u8> = Vec.with_capacity_u8(6u64)
+    pa.push_bytes(plane_bytes[0..6u64])
+    let pb: Vec<u8> = Vec.with_capacity_u8(6u64)
+    pb.push_bytes(plane_bytes[6..12u64])
+    let pc: Vec<u8> = Vec.with_capacity_u8(6u64)
+    pc.push_bytes(plane_bytes[12..18u64])
+    let data = tiff_build(.Big, w, h, 16u16, 1u16, 1u16, 1u16, 1u16, 1u16, 1u32,
+        [pa, pb, pc], [])
+    let frame = image.decode(data, caps)?
+    for i in 0..9u64 {
+        let hi = (samples[i].to_u32() >> 8).to_u8()
+        assert frame.pixels[i * 4u64] == hi
+        assert frame.pixels[i * 4u64 + 1u64] == hi
+        assert frame.pixels[i * 4u64 + 2u64] == hi
+        assert frame.pixels[i * 4u64 + 3u64] == 255u8
+    }
+    let inverse: Vec<u8> = Vec.with_capacity_u8(12u64)
+    inverse.push_u16_be((65535u32 - 0x0102u32).to_u16())
+    inverse.push_u16_be((65535u32 - 0xfffeu32).to_u16())
+    let white = tiff_build(.Big, 2u32, 1u32, 16u16, 0u16, 1u16, 1u16, 1u16, 1u16, 1u32, [inverse], [])
+    let wide = image.tiff_decode_16(white, caps)?
+    assert wide.color == .Gray && wide.samples == [0x0102u16, 0xfffe]
+}
+
+test "tiff rejects malformed headers, IFD loops, out-of-bounds strips and truncated payloads" {
+    let caps = image.Caps.default()
+    assert (try image.tiff_probe([], caps)) is .Err(.Malformed)
+    assert (try image.tiff_probe(b"II*\x00", caps)) is .Err(.Malformed)
+    assert (try image.tiff_probe(b"XX\x00\x2a\x08\x00\x00\x00", caps)) is .Err(.Malformed)
+    assert (try image.tiff_probe(b"II*\x00\x00\x00\x00\x00", caps)) is .Err(.Malformed)
+    assert (try image.tiff_probe(b"II*\x00\xff\xff\xff\xff", caps)) is .Err(.Malformed)
+    let source = tiff_rgba_image(4u32, 4u32, 5u64)
+    let opts = image.TiffEncodeOptions.default()
+    let valid = image.tiff_encode(source, .Rgba, opts)?
+    let off_entry = tiff_entry_at(valid, .Little, 273u16)
+    let off_e = off_entry ?? 0u64
+    assert off_e != 0u64
+    let bad_offset = valid.clone()
+    tiff_patch_le32(mut bad_offset, off_e + 8u64, 0xffff_fff0u32)
+    assert (try image.tiff_decode(bad_offset, caps)) is .Err(.Malformed)
+    let count_entry = tiff_entry_at(valid, .Little, 279u16)
+    let cnt_e = count_entry ?? 0u64
+    assert cnt_e != 0u64
+    let short_count = valid.clone()
+    tiff_patch_le32(mut short_count, cnt_e + 8u64, 1u32)
+    assert (try image.tiff_decode(short_count, caps)) is .Err(.Malformed)
+    let compression_entry = tiff_entry_at(valid, .Little, 259u16)
+    let comp_e = compression_entry ?? 0u64
+    assert comp_e != 0u64
+    let unknown_comp = valid.clone()
+    tiff_patch_le16(mut unknown_comp, comp_e + 8u64, 7u16)
+    assert (try image.tiff_probe(unknown_comp, caps)) is .Err(.Unsupported)
+    let looped = valid.clone()
+    let ifd_count = std.bytes.load_u16_le(looped, 8u64).to_u64()
+    let next_at = 8u64 + 2u64 + ifd_count * 12u64
+    tiff_patch_le32(mut looped, next_at, 8u32)
+    assert (try image.tiff_probe(looped, caps)) is .Err(.Malformed)
+    let bad_bits = tiff_build(.Little, 1u32, 1u32, 1u16, 1u16, 1u16, 1u16, 1u16, 1u16, 1u32, [b"\x00"], [])
+    assert (try image.tiff_probe(bad_bits, caps)) is .Err(.Unsupported)
+    let bad_photo = tiff_build(.Little, 1u32, 1u32, 8u16, 5u16, 1u16, 1u16, 1u16, 1u16, 1u32, [b"\x00"], [])
+    assert (try image.tiff_probe(bad_photo, caps)) is .Err(.Unsupported)
+    let bad_pred = tiff_build(.Little, 1u32, 1u32, 8u16, 1u16, 1u16, 32773u16, 2u16, 1u16, 1u32, [b"\x00"], [])
+    assert (try image.tiff_probe(bad_pred, caps)) is .Err(.Unsupported)
+    let trunc_packbits = tiff_build(.Little, 1u32, 1u32, 8u16, 1u16, 1u16, 32773u16, 1u16, 1u16, 1u32, [[0x05u8, 1]], [])
+    assert (try image.tiff_decode(trunc_packbits, caps)) is .Err(.Malformed)
+    let over_packbits = tiff_build(.Little, 1u32, 1u32, 8u16, 1u16, 1u16, 32773u16, 1u16, 1u16, 1u32, [[0x03u8, 1, 2, 3, 4]], [])
+    assert (try image.tiff_decode(over_packbits, caps)) is .Err(.Malformed)
+    let bomb = tiff_build(.Little, 1u32, 1u32, 8u16, 1u16, 1u16, 8u16, 1u16, 1u16, 1u32,
+        [std.compress.deflate.deflate_zlib(b"0123456789abcdef")], [])
+    assert (try image.tiff_decode(bomb, caps)) is .Err(.Malformed)
+    let trunc_deflate = tiff_build(.Little, 1u32, 1u32, 8u16, 1u16, 1u16, 8u16, 1u16, 1u16, 1u32, [[0x78u8, 0x9c]], [])
+    assert (try image.tiff_decode(trunc_deflate, caps)) is .Err(.Malformed)
+    let raw = b"ABCDEFGH"
+    let lzw = tiff_lzw_pack(raw)
+    let lzw_cut: Vec<u8> = Vec.with_capacity_u8(2u64)
+    lzw_cut.push_bytes(lzw[0..2u64])
+    let trunc_lzw = tiff_build(.Little, 2u32, 4u32, 8u16, 1u16, 1u16, 5u16, 1u16, 1u16, 4u32, [lzw_cut], [])
+    assert (try image.tiff_decode(trunc_lzw, caps)) is .Err(.Malformed)
+    let lzw_bomb = tiff_build(.Little, 1u32, 1u32, 8u16, 1u16, 1u16, 5u16, 1u16, 1u16, 1u32, [lzw], [])
+    assert (try image.tiff_decode(lzw_bomb, caps)) is .Err(.Malformed)
+    assert (try image.tiff_decode_16(valid, caps)) is .Err(.Unsupported)
+}
+
+test "tiff decodes a reference LZW strip with early code size change" {
+    let fixture = tiff_hex_decode("49492a0068010000802e4f4cf099257ccb1e82126017a0c58e324a25010064180d8c995c028ba543cb90e2ff32aad341559b3c84595d32d98a759051ee0d5d14d061b0db502478668fca4b71c21cb4691e884a4743a9dcb0a45d2713e8072109b4606b3a9b2bd5d16ce6c9449594a4168225f27f57b0c54d41119c0c1542891287529b8cf0931800528d413afde2f41b3e1bcd90404cb0a9010e5541c41324ac1432024686b6387db20e079047648158a528610cb310c6854930fa4e3f8b0b4362e3109c094fbd40a4d0387c0a385d944ac0147300c8783e9e846d73d174e4d83690d84083ca05f05b3ea4120026d828087a3f364dce60bab0d4a0542ac7c0b221b07cad0a89cd47a5009aac4640978e20d0437c789e40825c28e0aab084e203181dece51ba06c5f8fc6d0ec4d1ba3f174220e07a906310844e1cc319e4581b05e0481998c3a066078d4708543d1b4591e44d9c61719c3592a5e00a6f840529be221c00b1a875a0209000001030001000000110000000101030001000000120000000201030001000000080000000301030001000000050000000601030001000000010000001101040001000000080000001601030001000000120000001701040001000000600100001c010300010000000100000000000000")
+    let caps = image.Caps.default()
+    let header = image.inspect(fixture, caps)?
+    assert header.format == .Tiff && header.w == 17u32 && header.h == 18u32
+    assert header.channels == 1 && !header.has_alpha
+    let frame = image.decode(fixture, caps)?
+    let w = 17u64
+    let h = 18u64
+    let x: u64 = 987654321u64
+    let i: u64 = 0u64
+    while i < w * h {
+        x = (x * 1664525u64 + 1013904223u64) & 0x7fff_ffffu64
+        let g = ((x >> 16u64) & 255u64).to_u8()
+        assert frame.pixels[i * 4u64] == g
+        assert frame.pixels[i * 4u64 + 1u64] == g
+        assert frame.pixels[i * 4u64 + 2u64] == g
+        assert frame.pixels[i * 4u64 + 3u64] == 255u8
+        i += 1u64
+    }
+}
+
+
+test "tiff enforces pixel caps before allocating and leaves out unchanged on failure" {
+    let source = tiff_rgba_image(10u32, 8u32, 13u64)
+    let data = image.tiff_encode(source, .Rgba, image.TiffEncodeOptions.default())?
+    let tight = image.Caps { max_pixels: 79u64 }
+    assert (try image.tiff_probe(data, tight)) is .Err(.PixelLimit { w: 10, h: 8 })
+    assert image.probe(data, tight) is .None
+    assert (try image.decode(data, tight)) is .Err(.PixelLimit { w: 10, h: 8 })
+    let source16 = tiff_image16(10u32, 8u32, .Gray)
+    let data16 = image.tiff_encode_16(source16, image.TiffEncodeOptions.default())?
+    assert (try image.tiff_decode_16(data16, tight)) is .Err(.PixelLimit { w: 10, h: 8 })
+    let caps = image.Caps.default()
+    let out: Vec<u8> = [1u8, 2, 3]
+    let broken = tiff_cut_tail(data)
+    assert (try image.decode_into(broken, caps, mut out)) is .Err(image.Error.Malformed)
+    assert out == [1u8, 2, 3]
+    let reused: Vec<u8> = []
+    let header = image.decode_into(data, caps, mut reused)?
+    assert header.format == .Tiff && reused.len() == 10u64 * 8u64 * 4u64
+    assert reused == source.pixels
+    let appended: Vec<u8> = [1u8, 2, 3]
+    let header2 = image.decode_into(data, caps, mut appended)?
+    assert header2.format == .Tiff && appended.len() == 3u64 + 10u64 * 8u64 * 4u64
+    assert appended[0] == 1u8 && appended[1] == 2u8 && appended[2] == 3u8
+    assert appended[3u64..appended.len()] == source.pixels.view_of()
+}

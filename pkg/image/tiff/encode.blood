@@ -1,0 +1,305 @@
+namespace image
+
+priv const TIFF_STRIP_TARGET: u64 = 8192
+
+priv fn tiff_push16(mut out: Vec<u8>, order: TiffByteOrder, value: u32) {
+    let v = value.to_u16()
+    match order {
+        .Little => out.push_u16_le(v),
+        .Big => out.push_u16_be(v),
+    }
+}
+
+priv fn tiff_push32(mut out: Vec<u8>, order: TiffByteOrder, value: u32) {
+    match order {
+        .Little => out.push_u32_le(value),
+        .Big => out.push_u32_be(value),
+    }
+}
+
+priv fn tiff_entry_short(mut out: Vec<u8>, order: TiffByteOrder, tag: u16, value: u16) {
+    tiff_push16(mut out, order, tag.to_u32())
+    tiff_push16(mut out, order, 3u32)
+    tiff_push32(mut out, order, 1u32)
+    tiff_push16(mut out, order, value.to_u32())
+    out.push(0u8)
+    out.push(0u8)
+}
+
+priv fn tiff_entry_short2(mut out: Vec<u8>, order: TiffByteOrder, tag: u16, a: u16, b: u16) {
+    tiff_push16(mut out, order, tag.to_u32())
+    tiff_push16(mut out, order, 3u32)
+    tiff_push32(mut out, order, 2u32)
+    tiff_push16(mut out, order, a.to_u32())
+    tiff_push16(mut out, order, b.to_u32())
+}
+
+priv fn tiff_entry_long(mut out: Vec<u8>, order: TiffByteOrder, tag: u16, value: u32) {
+    tiff_push16(mut out, order, tag.to_u32())
+    tiff_push16(mut out, order, 4u32)
+    tiff_push32(mut out, order, 1u32)
+    tiff_push32(mut out, order, value)
+}
+
+priv fn tiff_entry_offsets(mut out: Vec<u8>, order: TiffByteOrder, tag: u16, kind: u16, count: u32, offset: u32) {
+    tiff_push16(mut out, order, tag.to_u32())
+    tiff_push16(mut out, order, kind.to_u32())
+    tiff_push32(mut out, order, count)
+    tiff_push32(mut out, order, offset)
+}
+
+/// PackBits encoder: literal packets of 1..128 bytes and repeat packets of 2..128 bytes.
+priv fn tiff_packbits_encode(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(raw.len() + raw.len() / 64u64 + 8u64)
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let value = raw[i]
+        let run: u64 = 1u64
+        while run < 128u64 && i + run < n && raw[i + run] == value {
+            run += 1u64
+        }
+        if run >= 3u64 {
+            out.push((257u64 - run).to_u8())
+            out.push(value)
+            i += run
+        } else {
+            let start = i
+            let lit: u64 = 0u64
+            while lit < 128u64 && i < n {
+                if lit >= 1u64 && i + 2u64 < n && raw[i] == raw[i + 1u64] && raw[i] == raw[i + 2u64] {
+                    break
+                }
+                i += 1u64
+                lit += 1u64
+            }
+            out.push((lit - 1u64).to_u8())
+            let j: u64 = 0u64
+            while j < lit {
+                out.push(raw[start + j])
+                j += 1u64
+            }
+        }
+    }
+    out
+}
+
+priv fn tiff_compress_strip(raw: [u8], compression: TiffCompression) -> Vec<u8> {
+    match compression {
+        .Uncompressed => {
+            let out: Vec<u8> = Vec.with_capacity_u8(raw.len())
+            out.push_bytes(raw)
+            out
+        },
+        .PackBits => tiff_packbits_encode(raw),
+        .Deflate => std.compress.deflate.deflate_zlib(raw),
+    }
+}
+
+/// Writes a complete single-IFD TIFF from tightly packed file-order chunky sample bytes.
+priv fn tiff_encode_chunky(
+    w: u32,
+    h: u32,
+    bits: u8,
+    color: ColorType16,
+    chunky: Vec<u8>,
+    options: TiffEncodeOptions,
+) -> Vec<u8> {
+    let order = options.byte_order
+    let channels = color.channels().to_u64()
+    let sample_size = bits.to_u64() / 8u64
+    let planar = options.planar == .Planar
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let chunky_row = w64 * channels * sample_size
+    let rps: u64 = if chunky_row == 0u64 { 1u64 } else { TIFF_STRIP_TARGET / chunky_row }
+    if rps == 0u64 { rps = 1u64 }
+    if rps > h64 { rps = h64 }
+    let rows_per_strip = rps.to_u32()
+    let strips_per_plane = (h64 + rps - 1u64) / rps
+    let planes: u64 = if planar { channels } else { 1u64 }
+    let total_strips = strips_per_plane * planes
+    let blob: Vec<u8> = []
+    let rel: Vec<u64> = Vec.with_capacity<u64>(total_strips)
+    let lens: Vec<u32> = Vec.with_capacity<u32>(total_strips)
+    let chunky_view = chunky.view_of()
+    let s: u64 = 0u64
+    while s < total_strips {
+        let plane = if planar { s / strips_per_plane } else { 0u64 }
+        let in_plane = s % strips_per_plane
+        let y0 = in_plane * rps
+        let rows = std.num.min<u64>(rps, h64 - y0)
+        let row_samples = if planar { w64 } else { w64 * channels }
+        let row_bytes = row_samples * sample_size
+        let raw: Vec<u8> = Vec.with_capacity_u8(rows * row_bytes)
+        let ry: u64 = 0u64
+        while ry < rows {
+            let y = y0 + ry
+            let row_base = y * chunky_row
+            if !planar {
+                raw.push_bytes(chunky_view[row_base..row_base + chunky_row])
+            } else {
+                let x: u64 = 0u64
+                while x < w64 {
+                    let src = row_base + (x * channels + plane) * sample_size
+                    let b: u64 = 0u64
+                    while b < sample_size {
+                        raw.push(chunky_view[src + b])
+                        b += 1u64
+                    }
+                    x += 1u64
+                }
+            }
+            ry += 1u64
+        }
+        let compressed = tiff_compress_strip(raw.view_of(), options.compression)
+        rel.push(blob.len())
+        lens.push(compressed.len().to_u32())
+        blob.push_bytes(compressed.view_of())
+        s += 1u64
+    }
+    let photometric: u16 = match color {
+        .Gray | .GrayAlpha => 1u16,
+        .Rgb | .Rgba => 2u16,
+    }
+    let has_alpha = color.has_alpha()
+    let compression: u16 = match options.compression {
+        .Uncompressed => 1u16,
+        .PackBits => 32773u16,
+        .Deflate => 8u16,
+    }
+    let planar_code: u16 = if planar { 2u16 } else { 1u16 }
+    let entries: u64 = if has_alpha { 11u64 } else { 10u64 }
+    let ifd_bytes = 2u64 + entries * 12u64 + 4u64
+    let bps_bytes = if channels > 2u64 { channels * 2u64 } else { 0u64 }
+    let strip_array_bytes = if total_strips > 1u64 { total_strips * 4u64 * 2u64 } else { 0u64 }
+    let extra_bytes = bps_bytes + strip_array_bytes
+    let bps_offset = 8u64 + ifd_bytes
+    let offsets_offset = bps_offset + bps_bytes
+    let counts_offset = offsets_offset + (if total_strips > 1u64 { total_strips * 4u64 } else { 0u64 })
+    let pixel_start = 8u64 + ifd_bytes + extra_bytes
+    let out: Vec<u8> = Vec.with_capacity_u8(pixel_start + blob.len())
+    if order == .Little {
+        out.push('I')
+        out.push('I')
+    } else {
+        out.push('M')
+        out.push('M')
+    }
+    tiff_push16(mut out, order, 42u32)
+    tiff_push32(mut out, order, 8u32)
+    tiff_push16(mut out, order, entries.to_u32())
+    tiff_entry_long(mut out, order, 256u16, w)
+    tiff_entry_long(mut out, order, 257u16, h)
+    if channels == 1u64 {
+        tiff_entry_short(mut out, order, 258u16, bits.to_u16())
+    } else if channels == 2u64 {
+        tiff_entry_short2(mut out, order, 258u16, bits.to_u16(), bits.to_u16())
+    } else {
+        tiff_entry_offsets(mut out, order, 258u16, 3u16, channels.to_u32(), bps_offset.to_u32())
+    }
+    tiff_entry_short(mut out, order, 259u16, compression)
+    tiff_entry_short(mut out, order, 262u16, photometric)
+    if total_strips == 1u64 {
+        tiff_entry_long(mut out, order, 273u16, (pixel_start + rel[0]).to_u32())
+    } else {
+        tiff_entry_offsets(mut out, order, 273u16, 4u16, total_strips.to_u32(), offsets_offset.to_u32())
+    }
+    tiff_entry_short(mut out, order, 277u16, channels.to_u16())
+    tiff_entry_long(mut out, order, 278u16, rows_per_strip)
+    if total_strips == 1u64 {
+        tiff_entry_long(mut out, order, 279u16, lens[0])
+    } else {
+        tiff_entry_offsets(mut out, order, 279u16, 4u16, total_strips.to_u32(), counts_offset.to_u32())
+    }
+    tiff_entry_short(mut out, order, 284u16, planar_code)
+    if has_alpha {
+        tiff_entry_short(mut out, order, 338u16, 2u16)
+    }
+    tiff_push32(mut out, order, 0u32)
+    if channels > 2u64 {
+        let c: u64 = 0u64
+        while c < channels {
+            tiff_push16(mut out, order, bits.to_u32())
+            c += 1u64
+        }
+    }
+    if total_strips > 1u64 {
+        let i: u64 = 0u64
+        while i < total_strips {
+            tiff_push32(mut out, order, (pixel_start + rel[i]).to_u32())
+            i += 1u64
+        }
+        let j: u64 = 0u64
+        while j < total_strips {
+            tiff_push32(mut out, order, lens[j])
+            j += 1u64
+        }
+    }
+    out.push_bytes(blob.view_of())
+    out
+}
+
+/// Encodes RGBA8 pixels as 8-bit TIFF in the requested target layout.
+pub fn tiff_encode(source: view Image, color: ColorType16, options: TiffEncodeOptions) -> Vec<u8> fails { Error } {
+    let _ = source_bytes(source, MAX_RASTER_PIXELS)?
+    let channels = color.channels().to_u64()
+    let w64 = source.w.to_u64()
+    let h64 = source.h.to_u64()
+    let chunky: Vec<u8> = Vec.with_capacity_u8(w64 * h64 * channels)
+    let pixels = source.pixels.view_of()
+    let count = w64 * h64
+    let i: u64 = 0u64
+    while i < count {
+        let p = i * 4u64
+        let r = pixels[p]
+        let g = pixels[p + 1u64]
+        let b = pixels[p + 2u64]
+        let a = pixels[p + 3u64]
+        match color {
+            .Gray => chunky.push(r),
+            .GrayAlpha => {
+                chunky.push(r)
+                chunky.push(a)
+            },
+            .Rgb => {
+                chunky.push(r)
+                chunky.push(g)
+                chunky.push(b)
+            },
+            .Rgba => {
+                chunky.push(r)
+                chunky.push(g)
+                chunky.push(b)
+                chunky.push(a)
+            },
+        }
+        i += 1u64
+    }
+    tiff_encode_chunky(source.w, source.h, 8u8, color, chunky, options)
+}
+
+/// Encodes a 16-bit raster in its own color layout, preserving every sample bit.
+pub fn tiff_encode_16(source: view Image16, options: TiffEncodeOptions) -> Vec<u8> fails { Error } {
+    let total = source.validate(MAX_RASTER_PIXELS)?
+    let channels = source.color.channels().to_u64()
+    let w64 = source.width.to_u64()
+    let h64 = source.height.to_u64()
+    let chunky: Vec<u8> = Vec.with_capacity_u8(total * 2u64)
+    let samples = source.samples.view_of()
+    let count = w64 * h64
+    let i: u64 = 0u64
+    while i < count {
+        let c: u64 = 0u64
+        while c < channels {
+            let v = samples[i * channels + c]
+            match options.byte_order {
+                .Little => chunky.push_u16_le(v),
+                .Big => chunky.push_u16_be(v),
+            }
+            c += 1u64
+        }
+        i += 1u64
+    }
+    tiff_encode_chunky(source.width, source.height, 16u8, source.color, chunky, options)
+}

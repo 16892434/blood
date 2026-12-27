@@ -37,6 +37,8 @@ priv fn decode_raster_verified(bytes: [u8], header: Header, move raster: Raster,
         .Gif => gif_decode(bytes, header, caps)?,
         .Vp8(frame) => vp8_decode(bytes, header, frame, rendering)?,
         .Vp8L(frame) => webp_lossless(bytes, header, frame)?,
+        .Tiff => tiff_decode(bytes, caps)?,
+        .Tga => tga_decode(bytes, caps)?,
     }
 }
 
@@ -142,6 +144,14 @@ priv fn verify_source_raster(bytes: [u8], move source: Source, caps: Caps) -> (H
             let .Vp8L(probed_frame) = move probed.raster else { fail Error.Malformed }
             if probed.header != header || probed_frame != frame { fail Error.Malformed }
             Raster.Vp8L(frame)
+        },
+        .Tiff => {
+            if header.format != .Tiff || tiff_probe(bytes, caps)? != header { fail Error.Malformed }
+            Raster.Tiff
+        },
+        .Tga => {
+            if header.format != .Tga || tga_probe(bytes, caps)? != header { fail Error.Malformed }
+            Raster.Tga
         },
     }
     (header, move raster)

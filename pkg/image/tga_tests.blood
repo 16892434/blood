@@ -1,0 +1,396 @@
+namespace image.tests
+
+priv fn tga_push_u16(mut out: Vec<u8>, value: u32) {
+    out.push((value & 0xffu32).to_u8())
+    out.push(((value >> 8u32) & 0xffu32).to_u8())
+}
+
+priv fn tga_push_u32(mut out: Vec<u8>, value: u32) {
+    out.push((value & 0xffu32).to_u8())
+    out.push(((value >> 8u32) & 0xffu32).to_u8())
+    out.push(((value >> 16u32) & 0xffu32).to_u8())
+    out.push(((value >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn tga_write_u32(mut data: [u8], at: u64, value: u32) {
+    data[at] = (value & 0xffu32).to_u8()
+    data[at + 1u64] = ((value >> 8u32) & 0xffu32).to_u8()
+    data[at + 2u64] = ((value >> 16u32) & 0xffu32).to_u8()
+    data[at + 3u64] = ((value >> 24u32) & 0xffu32).to_u8()
+}
+
+priv fn tga_fixture(
+    cmap_type: u8,
+    image_type: u8,
+    cmap_first: u32,
+    cmap_len: u32,
+    cmap_bits: u8,
+    cmap_bytes: [u8],
+    id_bytes: [u8],
+    w: u32,
+    h: u32,
+    depth: u8,
+    descriptor: u8,
+    payload: [u8],
+) -> Vec<u8> {
+    let size = 18u64 + cmap_bytes.len() + id_bytes.len() + payload.len()
+    let out: Vec<u8> = Vec.with_capacity_u8(size)
+    out.push(id_bytes.len().to_u8())
+    out.push(cmap_type)
+    out.push(image_type)
+    tga_push_u16(mut out, cmap_first)
+    tga_push_u16(mut out, cmap_len)
+    out.push(cmap_bits)
+    tga_push_u16(mut out, 0u32)
+    tga_push_u16(mut out, 0u32)
+    tga_push_u16(mut out, w)
+    tga_push_u16(mut out, h)
+    out.push(depth)
+    out.push(descriptor)
+    out.push_bytes(cmap_bytes)
+    out.push_bytes(id_bytes)
+    out.push_bytes(payload)
+    out
+}
+
+priv fn tga_finish_v2(tga: [u8], attribute: Option<u8>) -> Vec<u8> {
+    let has_ext = attribute is .Some(_)
+    let ext_at = tga.len().to_u32()
+    let out: Vec<u8> = Vec.with_capacity_u8(tga.len() + 495u64 + 26u64)
+    out.push_bytes(tga)
+    if attribute is .Some(attr) {
+        for _ in 0..495u64 { out.push(0u8) }
+        let ext = tga.len()
+        out[ext] = 0xefu8
+        out[ext + 1u64] = 0x01u8
+        out[ext + 494u64] = attr
+    }
+    tga_push_u32(mut out, if has_ext { ext_at } else { 0u32 })
+    tga_push_u32(mut out, 0u32)
+    out.push_bytes(b"TRUEVISION-XFILE.\x00")
+    out
+}
+
+priv fn tga_probe_result(data: [u8], caps: image.Caps) -> Result<image.Header, image.Error> {
+    try { .Ok(image.tga_probe(data, caps)?) } catch { err => .Err(err) }
+}
+
+priv fn tga_decode_result(data: [u8], caps: image.Caps) -> Result<image.Image, image.Error> {
+    try { .Ok(image.tga_decode(data, caps)?) } catch { err => .Err(err) }
+}
+
+priv fn tga_inspect_result(data: [u8], caps: image.Caps) -> Result<image.Header, image.Error> {
+    try { .Ok(image.inspect(data, caps)?) } catch { err => .Err(err) }
+}
+
+priv fn tga_rgba_source(w: u32, h: u32, move pixels: Vec<u8>) -> image.Image {
+    image.Image { w, h, pixels: move pixels }
+}
+
+test "TGA uncompressed round-trips gray8 RGB24 and RGBA32 in both origins" {
+    let caps = image.Caps.default()
+    let gray_px: Vec<u8> = []
+    gray_px.push_bytes([10, 10, 10, 44, 20, 20, 20, 255, 30, 30, 30, 255, 40, 40, 40, 255])
+    let gray = tga_rgba_source(2, 2, move gray_px)
+    let gray_out = image.tga_encode(gray, image.TgaEncodeOptions { color: .Gray, rle: .Uncompressed, origin: .TopLeft })?
+    assert gray_out[2] == 3u8 && gray_out[16] == 8u8 && gray_out[17] == 0x20u8
+    assert std.bytes.eq(gray_out.view_of()[18u64..22u64], [10u8, 20, 30, 40])
+    let gray_img = image.decode(gray_out, caps)?
+    assert std.bytes.eq(gray_img.pixels, [
+        10, 10, 10, 255, 20, 20, 20, 255,
+        30, 30, 30, 255, 40, 40, 40, 255,
+    ])
+    let gray_bottom = image.tga_encode(gray, image.TgaEncodeOptions { color: .Gray, rle: .Uncompressed, origin: .BottomLeft })?
+    assert gray_bottom[17] == 0u8
+    assert std.bytes.eq(gray_bottom.view_of()[18u64..22u64], [30u8, 40, 10, 20])
+    let gray_bottom_img = image.tga_decode(gray_bottom, caps)?
+    assert std.bytes.eq(gray_bottom_img.pixels, gray_img.pixels)
+
+    let rgb_px: Vec<u8> = []
+    rgb_px.push_bytes([1, 2, 3, 7, 4, 5, 6, 9, 7, 8, 9, 11, 10, 11, 12, 13])
+    let rgb = tga_rgba_source(2, 2, move rgb_px)
+    let rgb_out = image.tga_encode(rgb, image.TgaEncodeOptions { color: .Rgb, rle: .Uncompressed, origin: .TopLeft })?
+    assert rgb_out[2] == 2u8 && rgb_out[16] == 24u8 && rgb_out[17] == 0x20u8
+    assert std.bytes.eq(rgb_out.view_of()[18u64..24u64], [3u8, 2, 1, 6, 5, 4])
+    let rgb_img = image.tga_decode(rgb_out, caps)?
+    assert std.bytes.eq(rgb_img.pixels, [
+        1, 2, 3, 255, 4, 5, 6, 255,
+        7, 8, 9, 255, 10, 11, 12, 255,
+    ])
+
+    let rgba_px: Vec<u8> = []
+    rgba_px.push_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+    let rgba = tga_rgba_source(2, 2, move rgba_px)
+    let rgba_out = image.tga_encode(rgba, image.TgaEncodeOptions { color: .Rgba, rle: .Uncompressed, origin: .BottomLeft })?
+    assert rgba_out[2] == 2u8 && rgba_out[16] == 32u8 && rgba_out[17] == 8u8
+    assert std.bytes.eq(rgba_out.view_of()[18u64..26u64], [11u8, 10, 9, 12, 15, 14, 13, 16])
+    let rgba_img = image.decode(rgba_out, caps)?
+    assert std.bytes.eq(rgba_img.pixels, [
+        1, 2, 3, 4, 5, 6, 7, 8,
+        9, 10, 11, 12, 13, 14, 15, 16,
+    ])
+}
+
+test "TGA RLE round-trips gray8 RGB24 and RGBA32 with run and literal packets" {
+    let caps = image.Caps.default()
+    let gray_px: Vec<u8> = []
+    for _ in 0..140u64 { gray_px.push_bytes([77, 77, 77, 255]) }
+    gray_px.push_bytes([9, 9, 9, 255, 33, 33, 33, 255])
+    let gray = tga_rgba_source(142, 1, move gray_px)
+    let gray_out = image.tga_encode(gray, image.TgaEncodeOptions { color: .Gray, rle: .Rle, origin: .TopLeft })?
+    assert gray_out[2] == 11u8 && gray_out[16] == 8u8 && gray_out[17] == 0x20u8
+    assert gray_out[18] == 0xffu8 && gray_out[19] == 77u8
+    assert gray_out.len() < 40u64
+    let gray_img = image.tga_decode(gray_out, caps)?
+    assert gray_img.w == 142u32 && gray_img.h == 1u32
+    assert std.bytes.eq(gray_img.pixels.view_of()[0..4], [77u8, 77, 77, 255])
+    assert std.bytes.eq(gray_img.pixels.view_of()[560..568], [9u8, 9, 9, 255, 33, 33, 33, 255])
+
+    let rgb_px: Vec<u8> = []
+    rgb_px.push_bytes([1, 2, 3, 255, 1, 2, 3, 255, 10, 20, 30, 255, 40, 50, 60, 255, 40, 50, 60, 255])
+    let rgb = tga_rgba_source(5, 1, move rgb_px)
+    let rgb_out = image.tga_encode(rgb, image.TgaEncodeOptions { color: .Rgb, rle: .Rle, origin: .BottomLeft })?
+    assert rgb_out[2] == 10u8 && rgb_out[16] == 24u8 && rgb_out[17] == 0u8
+    let rgb_img = image.decode(rgb_out, caps)?
+    assert std.bytes.eq(rgb_img.pixels, [
+        1, 2, 3, 255, 1, 2, 3, 255, 10, 20, 30, 255, 40, 50, 60, 255, 40, 50, 60, 255,
+    ])
+
+    let rgba_px: Vec<u8> = []
+    rgba_px.push_bytes([5, 6, 7, 8, 5, 6, 7, 8, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+    let rgba = tga_rgba_source(5, 1, move rgba_px)
+    let rgba_out = image.tga_encode(rgba, image.TgaEncodeOptions { color: .Rgba, rle: .Rle, origin: .TopLeft })?
+    assert rgba_out[2] == 10u8 && rgba_out[16] == 32u8 && rgba_out[17] == 0x28u8
+    let rgba_img = image.tga_decode(rgba_out, caps)?
+    assert std.bytes.eq(rgba_img.pixels, [
+        5, 6, 7, 8, 5, 6, 7, 8, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+    ])
+}
+
+test "TGA decodes 15-bit and 16-bit RGB555 with one-bit alpha" {
+    let caps = image.Caps.default()
+    let p15 = tga_fixture(0, 2, 0, 0, 0, [], [], 4, 1, 15, 0x20, [
+        0x00, 0x7c,
+        0xe0, 0x03,
+        0x1f, 0x00,
+        0xff, 0x7f,
+    ])
+    let h15 = image.tga_probe(p15, caps)?
+    assert h15 == image.Header { format: .Tga, w: 4, h: 1, channels: 3, has_alpha: false }
+    let img15 = image.decode(p15, caps)?
+    assert std.bytes.eq(img15.pixels, [
+        255, 0, 0, 255,
+        0, 255, 0, 255,
+        0, 0, 255, 255,
+        255, 255, 255, 255,
+    ])
+
+    let p16 = tga_fixture(0, 2, 0, 0, 0, [], [], 2, 1, 16, 0x21, [
+        0x00, 0xfc,
+        0x00, 0x7c,
+    ])
+    let h16 = image.tga_probe(p16, caps)?
+    assert h16 == image.Header { format: .Tga, w: 2, h: 1, channels: 4, has_alpha: true }
+    let img16 = image.tga_decode(p16, caps)?
+    assert std.bytes.eq(img16.pixels, [255, 0, 0, 255, 255, 0, 0, 0])
+}
+
+test "TGA decodes 16-bit grayscale with and without alpha" {
+    let caps = image.Caps.default()
+    let opaque = tga_fixture(0, 3, 0, 0, 0, [], [], 2, 1, 16, 0x20, [10, 250, 200, 123])
+    let ho = image.tga_probe(opaque, caps)?
+    assert ho == image.Header { format: .Tga, w: 2, h: 1, channels: 1, has_alpha: false }
+    assert std.bytes.eq(image.decode(opaque, caps)?.pixels, [10, 10, 10, 255, 200, 200, 200, 255])
+    let alpha = tga_fixture(0, 3, 0, 0, 0, [], [], 2, 1, 16, 0x28, [10, 128, 200, 0])
+    let ha = image.tga_probe(alpha, caps)?
+    assert ha == image.Header { format: .Tga, w: 2, h: 1, channels: 2, has_alpha: true }
+    assert std.bytes.eq(image.decode(alpha, caps)?.pixels, [10, 10, 10, 128, 200, 200, 200, 0])
+}
+
+test "TGA decodes color-mapped types 1 and 9 with first entry offset and palette depths" {
+    let caps = image.Caps.default()
+    let palette24: [u8; 6] = [0, 0, 255, 0, 255, 0]
+    let indexed = tga_fixture(1, 1, 1, 2, 24, palette24, [], 2, 1, 8, 0x20, [1, 2])
+    let hi = image.tga_probe(indexed, caps)?
+    assert hi == image.Header { format: .Tga, w: 2, h: 1, channels: 1, has_alpha: false }
+    assert std.bytes.eq(image.decode(indexed, caps)?.pixels, [255, 0, 0, 255, 0, 255, 0, 255])
+
+    let palette8: [u8; 9] = [0, 0, 255, 0, 255, 0, 255, 0, 0]
+    let rle_mapped = tga_fixture(1, 9, 0, 3, 24, palette8, [], 4, 1, 8, 0x20, [
+        0x01, 0, 1,
+        0x81, 2,
+    ])
+    let hr = image.tga_probe(rle_mapped, caps)?
+    assert hr == image.Header { format: .Tga, w: 4, h: 1, channels: 1, has_alpha: false }
+    assert std.bytes.eq(image.tga_decode(rle_mapped, caps)?.pixels, [
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 0, 0, 255, 255,
+    ])
+
+    let palette32: [u8; 4] = [0, 0, 255, 128]
+    let alpha_mapped = tga_fixture(1, 1, 0, 1, 32, palette32, [], 1, 1, 8, 0x28, [0])
+    let ha = image.tga_probe(alpha_mapped, caps)?
+    assert ha == image.Header { format: .Tga, w: 1, h: 1, channels: 1, has_alpha: true }
+    assert std.bytes.eq(image.tga_decode(alpha_mapped, caps)?.pixels, [255, 0, 0, 128])
+
+    let palette16: [u8; 4] = [0x00, 0xfc, 0x00, 0x7c]
+    let mapped15 = tga_fixture(1, 1, 0, 2, 16, palette16, [], 2, 1, 8, 0x21, [0, 1])
+    let hm = image.tga_probe(mapped15, caps)?
+    assert hm == image.Header { format: .Tga, w: 2, h: 1, channels: 1, has_alpha: true }
+    assert std.bytes.eq(image.decode(mapped15, caps)?.pixels, [255, 0, 0, 255, 255, 0, 0, 0])
+}
+
+test "TGA decodes all four origin orientations" {
+    let caps = image.Caps.default()
+    let expected: [u8; 16] = [
+        1, 2, 3, 255, 4, 5, 6, 255,
+        7, 8, 9, 255, 10, 11, 12, 255,
+    ]
+    // Top-left: A B / C D, Bottom-left: C D / A B, Top-right: B A / D C, Bottom-right: D C / B A.
+    let bl = tga_fixture(0, 2, 0, 0, 0, [], [], 2, 2, 24, 0x00, [
+        9, 8, 7, 12, 11, 10, 3, 2, 1, 6, 5, 4,
+    ])
+    assert std.bytes.eq(image.decode(bl, caps)?.pixels, expected)
+    let tl = tga_fixture(0, 2, 0, 0, 0, [], [], 2, 2, 24, 0x20, [
+        3, 2, 1, 6, 5, 4, 9, 8, 7, 12, 11, 10,
+    ])
+    assert std.bytes.eq(image.decode(tl, caps)?.pixels, expected)
+    let br = tga_fixture(0, 2, 0, 0, 0, [], [], 2, 2, 24, 0x10, [
+        12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1,
+    ])
+    assert std.bytes.eq(image.decode(br, caps)?.pixels, expected)
+    let tr = tga_fixture(0, 2, 0, 0, 0, [], [], 2, 2, 24, 0x30, [
+        6, 5, 4, 3, 2, 1, 12, 11, 10, 9, 8, 7,
+    ])
+    assert std.bytes.eq(image.decode(tr, caps)?.pixels, expected)
+}
+
+test "TGA skips image ID fields before pixel data" {
+    let caps = image.Caps.default()
+    let raw = tga_fixture(0, 2, 0, 0, 0, [], [0xde, 0xad, 0xbe, 0xef], 2, 1, 24, 0x20, [
+        9, 8, 7, 6, 5, 4,
+    ])
+    let header = image.tga_probe(raw, caps)?
+    assert header == image.Header { format: .Tga, w: 2, h: 1, channels: 3, has_alpha: false }
+    assert std.bytes.eq(image.decode(raw, caps)?.pixels, [7, 8, 9, 255, 4, 5, 6, 255])
+
+    let rle = tga_fixture(0, 10, 0, 0, 0, [], [1, 2, 3, 4, 5, 6, 7], 2, 1, 24, 0x30, [
+        0x81, 30, 20, 10,
+    ])
+    assert std.bytes.eq(image.tga_decode(rle, caps)?.pixels, [10, 20, 30, 255, 10, 20, 30, 255])
+}
+
+test "TGA 2.0 footer and extension alpha attributes affect probing and decode" {
+    let caps = image.Caps.default()
+    let base = tga_fixture(0, 2, 0, 0, 0, [], [], 1, 1, 32, 0x08, [25, 50, 100, 200])
+    let footered = tga_finish_v2(base, .Some(4))
+    let hf = image.tga_probe(footered, caps)?
+    assert hf == image.Header { format: .Tga, w: 1, h: 1, channels: 4, has_alpha: true }
+    assert std.bytes.eq(image.decode(footered, caps)?.pixels, [128, 64, 32, 200])
+
+    let no_ext = tga_finish_v2(base, .None)
+    let he = image.tga_probe(no_ext, caps)?
+    assert he == image.Header { format: .Tga, w: 1, h: 1, channels: 4, has_alpha: true }
+    assert std.bytes.eq(image.decode(no_ext, caps)?.pixels, [100, 50, 25, 200])
+
+    let opaque_attr = tga_finish_v2(base, .Some(0))
+    let ho = image.tga_probe(opaque_attr, caps)?
+    assert ho == image.Header { format: .Tga, w: 1, h: 1, channels: 3, has_alpha: false }
+    assert std.bytes.eq(image.decode(opaque_attr, caps)?.pixels, [100, 50, 25, 255])
+
+    let no_desc_alpha = tga_fixture(0, 2, 0, 0, 0, [], [], 1, 1, 32, 0x20, [25, 50, 100, 200])
+    let useful_attr = tga_finish_v2(no_desc_alpha, .Some(3))
+    let hu = image.tga_probe(useful_attr, caps)?
+    assert hu == image.Header { format: .Tga, w: 1, h: 1, channels: 4, has_alpha: true }
+    assert std.bytes.eq(image.decode(useful_attr, caps)?.pixels, [100, 50, 25, 200])
+
+    let footer_only = tga_finish_v2(tga_fixture(0, 2, 0, 0, 0, [], [], 1, 1, 24, 0x20, [1, 2, 3]), .None)
+    let hg = image.tga_probe(footer_only, caps)?
+    assert hg == image.Header { format: .Tga, w: 1, h: 1, channels: 3, has_alpha: false }
+    assert std.bytes.eq(image.decode(footer_only, caps)?.pixels, [3, 2, 1, 255])
+}
+
+test "TGA rejects truncated malformed and over-budget inputs" {
+    let caps = image.Caps.default()
+    let valid = tga_fixture(0, 2, 0, 0, 0, [], [], 2, 2, 24, 0x20, [
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+    ])
+    assert tga_probe_result(valid.view_of()[0..valid.len() - 1u64], caps) is .Err(.Malformed)
+    assert tga_decode_result(valid.view_of()[0..valid.len() - 1u64], caps) is .Err(.Malformed)
+
+    let short: Vec<u8> = Vec.filled(17u64, 0u8)
+    assert tga_probe_result(short, caps) is .Err(.Malformed)
+    let garbage: Vec<u8> = Vec.filled(18u64, 0u8)
+    assert tga_probe_result(garbage, caps) is .Err(.Malformed)
+    assert tga_inspect_result(garbage, caps) is .Err(.Unsupported)
+    let noise: Vec<u8> = Vec.filled(18u64, 0x41u8)
+    assert tga_inspect_result(noise, caps) is .Err(.Unsupported)
+
+    let bad_type = tga_fixture(0, 4, 0, 0, 0, [], [], 1, 1, 8, 0x20, [1])
+    assert tga_probe_result(bad_type, caps) is .Err(.Unsupported)
+    let bad_depth = tga_fixture(0, 2, 0, 0, 0, [], [], 1, 1, 8, 0x20, [1])
+    assert tga_probe_result(bad_depth, caps) is .Err(.Unsupported)
+    let no_map = tga_fixture(0, 1, 0, 1, 24, [0, 0, 0], [], 1, 1, 8, 0x20, [0])
+    assert tga_probe_result(no_map, caps) is .Err(.Malformed)
+    let bad_index = tga_fixture(1, 1, 0, 1, 24, [0, 0, 255], [], 1, 1, 8, 0x20, [1])
+    assert tga_decode_result(bad_index, caps) is .Err(.Malformed)
+
+    let bad_desc = tga_fixture(0, 2, 0, 0, 0, [], [], 1, 1, 24, 0x60, [1, 2, 3])
+    assert tga_probe_result(bad_desc, caps) is .Err(.Malformed)
+    let bad_attr = tga_fixture(0, 2, 0, 0, 0, [], [], 1, 1, 32, 0x29, [1, 2, 3, 4])
+    assert tga_probe_result(bad_attr, caps) is .Err(.Malformed)
+    let bad_id = valid.clone()
+    bad_id[0] = 200u8
+    assert tga_probe_result(bad_id, caps) is .Err(.Malformed)
+
+    let short_rle = tga_fixture(0, 10, 0, 0, 0, [], [], 2, 1, 24, 0x20, [0x01, 1, 2, 3])
+    assert tga_probe_result(short_rle, caps) is .Err(.Malformed)
+    assert tga_decode_result(short_rle, caps) is .Err(.Malformed)
+    let overrun_rle = tga_fixture(0, 10, 0, 0, 0, [], [], 1, 1, 24, 0x20, [0x81, 1, 2, 3])
+    assert tga_decode_result(overrun_rle, caps) is .Err(.Malformed)
+
+    let bad_footer = tga_finish_v2(valid, .Some(3))
+    let footer_at = bad_footer.len() - 26u64
+    tga_write_u32(mut bad_footer, footer_at, 0xffff_ffffu32)
+    assert tga_probe_result(bad_footer, caps) is .Err(.Malformed)
+
+    let small_caps = image.Caps { max_pixels: 3 }
+    let four = tga_fixture(0, 2, 0, 0, 0, [], [], 2, 2, 24, 0x20, [
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+    ])
+    assert tga_probe_result(four, small_caps) is .Err(.PixelLimit { w: 2, h: 2 })
+    assert tga_decode_result(four, small_caps) is .Err(.PixelLimit { w: 2, h: 2 })
+}
+
+test "TGA encode validates source frames and defaults" {
+    assert image.TgaEncodeOptions.default() == image.TgaEncodeOptions {
+        color: .Rgba,
+        rle: .Uncompressed,
+        origin: .BottomLeft,
+    }
+    let empty: Vec<u8> = []
+    let zero: Result<Vec<u8>, image.Error> = try {
+        .Ok(image.tga_encode(image.Image { w: 0, h: 1, pixels: move empty }, image.TgaEncodeOptions.default())?)
+    } catch { err => .Err(err) }
+    assert zero is .Err(.Unsupported)
+    let short: Result<Vec<u8>, image.Error> = try {
+        .Ok(image.tga_encode(image.Image { w: 2, h: 2, pixels: [1, 2, 3, 4] }, image.TgaEncodeOptions.default())?)
+    } catch { err => .Err(err) }
+    assert short is .Err(.Malformed)
+    let wide: Result<Vec<u8>, image.Error> = try {
+        .Ok(image.tga_encode(image.Image { w: 65_536, h: 1, pixels: [] }, image.TgaEncodeOptions.default())?)
+    } catch { err => .Err(err) }
+    assert wide is .Err(.PixelLimit { w: 65_536, h: 1 })
+}
+
+test "TGA decode_source verifies probe consistency and source reuse" {
+    let caps = image.Caps.default()
+    let data = tga_fixture(0, 2, 0, 0, 0, [], [], 2, 2, 24, 0x10, [
+        12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1,
+    ])
+    let source = image.image_source(data, caps)?
+    let img = image.decode_source(data, move source, caps, .Fancy)?
+    assert std.bytes.eq(img.pixels, [
+        1, 2, 3, 255, 4, 5, 6, 255,
+        7, 8, 9, 255, 10, 11, 12, 255,
+    ])
+}

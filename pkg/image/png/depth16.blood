@@ -1,0 +1,331 @@
+namespace image
+
+/// Decodes a 16-bit grayscale, gray-alpha, RGB or RGBA PNG into native-endian samples.
+/// A tRNS chunk promotes grayscale to gray-alpha and RGB to RGBA.
+pub fn png_decode_16(data: [u8], caps: Caps) -> Image16 fails { Error } {
+    let source = image_source(data, caps)?
+    let .Png(frame) = source.raster else { fail Error.Unsupported }
+    let header = source.header
+    if frame.depth != 16u8 { fail Error.Unsupported }
+    let color = frame.color
+    if color != 0u8 && color != 2u8 && color != 4u8 && color != 6u8 { fail Error.Unsupported }
+    let channels: u32 = match color {
+        0u8 => 1u32,
+        2u8 => 3u32,
+        4u8 => 2u32,
+        _ => 4u32,
+    }
+    let out_color: ColorType16 = match color {
+        0u8 => .Gray,
+        2u8 => .Rgb,
+        4u8 => .GrayAlpha,
+        _ => .Rgba,
+    }
+    let key_len: u8 = 0u8
+    let key0: u16 = 0u16
+    let key1: u16 = 0u16
+    let key2: u16 = 0u16
+    if frame.transparency is .Some(key) {
+        if !png_chunk_in_bounds(key, data) { fail Error.Malformed }
+        if !data[key.payload - 4..key.payload].eq(b"tRNS") { fail Error.Malformed }
+        if color == 0u8 {
+            key_len = 1u8
+            key0 = be16(data, key.payload).to_u16()
+            out_color = .GrayAlpha
+        } else if color == 2u8 {
+            key_len = 3u8
+            key0 = be16(data, key.payload).to_u16()
+            key1 = be16(data, key.payload + 2u64).to_u16()
+            key2 = be16(data, key.payload + 4u64).to_u16()
+            out_color = .Rgba
+        } else {
+            fail Error.Malformed
+        }
+    }
+    let out_channels = out_color.channels().to_u32()
+    let total = pixel_samples16(header.w, header.h, out_color, caps.max_pixels)?
+    let expected = png_raw_size(header.w, header.h, channels, 16u32, frame.interlace)?
+    if expected > 268_435_456u64 { fail Error.PixelLimit { w: header.w, h: header.h } }
+
+    let first = frame.idat
+    if frame.chunks >= caps.max_chunks || first.len > PNG_MAX_IDAT_BYTES || !png_chunk_in_bounds(first, data) {
+        fail Error.Malformed
+    }
+    if !data[first.payload - 4..first.payload].eq(b"IDAT") { fail Error.Malformed }
+    let chunks = frame.chunks + 1
+    {
+        let fend = first.payload + first.len
+        if be32(data, fend) != std.hash.crc32(data[first.payload - 4..fend]) {
+            fail Error.Malformed
+        }
+    }
+    let idat = data[first.payload..first.payload + first.len]
+    let idat_spill: Vec<u8> = []
+    let spilled = false
+    let at = first.payload + first.len + 4
+    let ended_idat = false
+    while true {
+        chunks += 1
+        if chunks > caps.max_chunks { fail Error.Malformed }
+        let chunk = png_chunk(data, at)?
+        let name = data[at + 4..chunk.payload]
+        let critical = name[0] & 0x20 == 0
+        if critical {
+            let cend = chunk.payload + chunk.len
+            if be32(data, cend) != std.hash.crc32(data[chunk.payload - 4..cend]) {
+                fail Error.Malformed
+            }
+        }
+        let end = chunk.payload + chunk.len
+        at = end + 4
+        if name.eq(b"IDAT") {
+            if ended_idat { fail Error.Malformed }
+            let prior = if !spilled { first.len } else { idat_spill.len() }
+            if chunk.len > PNG_MAX_IDAT_BYTES - prior { fail Error.Malformed }
+            if !spilled {
+                let max_extra = if caps.max_chunks > chunks { caps.max_chunks - chunks } else { 0 }
+                let want = png_sum_idat_len(data, at, prior + chunk.len, PNG_MAX_IDAT_BYTES, max_extra)
+                idat_spill.reserve_u8(want)
+                idat_spill.push_bytes(idat)
+                spilled = true
+            }
+            idat_spill.push_bytes(data[chunk.payload..end])
+        } else if name.eq(b"IEND") {
+            if chunk.len != 0 || at != data.len() { fail Error.Malformed }
+            break
+        } else {
+            ended_idat = true
+            if name.eq(b"PLTE") || name.eq(b"tRNS") || name.eq(b"IHDR") { fail Error.Malformed }
+            if critical { fail Error.Unsupported }
+        }
+    }
+    let zbytes: [u8] = if spilled { idat_spill.view_of() } else { idat }
+    let inflated = png.inflate_rows(zbytes, expected, caps.max_chunks)?
+    let samples: Vec<u16> = Vec.filled(total, 0u16)
+    {
+        let raw_len = inflated.len()
+        let raw_slice = inflated.view_of_mut()
+        let out = samples.view_of_mut()
+        let raw_at: u64 = 0
+        if frame.interlace == 0u8 {
+            png16_decode_pass(mut raw_slice, mut raw_at, 0u32, 0u32, 1u32, 1u32,
+                header.w, header.h, header.w, color, out_channels, key_len, key0, key1, key2, mut out)?
+        } else {
+            for base in ADAM7 {
+                let (w, h) = pass_size(header.w, header.h, base.x0, base.y0, base.dx, base.dy)
+                png16_decode_pass(mut raw_slice, mut raw_at, base.x0, base.y0, base.dx, base.dy,
+                    w, h, header.w, color, out_channels, key_len, key0, key1, key2, mut out)?
+            }
+        }
+        if raw_at != raw_len { fail Error.Malformed }
+    }
+    Image16 { width: header.w, height: header.h, color: out_color, samples: move samples }
+}
+
+priv fn png16_decode_pass(
+    mut raw: [u8],
+    mut at: u64,
+    x0: u32,
+    y0: u32,
+    dx: u32,
+    dy: u32,
+    pass_w: u32,
+    pass_h: u32,
+    image_width: u32,
+    color: u8,
+    out_channels: u32,
+    key_len: u8,
+    key0: u16,
+    key1: u16,
+    key2: u16,
+    mut out: [u16],
+) fails { Error } {
+    if pass_w == 0 || pass_h == 0 { return }
+    let in_channels: u32 = match color {
+        0u8 => 1u32,
+        2u8 => 3u32,
+        4u8 => 2u32,
+        _ => 4u32,
+    }
+    let bpp = in_channels.to_u64() * 2u64
+    let row_bytes = pass_w.to_u64() * bpp
+    let stride = row_bytes + 1u64
+    let h64 = pass_h.to_u64()
+    let row_at = at
+    let y: u64 = 0u64
+    while y < h64 {
+        if row_at + stride > raw.len() { fail Error.Malformed }
+        let src = row_at + 1u64
+        png_unfilter_row(mut raw, raw[row_at], src, src,
+            if y > 0u64 { src - stride } else { 0u64 }, row_bytes, bpp, y > 0u64)?
+        let row: [u8] = raw[src..src + row_bytes]
+        let oy = y0 + y.to_u32() * dy
+        let start_px = oy.to_u64() * image_width.to_u64() + x0.to_u64()
+        let out_at = start_px * out_channels.to_u64()
+        let step = dx.to_u64() * out_channels.to_u64()
+        match color {
+            0u8 => {
+                for x in 0..pass_w.to_u64() {
+                    let g = be16(row, x * bpp).to_u16()
+                    out[out_at] = g
+                    if key_len == 1u8 {
+                        out[out_at + 1u64] = if g == key0 { 0u16 } else { 0xffffu16 }
+                    }
+                    out_at += step
+                }
+            },
+            2u8 => {
+                for x in 0..pass_w.to_u64() {
+                    let rb = x * bpp
+                    let r = be16(row, rb).to_u16()
+                    let g = be16(row, rb + 2u64).to_u16()
+                    let b = be16(row, rb + 4u64).to_u16()
+                    out[out_at] = r
+                    out[out_at + 1u64] = g
+                    out[out_at + 2u64] = b
+                    if key_len == 3u8 {
+                        let hidden = r == key0 && g == key1 && b == key2
+                        out[out_at + 3u64] = if hidden { 0u16 } else { 0xffffu16 }
+                    }
+                    out_at += step
+                }
+            },
+            4u8 => {
+                for x in 0..pass_w.to_u64() {
+                    let rb = x * bpp
+                    out[out_at] = be16(row, rb).to_u16()
+                    out[out_at + 1u64] = be16(row, rb + 2u64).to_u16()
+                    out_at += step
+                }
+            },
+            _ => {
+                for x in 0..pass_w.to_u64() {
+                    let rb = x * bpp
+                    out[out_at] = be16(row, rb).to_u16()
+                    out[out_at + 1u64] = be16(row, rb + 2u64).to_u16()
+                    out[out_at + 2u64] = be16(row, rb + 4u64).to_u16()
+                    out[out_at + 3u64] = be16(row, rb + 6u64).to_u16()
+                    out_at += step
+                }
+            },
+        }
+        row_at += stride
+        y += 1u64
+    }
+    at = row_at
+}
+
+/// Encodes a 16-bit gray, gray-alpha, RGB or RGBA raster as a non-interlaced PNG.
+pub fn png_encode_16(source: view Image16) -> Vec<u8> fails { Error } {
+    let _total = source.validate(MAX_RASTER_PIXELS)?
+    let w = source.width
+    let h = source.height
+    let color = source.color
+    let color_type: u8 = match color {
+        .Gray => 0u8,
+        .GrayAlpha => 4u8,
+        .Rgb => 2u8,
+        .Rgba => 6u8,
+    }
+    let channels = color.channels().to_u64()
+    let row_bytes = w.to_u64() * channels * 2u64
+    let stride = row_bytes + 1u64
+    let raw_size = stride * h.to_u64()
+    if raw_size > 268_435_456u64 { fail Error.PixelLimit { w, h } }
+    let raw: Vec<u8> = Vec.filled(raw_size, 0u8)
+    let cur: Vec<u8> = Vec.filled(row_bytes, 0u8)
+    let prev: Vec<u8> = Vec.filled(row_bytes, 0u8)
+    let cand: Vec<u8> = Vec.filled(row_bytes, 0u8)
+    let best_row: Vec<u8> = Vec.filled(row_bytes, 0u8)
+    let bpp = channels * 2u64
+    {
+        let samples = source.samples.view_of()
+        let cur_s = cur.view_of_mut()
+        let prev_s = prev.view_of_mut()
+        let cand_s = cand.view_of_mut()
+        let best_s = best_row.view_of_mut()
+        let raw_s = raw.view_of_mut()
+        let row_samples = w.to_u64() * channels
+        for y in 0..h.to_u64() {
+            let s0 = y * row_samples
+            for i in 0..row_samples {
+                let v = samples[s0 + i]
+                cur_s[i * 2u64] = (v >> 8).to_u8()
+                cur_s[i * 2u64 + 1u64] = (v & 0xffu16).to_u8()
+            }
+            let best_filter: u8 = 0u8
+            let best_score: u64 = std.u64.MAX
+            for f in 0..5u64 {
+                let score = png16_filter_row(f.to_u8(), cur_s, prev_s, bpp, mut cand_s)
+                if f == 0u64 || score < best_score {
+                    best_score = score
+                    best_filter = f.to_u8()
+                    let _ = std.slice.copy_bytes(mut best_s[0..row_bytes], cand_s)
+                }
+            }
+            let base = y * stride
+            raw_s[base] = best_filter
+            let _ = std.slice.copy_bytes(mut raw_s[base + 1u64..base + 1u64 + row_bytes], best_s)
+            let _ = std.slice.copy_bytes(mut prev_s[0..row_bytes], cur_s)
+        }
+    }
+    let compressed = png.compress_rows(move raw)
+    let out: Vec<u8> = Vec.with_capacity_u8(compressed.len() + 57u64)
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let ihdr = [0u8; 13]
+    std.bytes.store_u32_le_slice(mut ihdr, 0u64, w.swap_bytes())
+    std.bytes.store_u32_le_slice(mut ihdr, 4u64, h.swap_bytes())
+    ihdr[8] = 16u8
+    ihdr[9] = color_type
+    png16_push_chunk(mut out, b"IHDR", ihdr)
+    png16_push_chunk(mut out, b"IDAT", compressed)
+    png16_push_chunk(mut out, b"IEND", [])
+    out
+}
+
+priv fn png16_push_u32(mut out: Vec<u8>, value: u64) {
+    out.push((value >> 24).to_u8())
+    out.push((value >> 16).to_u8())
+    out.push((value >> 8).to_u8())
+    out.push(value.to_u8())
+}
+
+priv fn png16_push_chunk(mut out: Vec<u8>, name: [u8; 4], data: [u8]) {
+    png16_push_u32(mut out, data.len())
+    let start = out.len()
+    out.push_bytes(name)
+    out.push_bytes(data)
+    let crc = std.hash.crc32(out.view_of()[start..out.len()])
+    png16_push_u32(mut out, crc.to_u64())
+}
+
+priv fn png16_paeth(a: i32, b: i32, c: i32) -> i32 {
+    let p = a + b - c
+    let pa = if p > a { p - a } else { a - p }
+    let pb = if p > b { p - b } else { b - p }
+    let pc = if p > c { p - c } else { c - p }
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+priv fn png16_filter_row(filter: u8, cur: [u8], above: [u8], bpp: u64, mut dst: [u8]) -> u64 {
+    let n = cur.len()
+    let score: u64 = 0u64
+    for i in 0..n {
+        let x = cur[i].to_i32()
+        let left = if i >= bpp { cur[i - bpp].to_i32() } else { 0i32 }
+        let up = above[i].to_i32()
+        let diag = if i >= bpp { above[i - bpp].to_i32() } else { 0i32 }
+        let pred = match filter {
+            0u8 => 0i32,
+            1u8 => left,
+            2u8 => up,
+            3u8 => (left + up) >> 1,
+            _ => png16_paeth(left, up, diag),
+        }
+        let residual = (x - pred + 256) & 255
+        dst[i] = residual.to_u8()
+        let magnitude = if residual >= 128 { 256 - residual } else { residual }
+        score += magnitude.to_u64()
+    }
+    score
+}
