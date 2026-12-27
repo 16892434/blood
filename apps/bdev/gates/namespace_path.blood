@@ -17,6 +17,7 @@ priv const NAMESPACE_PATH_RATCHET_RULE: str = "namespace-path"
 priv const NAMESPACE_PATH_MULTI_NS_RULE: str = "namespace-path/multi-ns"
 priv const NAMESPACE_PATH_MIXED_DIR_RULE: str = "namespace-path/mixed-dir"
 priv const NAMESPACE_PATH_ROOT_LABEL: str = "<root>"
+priv const NAMESPACE_PATH_SUMMARY_LIMIT: u64 = 8u64
 
 /// One distinct lexical top-level namespace active in a production `.blood` file.
 @derive(std.Eq)
@@ -274,15 +275,24 @@ priv fn namespace_path_scan_file(path: str, source: str) -> Result<Vec<Namespace
                 continue
             }
             if c == '}' {
-                if bdepth > 0u64 { bdepth -= 1u64 }
+                if bdepth == 0u64 { return .Err("${path}: unbalanced delimiter") }
+                bdepth -= 1u64
                 after_dot = false
                 stmt_start = bdepth == 0u64 && pdepth == 0u64 && sdepth == 0u64
                 i += 1u64
                 continue
             }
-            if c == ')' || c == ']' {
-                if c == ')' && pdepth > 0u64 { pdepth -= 1u64 }
-                if c == ']' && sdepth > 0u64 { sdepth -= 1u64 }
+            if c == ')' {
+                if pdepth == 0u64 { return .Err("${path}: unbalanced delimiter") }
+                pdepth -= 1u64
+                stmt_start = false
+                after_dot = false
+                i += 1u64
+                continue
+            }
+            if c == ']' {
+                if sdepth == 0u64 { return .Err("${path}: unbalanced delimiter") }
+                sdepth -= 1u64
                 stmt_start = false
                 after_dot = false
                 i += 1u64
@@ -303,6 +313,14 @@ priv fn namespace_path_scan_file(path: str, source: str) -> Result<Vec<Namespace
                 stmt_start = false
                 after_dot = false
                 i = j
+                continue
+            }
+            if c == '.' && i + 1u64 < m && code[i + 1u64] == '.' {
+                let step: u64 = if i + 2u64 < m && code[i + 2u64] == '.' { 3u64 } else { 2u64 }
+                if at_top && !saw_explicit_ns { namespace_path_record_ns(default_ns, line, mut seen, mut out) }
+                after_dot = false
+                stmt_start = false
+                i += step
                 continue
             }
             if at_top && !saw_explicit_ns && c != '.' {
@@ -339,6 +357,24 @@ priv fn namespace_path_scan_file(path: str, source: str) -> Result<Vec<Namespace
     .Ok(out)
 }
 
+/// Formats up to `NAMESPACE_PATH_SUMMARY_LIMIT` sorted distinct namespaces so finding messages
+/// stay `O(1)` in length regardless of how many distinct namespaces a file or directory declares.
+priv fn namespace_path_format_summary(names: [str]) -> str {
+    let total: u64 = names.len()
+    let shown: u64 = if total > NAMESPACE_PATH_SUMMARY_LIMIT { NAMESPACE_PATH_SUMMARY_LIMIT } else { total }
+    let head: Vec<str> = Vec.with_capacity(shown)
+    let i: u64 = 0u64
+    while i < shown {
+        head.push(names[i].clone())
+        i += 1u64
+    }
+    let out: str = std.text.join(head, ", ")
+    if total > shown {
+        out.push(", ... (+${total - shown} more)")
+    }
+    out
+}
+
 /// Converts scanned file namespaces into `namespace-path/multi-ns` and `namespace-path/mixed-dir`
 /// ratchet findings (one finding per distinct namespace inside a violating file or directory) so
 /// `ratchet_diff_findings` catches brand-new violations and newly introduced or swapped namespaces
@@ -352,7 +388,7 @@ priv fn namespace_path_build_findings(entries: [FileNamespaces]) -> Vec<RatchetF
             let ns_list: Vec<str> = Vec.with_capacity(entry.decls.len())
             for d in entry.decls.view_of() { ns_list.push(d.ns.clone()) }
             ci_sort_dedup(mut ns_list)
-            let summary: str = std.text.join(ns_list, ", ")
+            let summary: str = namespace_path_format_summary(ns_list.view_of())
             let msg: str = "file declares ${entry.decls.len()} namespaces (${summary})"
             for d in entry.decls.view_of() {
                 findings.push(RatchetFinding {
@@ -388,7 +424,7 @@ priv fn namespace_path_build_findings(entries: [FileNamespaces]) -> Vec<RatchetF
             j += 1u64
         }
         if ns_list.len() > 1u64 {
-            let summary: str = std.text.join(ns_list, ", ")
+            let summary: str = namespace_path_format_summary(ns_list.view_of())
             let msg: str = "directory mixes ${ns_list.len()} namespaces (${summary})"
             for ns in ns_list {
                 findings.push(RatchetFinding {

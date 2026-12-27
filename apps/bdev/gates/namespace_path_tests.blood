@@ -123,11 +123,28 @@ namespace std.test;
     let .Ok(ws_mod) = namespace_path_scan_file("pkg/foo/workspace.blood", "namespace stray;\npub fn f() -> u64 { 1u64 }\n") else { assert false; return }
     assert ws_mod.len() == 1u64 && ws_mod[0u64].ns == "stray"
 
-    // Unterminated string/char literals and unbalanced delimiters fail closed.
+    // Semicolon-free range const ending in a char literal does not suppress a following namespace.
+    let .Ok(rng) = namespace_path_scan_file("pkg/clean/two.blood", "namespace clean\npub const R: std.Range = 'a'..'z'\nnamespace sneaky\npub fn f() -> u64 { 1u64 }\n") else { assert false; return }
+    assert rng.len() == 2u64 && rng[0u64].ns == "clean" && rng[1u64].ns == "sneaky"
+
+    let .Ok(rng_num) = namespace_path_scan_file("pkg/clean/two.blood", "namespace clean\npub const R: std.Range = 0..'z'\n// comment\nnamespace sneaky\n") else { assert false; return }
+    assert rng_num.len() == 2u64 && rng_num[0u64].ns == "clean" && rng_num[1u64].ns == "sneaky"
+
+    // Literal sentinel prevents blanked string from acting as valid namespace terminator.
+    let .Ok(bad_hdr) = namespace_path_scan_file("pkg/clean/bad_hdr.blood", "namespace clean;\nnamespace a \"x\"\n") else { assert false; return }
+    assert bad_hdr.len() == 1u64 && bad_hdr[0u64].ns == "clean"
+
+    // Unterminated string/char literals and unbalanced delimiters (unclosed or stray) fail closed.
     assert namespace_path_scan_file("pkg/a/bad.blood", "namespace a;\npub const S: str = \"unclosed\n") is .Err(_)
     assert namespace_path_scan_file("pkg/a/bad.blood", "namespace a;\npub const C: u8 = 'x") is .Err(_)
     assert namespace_path_scan_file("pkg/a/bad.blood", "namespace a;\npub fn f() { let c = ' }\nnamespace b;\n") is .Err(_)
     assert namespace_path_scan_file("pkg/a/bad.blood", "namespace a;\npub fn f() {\nnamespace b;\n") is .Err(_)
+    assert namespace_path_scan_file("pkg/a/bad.blood", "namespace a;\n}\n") is .Err(_)
+
+    // Summary formatter bounds long namespace lists to O(1) output size.
+    let many: Vec<str> = ["n0", "n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8", "n9"]
+    let bounded: str = namespace_path_format_summary(many.view_of())
+    assert bounded == "n0, n1, n2, n3, n4, n5, n6, n7, ... (+2 more)"
 }
 
 test "namespace_path_is_prod_blood scopes to std/pkg/compiler/apps non-test production files" {
