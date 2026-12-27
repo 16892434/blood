@@ -1,0 +1,552 @@
+/// Hermetic tests for the `f64` linear algebra types in `pkg/math`.
+namespace math.tests
+
+priv fn near64(a: f64, b: f64, eps: f64) -> bool { (a - b).abs() <= eps }
+
+priv fn rel64(a: f64, b: f64, eps: f64) -> bool {
+    let scale = std.f64.max(1.0, std.f64.max(a.abs(), b.abs()))
+    (a - b).abs() <= eps * scale
+}
+
+priv fn dvec2_near(a: math.DVec2, b: math.DVec2, eps: f64) -> bool {
+    near64(a.x, b.x, eps) && near64(a.y, b.y, eps)
+}
+
+priv fn dvec3_near(a: math.DVec3, b: math.DVec3, eps: f64) -> bool {
+    near64(a.x, b.x, eps) && near64(a.y, b.y, eps) && near64(a.z, b.z, eps)
+}
+
+priv fn dvec4_near(a: math.DVec4, b: math.DVec4, eps: f64) -> bool {
+    near64(a.x, b.x, eps) && near64(a.y, b.y, eps) &&
+        near64(a.z, b.z, eps) && near64(a.w, b.w, eps)
+}
+
+priv fn dmat3_near(a: math.DMat3, b: math.DMat3, eps: f64) -> bool {
+    dvec3_near(a.x_axis, b.x_axis, eps) && dvec3_near(a.y_axis, b.y_axis, eps) &&
+        dvec3_near(a.z_axis, b.z_axis, eps)
+}
+
+priv fn dmat4_near(a: math.DMat4, b: math.DMat4, eps: f64) -> bool {
+    dvec4_near(a.x_axis, b.x_axis, eps) && dvec4_near(a.y_axis, b.y_axis, eps) &&
+        dvec4_near(a.z_axis, b.z_axis, eps) && dvec4_near(a.w_axis, b.w_axis, eps)
+}
+
+priv fn dquat_near(a: math.DQuat, b: math.DQuat, eps: f64) -> bool {
+    near64(a.x, b.x, eps) && near64(a.y, b.y, eps) &&
+        near64(a.z, b.z, eps) && near64(a.w, b.w, eps)
+}
+
+priv fn dquat_same_rotation(a: math.DQuat, b: math.DQuat, eps: f64) -> bool {
+    dmat3_near(a.to_mat3(), b.to_mat3(), eps)
+}
+
+test "f64 layouts are packed and defaults equal identity or zero constants" {
+    assert std.mem.size_of<math.DVec2>() == 16
+    assert std.mem.size_of<math.DVec3>() == 24
+    assert std.mem.size_of<math.DVec4>() == 32
+    assert std.mem.size_of<math.DMat3>() == 72
+    assert std.mem.size_of<math.DMat4>() == 128
+    assert std.mem.size_of<math.DQuat>() == 32
+
+    assert math.DVec2 {} == math.DVec2.ZERO
+    assert math.DVec3 {} == math.DVec3.ZERO
+    assert math.DVec4 {} == math.DVec4.ZERO
+    assert math.DMat3 {} == math.DMat3.IDENTITY
+    assert math.DMat4 {} == math.DMat4.IDENTITY
+    assert math.DQuat {} == math.DQuat.IDENTITY
+    assert math.DVec3.NEG_Z == math.DVec3.new(0.0, 0.0, -1.0)
+    assert math.DVec4.NEG_W == math.DVec4.new(0.0, 0.0, 0.0, -1.0)
+}
+
+test "f64 vectors cover componentwise arithmetic, rounding, normalization and conversions" {
+    let a2 = math.DVec2.new(3.0, -4.0)
+    let b2 = math.DVec2.new(2.0, 5.0)
+    assert a2.add(b2) == math.DVec2.new(5.0, 1.0)
+    assert a2.sub(b2) == math.DVec2.new(1.0, -9.0)
+    assert a2.mul(b2) == math.DVec2.new(6.0, -20.0)
+    assert math.DVec2.new(6.0, -20.0).div(b2) == a2
+    assert a2.scale(2.0) == math.DVec2.new(6.0, -8.0)
+    assert a2.neg() == math.DVec2.new(-3.0, 4.0)
+    assert a2.dot(b2) == -14.0
+    assert a2.length_sq() == 25.0
+    assert a2.length() == 5.0
+    assert a2.distance(math.DVec2.ZERO) == 5.0
+    assert a2.abs() == math.DVec2.new(3.0, 4.0)
+    assert a2.min(b2) == math.DVec2.new(2.0, -4.0)
+    assert a2.max(b2) == math.DVec2.new(3.0, 5.0)
+    assert math.DVec2.new(-2.0, 7.0).clamp(math.DVec2.ZERO, math.DVec2.splat(5.0)) == math.DVec2.new(0.0, 5.0)
+    assert math.DVec2.new(1.25, -1.75).floor() == math.DVec2.new(1.0, -2.0)
+    assert math.DVec2.new(1.25, -1.75).ceil() == math.DVec2.new(2.0, -1.0)
+    assert math.DVec2.new(1.6, -1.6).round() == math.DVec2.new(2.0, -2.0)
+    assert dvec2_near(math.DVec2.new(1.25, -2.75).fract(), math.DVec2.new(0.25, -0.75), 1.0e-15)
+    assert dvec2_near(a2.lerp(math.DVec2.new(5.0, 0.0), 0.5), math.DVec2.new(4.0, -2.0), 1.0e-15)
+    assert a2.extend(9.0) == math.DVec3.new(3.0, -4.0, 9.0)
+
+    let a3 = math.DVec3.new(1.0, 2.0, 3.0)
+    let b3 = math.DVec3.new(4.0, -5.0, 6.0)
+    assert a3.add(b3) == math.DVec3.new(5.0, -3.0, 9.0)
+    assert a3.sub(b3) == math.DVec3.new(-3.0, 7.0, -3.0)
+    assert a3.mul(b3) == math.DVec3.new(4.0, -10.0, 18.0)
+    assert a3.div(b3) == math.DVec3.new(0.25, -0.4, 0.5)
+    assert a3.scale(2.0) == math.DVec3.new(2.0, 4.0, 6.0)
+    assert a3.dot(b3) == 12.0
+    assert a3.truncate() == math.DVec2.new(1.0, 2.0)
+    assert a3.extend(4.0) == math.DVec4.new(1.0, 2.0, 3.0, 4.0)
+    assert math.DVec3.X.cross(math.DVec3.Y) == math.DVec3.Z
+    assert math.DVec3.Y.cross(math.DVec3.Z) == math.DVec3.X
+    assert math.DVec3.Z.cross(math.DVec3.X) == math.DVec3.Y
+    assert math.DVec3.new(1.0, 2.0, 3.0).abs() == a3
+    assert math.DVec3.new(-5.0, 2.0, 9.0).clamp(math.DVec3.ZERO, math.DVec3.splat(4.0)) == math.DVec3.new(0.0, 2.0, 4.0)
+    assert dvec3_near(math.DVec3.new(-1.25, 2.5, 3.75).fract(), math.DVec3.new(-0.25, 0.5, 0.75), 1.0e-15)
+    assert math.DVec3.new(1.25, -1.75, 2.5).floor() == math.DVec3.new(1.0, -2.0, 2.0)
+    assert math.DVec3.new(1.25, -1.75, 2.5).ceil() == math.DVec3.new(2.0, -1.0, 3.0)
+    assert math.DVec3.new(1.4, -1.4, 2.6).round() == math.DVec3.new(1.0, -1.0, 3.0)
+
+    let a4 = math.DVec4.new(1.0, 2.0, 3.0, 4.0)
+    let b4 = math.DVec4.new(2.0, 3.0, 4.0, 5.0)
+    assert a4.add(b4) == math.DVec4.new(3.0, 5.0, 7.0, 9.0)
+    assert a4.mul(b4) == math.DVec4.new(2.0, 6.0, 12.0, 20.0)
+    assert a4.scale(0.5) == math.DVec4.new(0.5, 1.0, 1.5, 2.0)
+    assert a4.dot(b4) == 40.0
+    assert a4.truncate() == a3
+    assert a4.neg() == math.DVec4.new(-1.0, -2.0, -3.0, -4.0)
+    assert math.DVec4.new(-1.0, 2.0, -3.0, 4.0).abs() == a4
+    assert dvec4_near(a4.lerp(math.DVec4.ZERO, 0.25), math.DVec4.new(0.75, 1.5, 2.25, 3.0), 1.0e-15)
+    assert math.DVec4.new(1.25, -1.75, 2.5, -3.25).floor() == math.DVec4.new(1.0, -2.0, 2.0, -4.0)
+    assert math.DVec4.new(1.25, -1.75, 2.5, -3.25).ceil() == math.DVec4.new(2.0, -1.0, 3.0, -3.0)
+    assert math.DVec4.new(1.4, -1.4, 2.6, -2.6).round() == math.DVec4.new(1.0, -1.0, 3.0, -3.0)
+
+    let nan64 = std.f64.NAN
+    let inf64 = std.f64.INFINITY
+    assert !math.DVec3.new(nan64, 0.0, 0.0).is_finite()
+    assert !math.DVec3.new(inf64, 0.0, 0.0).is_finite()
+    assert math.DVec3.ZERO.try_normalize() is .None
+    assert math.DVec3.new(0.0, -0.0, 0.0).try_normalize() is .None
+    assert math.DVec3.new(nan64, 1.0, 0.0).normalize_or_zero() == math.DVec3.ZERO
+    assert math.DVec3.new(1.0, inf64, 0.0).try_normalize() is .None
+    assert math.DVec2.new(inf64, 0.0).normalize_or_zero() == math.DVec2.ZERO
+    assert math.DVec4.new(0.0, 0.0, 0.0, nan64).normalize_or_zero() == math.DVec4.ZERO
+    assert dvec3_near(math.DVec3.new(1.5, 2.0, 0.0).normalize_or_zero(), math.DVec3.new(0.6, 0.8, 0.0), 1.0e-14)
+    assert math.DVec3.new(1.0e200, 0.0, 0.0).normalize_or_zero() == math.DVec3.X
+    let sub_one = std.f64.from_bits(1u64)
+    let sub_two = std.f64.from_bits(2u64)
+    let tiny_unit = math.DVec3.new(sub_one, sub_two, 0.0).normalize_or_zero()
+    assert dvec3_near(tiny_unit, math.DVec3.new(0.4472135954999579, 0.8944271909999159, 0.0), 1.0e-14)
+    let huge_len = math.DVec3.new(3.0e200, 4.0e200, 0.0).length()
+    assert rel64(huge_len, 5.0e200, 1.0e-14)
+    let tiny_len = math.DVec3.new(3.0e-320, 4.0e-320, 0.0).length()
+    assert tiny_len > 0.0 && std.f64.is_finite(tiny_len)
+    assert math.DVec2.new(inf64, 1.0).length() == inf64
+    assert std.f64.is_nan(math.DVec2.new(nan64, inf64).length())
+
+    let precise = math.DVec2.new(1.0, 0.0).add(math.DVec2.new(1.0e-12, 0.0))
+    assert near64(precise.x - 1.0, 1.0e-12, 1.0e-15)
+    assert precise.x != 1.0
+    let precise4 = math.DVec4.new(1.0, 0.0, 0.0, 0.0).dot(math.DVec4.new(1.0 + 1.0e-12, 0.0, 0.0, 0.0))
+    assert near64(precise4 - 1.0, 1.0e-12, 1.0e-15)
+
+    let v2 = math.Vec2.new(1.5, -2.25)
+    let v3 = math.Vec3.new(1.5, -2.25, 3.125)
+    let v4 = math.Vec4.new(1.5, -2.25, 3.125, -4.0625)
+    assert math.DVec2.from_vec2(v2).to_vec2() == v2
+    assert math.DVec3.from_vec3(v3).to_vec3() == v3
+    assert math.DVec4.from_vec4(v4).to_vec4() == v4
+    assert math.DVec3.from_vec3(v3) == math.DVec3.new(1.5, -2.25, 3.125)
+    assert math.DVec2.from_vec2(v2) == math.DVec2.new(1.5, -2.25)
+    assert math.DVec4.from_vec4(v4) == math.DVec4.new(1.5, -2.25, 3.125, -4.0625)
+    assert math.DVec2.from_vec2(v2).extend(3.125).to_vec3() == v3
+}
+
+test "f64 mat3 rotations, determinant identities, inverse and solve stay accurate" {
+    let qtr = std.f64.PI * 0.5
+    assert dvec3_near(math.DMat3.from_rotation_x(qtr).mul_vec3(math.DVec3.Y), math.DVec3.Z, 1.0e-15)
+    assert dvec3_near(math.DMat3.from_rotation_y(qtr).mul_vec3(math.DVec3.Z), math.DVec3.X, 1.0e-15)
+    assert dvec3_near(math.DMat3.from_rotation_z(qtr).mul_vec3(math.DVec3.X), math.DVec3.Y, 1.0e-15)
+    let small_rot = math.DMat3.from_rotation_z(1.0e-12)
+    assert near64(small_rot.mul_vec3(math.DVec3.Y).x, -1.0e-12, 1.0e-24)
+
+    let a = math.DMat3.from_cols(
+        math.DVec3.new(2.0, 1.0, 0.0),
+        math.DVec3.new(0.0, 3.0, 1.0),
+        math.DVec3.new(1.0, 0.0, 4.0),
+    )
+    let b = math.DMat3.from_cols(
+        math.DVec3.new(1.0, -2.0, 3.0),
+        math.DVec3.new(0.5, 4.0, -1.0),
+        math.DVec3.new(2.0, 0.25, 3.5),
+    )
+    assert near64(a.determinant(), 25.0, 1.0e-13)
+    assert a.transpose().x_axis == math.DVec3.new(2.0, 0.0, 1.0)
+    assert rel64(a.mul(b).determinant(), a.determinant() * b.determinant(), 1.0e-13)
+    assert rel64(a.transpose().determinant(), a.determinant(), 1.0e-13)
+    assert rel64(math.DMat3.from_quat(math.DQuat.from_rotation_x(0.7)).determinant(), 1.0, 1.0e-13)
+    assert rel64(math.DMat3.from_axis_angle(math.DVec3.new(1.0, 2.0, 3.0), 0.9).determinant(), 1.0, 1.0e-13)
+
+    let inv = match a.try_inverse() {
+        .Some(v) => v
+        .None => math.DMat3.ZERO
+    }
+    assert dmat3_near(a.mul(inv), math.DMat3.IDENTITY, 1.0e-13)
+    assert dmat3_near(inv.mul(a), math.DMat3.IDENTITY, 1.0e-13)
+    assert math.DMat3.from_diagonal(math.DVec3.new(1.0, 0.0, 3.0)).try_inverse() is .None
+    assert math.DMat3.from_cols(
+        math.DVec3.new(1.0, 2.0, 3.0),
+        math.DVec3.new(1.0, 2.0, 3.0),
+        math.DVec3.new(0.0, 1.0, 4.0),
+    ).try_inverse() is .None
+    assert math.DMat3.from_cols(
+        math.DVec3.new(std.f64.NAN, 0.0, 0.0),
+        math.DVec3.Y,
+        math.DVec3.Z,
+    ).try_inverse() is .None
+    assert math.DMat3.from_cols(
+        math.DVec3.new(std.f64.INFINITY, 0.0, 0.0),
+        math.DVec3.Y,
+        math.DVec3.Z,
+    ).solve(math.DVec3.ONE) is .None
+
+    let swap = math.DMat3.from_cols(math.DVec3.Y, math.DVec3.X, math.DVec3.Z)
+    let x_swap = match swap.solve(math.DVec3.new(2.0, 3.0, 4.0)) {
+        .Some(v) => v
+        .None => math.DVec3.ZERO
+    }
+    assert dvec3_near(x_swap, math.DVec3.new(3.0, 2.0, 4.0), 1.0e-14)
+    assert dvec3_near(swap.mul_vec3(x_swap), math.DVec3.new(2.0, 3.0, 4.0), 1.0e-14)
+    assert math.DMat3.from_diagonal(math.DVec3.new(1.0, 0.0, 3.0)).solve(math.DVec3.ONE) is .None
+    assert a.solve(math.DVec3.new(std.f64.NAN, 0.0, 0.0)) is .None
+
+    let ill = math.DMat3.from_cols(
+        math.DVec3.new(1.0, 1.0, 1.0),
+        math.DVec3.new(1.0, 1.0 + 1.0e-8, 1.0),
+        math.DVec3.new(1.0, 1.0, 1.0 + 1.0e-8),
+    )
+    let target = math.DVec3.new(1.0, 2.0, 3.0)
+    let rhs = ill.mul_vec3(target)
+    let solved = match ill.solve(rhs) {
+        .Some(v) => v
+        .None => math.DVec3.ZERO
+    }
+    assert dvec3_near(ill.mul_vec3(solved), rhs, 1.0e-12)
+    assert dvec3_near(ill.mul_vec3(solved), rhs, 1.0e-13)
+
+    let from4 = math.DMat3.from_mat4(math.DMat4.from_mat3(a))
+    assert dmat3_near(from4, a, 0.0)
+    let mf32 = math.Mat3.from_cols(
+        math.Vec3.new(1.5, -2.25, 3.125),
+        math.Vec3.new(-4.5, 5.25, 6.125),
+        math.Vec3.new(7.5, -8.25, 9.125),
+    )
+    assert math.DMat3.from_mat3_f32(mf32).to_mat3_f32() == mf32
+    assert dmat3_near(
+        math.DMat3.from_mat3_f32(mf32),
+        math.DMat3.from_cols(
+            math.DVec3.new(1.5, -2.25, 3.125),
+            math.DVec3.new(-4.5, 5.25, 6.125),
+            math.DVec3.new(7.5, -8.25, 9.125),
+        ),
+        0.0,
+    )
+}
+
+test "f64 mat4 transforms, determinant identities, inverse and solve handle pivoting and conditioning" {
+    let trs = math.DMat4.from_scale_rotation_translation(
+        math.DVec3.new(2.0, 3.0, 4.0),
+        math.DQuat.from_rotation_z(std.f64.PI * 0.5),
+        math.DVec3.new(10.0, 20.0, 30.0),
+    )
+    assert dvec3_near(trs.transform_point3(math.DVec3.X), math.DVec3.new(10.0, 22.0, 30.0), 1.0e-13)
+    assert dvec3_near(trs.transform_vector3(math.DVec3.X), math.DVec3.new(0.0, 2.0, 0.0), 1.0e-13)
+    assert near64(trs.determinant(), 24.0, 1.0e-12)
+    let trs_inv = match trs.try_inverse() {
+        .Some(v) => v
+        .None => math.DMat4.ZERO
+    }
+    assert dmat4_near(trs.mul(trs_inv), math.DMat4.IDENTITY, 1.0e-12)
+    assert dmat4_near(trs_inv.mul(trs), math.DMat4.IDENTITY, 1.0e-12)
+    assert dmat4_near(trs_inv.mul(trs), math.DMat4.IDENTITY, 1.0e-13)
+
+    let a = math.DMat4.from_cols(
+        math.DVec4.new(2.0, 1.0, 0.5, -1.0),
+        math.DVec4.new(0.0, 3.0, 1.0, 2.0),
+        math.DVec4.new(1.0, 0.0, 4.0, -0.5),
+        math.DVec4.new(-1.0, 2.0, 0.25, 3.0),
+    )
+    let b = math.DMat4.from_cols(
+        math.DVec4.new(1.0, -2.0, 3.0, 0.5),
+        math.DVec4.new(0.5, 4.0, -1.0, 2.0),
+        math.DVec4.new(2.0, 0.25, 3.5, -1.5),
+        math.DVec4.new(0.0, 1.5, 2.5, 4.0),
+    )
+    assert rel64(a.mul(b).determinant(), a.determinant() * b.determinant(), 1.0e-12)
+    assert rel64(a.transpose().determinant(), a.determinant(), 1.0e-12)
+    let a_inv = match a.try_inverse() {
+        .Some(v) => v
+        .None => math.DMat4.ZERO
+    }
+    assert dmat4_near(a.mul(a_inv), math.DMat4.IDENTITY, 1.0e-13)
+    assert dmat4_near(a_inv.mul(a), math.DMat4.IDENTITY, 1.0e-13)
+
+    assert math.DMat4.from_scale(math.DVec3.new(1.0, 2.0, 0.0)).try_inverse() is .None
+    assert math.DMat4.from_cols(
+        math.DVec4.new(1.0, 2.0, 3.0, 4.0),
+        math.DVec4.new(1.0, 2.0, 3.0, 4.0),
+        math.DVec4.Z,
+        math.DVec4.W,
+    ).try_inverse() is .None
+    assert math.DMat4.from_cols(
+        math.DVec4.new(std.f64.NAN, 0.0, 0.0, 0.0),
+        math.DVec4.Y,
+        math.DVec4.Z,
+        math.DVec4.W,
+    ).try_inverse() is .None
+    assert math.DMat4.from_cols(
+        math.DVec4.new(std.f64.INFINITY, 0.0, 0.0, 0.0),
+        math.DVec4.Y,
+        math.DVec4.Z,
+        math.DVec4.W,
+    ).solve(math.DVec4.ONE) is .None
+
+    let swap = math.DMat4.from_cols(
+        math.DVec4.new(0.0, 1.0, 0.0, 0.0),
+        math.DVec4.new(0.0, 0.0, 1.0, 0.0),
+        math.DVec4.X,
+        math.DVec4.W,
+    )
+    let rhs_swap = math.DVec4.new(1.0, 2.0, 3.0, 4.0)
+    let x_swap = match swap.solve(rhs_swap) {
+        .Some(v) => v
+        .None => math.DVec4.ZERO
+    }
+    assert dvec4_near(x_swap, math.DVec4.new(2.0, 3.0, 1.0, 4.0), 1.0e-14)
+    assert dvec4_near(swap.mul_vec4(x_swap), rhs_swap, 1.0e-14)
+
+    let h = math.DMat4.from_cols(
+        math.DVec4.new(1.0, 0.5, 1.0 / 3.0, 0.25),
+        math.DVec4.new(0.5, 1.0 / 3.0, 0.25, 0.2),
+        math.DVec4.new(1.0 / 3.0, 0.25, 0.2, 1.0 / 6.0),
+        math.DVec4.new(0.25, 0.2, 1.0 / 6.0, 1.0 / 7.0),
+    )
+    let h_target = math.DVec4.new(1.0, 2.0, 3.0, 4.0)
+    let h_rhs = h.mul_vec4(h_target)
+    let h_sol = match h.solve(h_rhs) {
+        .Some(v) => v
+        .None => math.DVec4.ZERO
+    }
+    assert dvec4_near(h.mul_vec4(h_sol), h_rhs, 1.0e-12)
+    assert math.DMat4.from_diagonal(math.DVec4.new(1.0, 2.0, 0.0, 4.0)).solve(math.DVec4.ONE) is .None
+    assert a.solve(math.DVec4.new(0.0, std.f64.INFINITY, 0.0, 0.0)) is .None
+
+    assert dmat4_near(math.DMat4.from_mat3(math.DMat3.IDENTITY), math.DMat4.IDENTITY, 0.0)
+    assert dmat4_near(math.DMat4.from_translation(math.DVec3.new(1.0, 2.0, 3.0)), math.DMat4.from_mat3_translation(math.DMat3.IDENTITY, math.DVec3.new(1.0, 2.0, 3.0)), 0.0)
+    assert dmat4_near(math.DMat4.from_quat(math.DQuat.from_rotation_y(0.4)), math.DMat4.from_rotation_y(0.4), 1.0e-15)
+    assert dmat4_near(math.DMat4.from_rotation_translation(math.DQuat.from_rotation_x(0.4), math.DVec3.new(2.0, -1.0, 5.0)), math.DMat4.from_mat3_translation(math.DMat3.from_rotation_x(0.4), math.DVec3.new(2.0, -1.0, 5.0)), 1.0e-15)
+    assert dmat4_near(
+        math.DMat4.from_diagonal(math.DVec4.new(2.0, 3.0, 4.0, 1.0)),
+        math.DMat4.from_scale(math.DVec3.new(2.0, 3.0, 4.0)),
+        0.0,
+    )
+    let mf32 = math.Mat4.from_scale_rotation_translation(
+        math.Vec3.new(2.0, 3.0, 4.0),
+        math.Quat.from_rotation_z(0.5),
+        math.Vec3.new(1.0, -2.0, 3.0),
+    )
+    assert math.DMat4.from_mat4_f32(mf32).to_mat4_f32() == mf32
+}
+
+test "f64 quaternions round-trip matrices, axis-angle, all Euler orders, and arcs" {
+    let qtr = std.f64.PI * 0.5
+    assert dvec3_near(math.DQuat.from_rotation_x(qtr).mul_vec3(math.DVec3.Y), math.DVec3.Z, 1.0e-15)
+    assert dvec3_near(math.DQuat.from_rotation_y(qtr).mul_vec3(math.DVec3.Z), math.DVec3.X, 1.0e-15)
+    assert dvec3_near(math.DQuat.from_rotation_z(qtr).mul_vec3(math.DVec3.X), math.DVec3.Y, 1.0e-15)
+    assert dvec3_near(math.DQuat.from_axis_angle(math.DVec3.new(2.0, 0.0, 0.0), qtr).mul_vec3(math.DVec3.Y), math.DVec3.Z, 1.0e-15)
+    assert dquat_same_rotation(math.DQuat.from_axis_angle(math.DVec3.ZERO, 1.0), math.DQuat.IDENTITY, 1.0e-15)
+    assert dquat_same_rotation(math.DQuat.from_axis_angle(math.DVec3.Z, std.f64.NAN), math.DQuat.IDENTITY, 1.0e-15)
+
+    let qa = math.DQuat.from_euler(math.EulerRot.Yxz, 0.4, 0.2, -0.3)
+    let qb = math.DQuat.from_rotation_z(0.7)
+    assert dquat_same_rotation(qa.mul(qb), math.DQuat.from_mat3(qa.mul(qb).to_mat3()), 1.0e-14)
+    assert dvec3_near(qa.mul(qb).mul_vec3(math.DVec3.new(1.0, -2.0, 3.0)), qa.mul(qb).to_mat3().mul_vec3(math.DVec3.new(1.0, -2.0, 3.0)), 1.0e-14)
+
+    let q = math.DQuat.from_euler(math.EulerRot.Xyz, 0.3, -0.5, 0.7)
+    let m = q.to_mat3()
+    let q_from_m = math.DQuat.from_mat3(m)
+    assert dquat_same_rotation(q, q_from_m, 1.0e-13)
+    assert dquat_same_rotation(math.DQuat.IDENTITY, math.DQuat.from_mat3(math.DMat3.IDENTITY), 1.0e-15)
+    assert dquat_same_rotation(math.DQuat.from_rotation_x(std.f64.PI), math.DQuat.from_mat3(math.DMat3.from_rotation_x(std.f64.PI)), 1.0e-13)
+    assert dquat_same_rotation(math.DQuat.from_rotation_y(std.f64.PI), math.DQuat.from_mat3(math.DMat3.from_rotation_y(std.f64.PI)), 1.0e-13)
+    assert dquat_same_rotation(math.DQuat.from_rotation_z(std.f64.PI), math.DQuat.from_mat3(math.DMat3.from_rotation_z(std.f64.PI)), 1.0e-13)
+
+    let axis = math.DVec3.new(1.0, 2.0, -2.0)
+    for angle in [0.3f64, 1.2, 2.5] {
+        let q_aa = math.DQuat.from_axis_angle(axis, angle)
+        let (out_axis, out_angle) = q_aa.to_axis_angle()
+        assert near64(out_angle, angle, 1.0e-13)
+        assert dvec3_near(out_axis, axis.normalize_or_zero(), 1.0e-13)
+        assert dquat_same_rotation(math.DQuat.from_axis_angle(out_axis, out_angle), q_aa, 1.0e-13)
+    }
+    let (id_axis, id_angle) = math.DQuat.IDENTITY.to_axis_angle()
+    assert id_axis == math.DVec3.X && id_angle == 0.0
+
+    let orders: [math.EulerRot; 6] = [
+        math.EulerRot.Zyx, math.EulerRot.Zxy, math.EulerRot.Yxz,
+        math.EulerRot.Yzx, math.EulerRot.Xyz, math.EulerRot.Xzy,
+    ]
+    for order in orders {
+        let q_e = math.DQuat.from_euler(order, 0.4, -0.3, 0.7)
+        let angles = q_e.to_euler(order)
+        let q_rt = math.DQuat.from_euler(order, angles.x, angles.y, angles.z)
+        assert dquat_same_rotation(q_e, q_rt, 1.0e-12)
+        assert dmat3_near(q_e.to_mat3(), q_rt.to_mat3(), 1.0e-12)
+
+        let q_gimbal = math.DQuat.from_euler(order, 0.3, std.f64.PI * 0.5, 0.8)
+        let ga = q_gimbal.to_euler(order)
+        let q_gimbal_rt = math.DQuat.from_euler(order, ga.x, ga.y, ga.z)
+        assert dquat_same_rotation(q_gimbal, q_gimbal_rt, 1.0e-12)
+    }
+
+    let par = math.DQuat.from_rotation_arc(math.DVec3.new(2.0, 0.0, 0.0), math.DVec3.new(5.0, 0.0, 0.0))
+    assert dquat_near(par, math.DQuat.IDENTITY, 1.0e-15)
+    assert math.DQuat.from_rotation_arc(math.DVec3.ZERO, math.DVec3.X) == math.DQuat.IDENTITY
+    assert math.DQuat.from_rotation_arc(math.DVec3.new(std.f64.NAN, 0.0, 0.0), math.DVec3.X) == math.DQuat.IDENTITY
+    let anti_x = math.DQuat.from_rotation_arc(math.DVec3.X, math.DVec3.NEG_X)
+    assert dvec3_near(anti_x.mul_vec3(math.DVec3.X), math.DVec3.NEG_X, 1.0e-14)
+    let anti_diag_in = math.DVec3.new(0.6, 0.8, 0.0)
+    let anti_diag = math.DQuat.from_rotation_arc(anti_diag_in, anti_diag_in.neg())
+    assert dvec3_near(anti_diag.mul_vec3(anti_diag_in), anti_diag_in.neg(), 1.0e-13)
+    let arc90 = math.DQuat.from_rotation_arc(math.DVec3.X, math.DVec3.Y)
+    assert dvec3_near(arc90.mul_vec3(math.DVec3.X), math.DVec3.Y, 1.0e-14)
+
+    let exact_f32 = math.Quat.from_euler(math.EulerRot.Yxz, 0.4, 0.2, -0.3)
+    assert math.DQuat.from_f32(exact_f32).to_f32() == exact_f32
+    assert math.DQuat.from_f32(math.Quat.IDENTITY) == math.DQuat.IDENTITY
+    assert math.DQuat.from_xyzw(1.0, -2.0, 3.0, 4.0).try_normalize() is .Some(_)
+}
+
+test "f64 quaternion slerp, lerp, normalization and length handle degenerate and extreme inputs" {
+    let qa = math.DQuat.IDENTITY
+    let qz90 = math.DQuat.from_rotation_z(std.f64.PI * 0.5)
+    let mid = qa.slerp(qz90, 0.5)
+    assert dquat_same_rotation(mid, math.DQuat.from_rotation_z(std.f64.PI * 0.25), 1.0e-13)
+    assert near64(mid.length(), 1.0, 1.0e-14)
+    assert dquat_same_rotation(qa.slerp(qz90, 0.0), qa, 1.0e-15)
+    assert dquat_same_rotation(qa.slerp(qz90, 1.0), qz90, 1.0e-15)
+    let q_neg = math.DQuat.from_xyzw(0.0, 0.0, 0.0, -1.0)
+    let anti_mid = qa.slerp(q_neg, 0.5)
+    assert dquat_same_rotation(anti_mid, qa, 1.0e-14)
+    assert near64(anti_mid.length(), 1.0, 1.0e-14)
+    let q_tiny = math.DQuat.from_rotation_z(1.0e-4)
+    let s_tiny = qa.slerp(q_tiny, 0.5)
+    assert near64(s_tiny.length(), 1.0, 1.0e-14)
+    assert dquat_same_rotation(s_tiny, math.DQuat.from_rotation_z(0.5e-4), 1.0e-15)
+    assert dquat_same_rotation(qa.lerp(q_neg, 0.5), qa, 1.0e-14)
+    assert near64(qa.lerp(math.DQuat.from_rotation_x(0.8), 0.5).length(), 1.0, 1.0e-14)
+
+    assert math.DQuat.ZERO.try_normalize() is .None
+    assert math.DQuat.from_xyzw(std.f64.NAN, 0.0, 0.0, 1.0).try_normalize() is .None
+    assert math.DQuat.from_xyzw(0.0, std.f64.INFINITY, 0.0, 1.0).normalize_or_identity() == math.DQuat.IDENTITY
+    let q_huge = math.DQuat.from_xyzw(1.0e200, 0.0, 0.0, 0.0).normalize_or_identity()
+    assert dquat_near(q_huge, math.DQuat.from_xyzw(1.0, 0.0, 0.0, 0.0), 1.0e-15)
+    assert math.DQuat.from_xyzw(1.0e300, 0.0, 0.0, 0.0).length() > 0.0
+    assert math.DQuat.from_xyzw(1.0e300, 0.0, 0.0, 0.0).length().abs() <= 2.0e300
+    let q_tiny_norm = math.DQuat.from_xyzw(0.0, 0.0, 0.0, 1.0e-320).normalize_or_identity()
+    assert dquat_near(q_tiny_norm, math.DQuat.IDENTITY, 1.0e-15)
+    assert math.DQuat.ZERO.mul_vec3(math.DVec3.X) == math.DVec3.X
+    assert math.DQuat.from_xyzw(std.f64.NAN, 0.0, 0.0, 1.0).mul_vec3(math.DVec3.X) == math.DVec3.X
+    assert dquat_near(
+        math.DQuat.from_rotation_z(std.f64.PI * 0.5).conjugate(),
+        math.DQuat.from_rotation_z(-std.f64.PI * 0.5),
+        1.0e-15,
+    )
+    assert dquat_same_rotation(math.DQuat.from_xyzw(1.0, 2.0, 3.0, 4.0).inverse().mul(math.DQuat.from_xyzw(1.0, 2.0, 3.0, 4.0)), math.DQuat.IDENTITY, 1.0e-13)
+    assert math.DQuat.from_rotation_x(0.4).is_finite()
+    assert !math.DQuat.from_xyzw(std.f64.NAN, 0.0, 0.0, 1.0).is_finite()
+}
+
+test "f64 look-at, projections and orthographic bounds map the expected clip-space ranges" {
+    let view = math.DMat4.look_at_rh(math.DVec3.new(0.0, 0.0, 5.0), math.DVec3.ZERO, math.DVec3.Y)
+    assert dvec3_near(view.transform_point3(math.DVec3.new(0.0, 0.0, 5.0)), math.DVec3.ZERO, 1.0e-14)
+    assert dvec3_near(view.transform_point3(math.DVec3.ZERO), math.DVec3.new(0.0, 0.0, -5.0), 1.0e-14)
+    assert dvec3_near(view.transform_vector3(math.DVec3.X), math.DVec3.X, 1.0e-14)
+    assert near64(view.determinant(), 1.0, 1.0e-14)
+    let pole = math.DMat4.look_to_rh(math.DVec3.ZERO, math.DVec3.Y, math.DVec3.Y)
+    assert pole.is_finite()
+    assert dvec3_near(pole.transform_vector3(math.DVec3.Y), math.DVec3.NEG_Z, 1.0e-14)
+    assert math.DMat4.look_at_rh(math.DVec3.ONE, math.DVec3.ONE, math.DVec3.Y) == math.DMat4.IDENTITY
+    assert math.DMat4.look_to_rh(math.DVec3.ZERO, math.DVec3.new(std.f64.NAN, 0.0, -1.0), math.DVec3.Y) == math.DMat4.IDENTITY
+
+    let fov = std.f64.PI * 0.5
+    let p_zo = math.DMat4.perspective_rh_zo(fov, 2.0, 1.0, 100.0)
+    let c_near = p_zo.mul_vec4(math.DVec4.new(0.0, 0.0, -1.0, 1.0))
+    let c_far = p_zo.mul_vec4(math.DVec4.new(0.0, 0.0, -100.0, 1.0))
+    let c_top = p_zo.mul_vec4(math.DVec4.new(2.0, 1.0, -1.0, 1.0))
+    assert near64(c_near.z / c_near.w, 0.0, 1.0e-14)
+    assert near64(c_far.z / c_far.w, 1.0, 1.0e-13)
+    assert near64(c_top.x / c_top.w, 1.0, 1.0e-13)
+    assert near64(c_top.y / c_top.w, 1.0, 1.0e-13)
+    let p_no = math.DMat4.perspective_rh_no(fov, 1.0, 1.0, 100.0)
+    let no_near = p_no.mul_vec4(math.DVec4.new(0.0, 0.0, -1.0, 1.0))
+    let no_far = p_no.mul_vec4(math.DVec4.new(0.0, 0.0, -100.0, 1.0))
+    assert near64(no_near.z / no_near.w, -1.0, 1.0e-14)
+    assert near64(no_far.z / no_far.w, 1.0, 1.0e-13)
+    let p_inf = math.DMat4.perspective_infinite_reverse_rh(fov, 1.0, 1.0)
+    let inf_near = p_inf.mul_vec4(math.DVec4.new(0.0, 0.0, -1.0, 1.0))
+    let inf_far = p_inf.mul_vec4(math.DVec4.new(0.0, 0.0, -1.0e20, 1.0))
+    assert near64(inf_near.z / inf_near.w, 1.0, 1.0e-14)
+    assert near64(inf_far.z / inf_far.w, 0.0, 1.0e-12)
+    assert math.DMat4.perspective_rh_zo(std.f64.NAN, 1.0, 1.0, 2.0) == math.DMat4.IDENTITY
+    assert math.DMat4.perspective_rh_no(fov, 1.0, 1.0, 1.0) == math.DMat4.IDENTITY
+    assert math.DMat4.perspective_infinite_reverse_rh(fov, 0.0, 1.0) == math.DMat4.IDENTITY
+
+    let o_zo = math.DMat4.orthographic_rh_zo(-2.0, 2.0, -1.0, 1.0, 1.0, 100.0)
+    let oz_near = o_zo.mul_vec4(math.DVec4.new(0.0, 0.0, -1.0, 1.0))
+    let oz_far = o_zo.mul_vec4(math.DVec4.new(0.0, 0.0, -100.0, 1.0))
+    let oz_corner = o_zo.mul_vec4(math.DVec4.new(-2.0, 1.0, -1.0, 1.0))
+    assert near64(oz_near.z, 0.0, 1.0e-14)
+    assert near64(oz_far.z, 1.0, 1.0e-14)
+    assert near64(oz_corner.x, -1.0, 1.0e-14)
+    assert near64(oz_corner.y, 1.0, 1.0e-14)
+    let o_no = math.DMat4.orthographic_rh_no(-2.0, 2.0, -1.0, 1.0, 1.0, 100.0)
+    let on_near = o_no.mul_vec4(math.DVec4.new(0.0, 0.0, -1.0, 1.0))
+    let on_far = o_no.mul_vec4(math.DVec4.new(0.0, 0.0, -100.0, 1.0))
+    assert near64(on_near.z, -1.0, 1.0e-14)
+    assert near64(on_far.z, 1.0, 1.0e-14)
+    assert math.DMat4.orthographic_rh_zo(0.0, 0.0, -1.0, 1.0, 1.0, 2.0) == math.DMat4.IDENTITY
+    assert math.DMat4.orthographic_rh_no(-1.0, 1.0, -1.0, 1.0, 1.0, std.f64.INFINITY) == math.DMat4.IDENTITY
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_f64_math_zero_alloc() -> bool {
+    let a2 = math.DVec2.new(3.0, 4.0)
+    let r2 = a2.normalize_or_zero()
+    let ok2 = r2.is_finite() && a2.extend(1.0).is_finite() && std.f64.is_finite(a2.length())
+    let a3 = math.DVec3.new(1.0, 2.0, 3.0)
+    let r3 = a3.normalize_or_zero()
+    let ok3 = r3.is_finite() && a3.truncate().is_finite() && a3.cross(math.DVec3.Y).is_finite()
+    let a4 = math.DVec4.new(1.0, 2.0, 3.0, 4.0)
+    let ok4 = a4.normalize_or_zero().is_finite() && a4.truncate().is_finite()
+    let q1 = math.DQuat.from_euler(math.EulerRot.Yxz, 0.2, -0.3, 0.4)
+    let q2 = math.DQuat.from_axis_angle(math.DVec3.new(1.0, 2.0, 3.0), 0.5)
+    let q3 = q1.mul(q2)
+    let qs = q1.slerp(q2, 0.4)
+    let okq = q3.is_finite() && qs.is_finite() && q3.try_normalize() is .Some(_)
+        && std.f64.is_finite(q3.dot(q2) + q3.length_sq() + q3.length())
+        && q3.to_mat3().is_finite() && q3.to_euler(.Xyz).is_finite()
+        && q3.mul_vec3(a3).is_finite()
+    let m3 = math.DMat3.from_quat(q3)
+    let okm3 = m3.is_finite() && m3.mul_vec3(a3).is_finite()
+        && std.f64.is_finite(m3.determinant()) && m3.try_inverse() is .Some(_)
+        && m3.solve(a3) is .Some(_)
+    let m4 = math.DMat4.from_scale_rotation_translation(a3, q3, math.DVec3.new(4.0, 5.0, 6.0))
+    let okm4 = m4.is_finite() && m4.mul_vec4(a4).is_finite() && m4.transform_point3(a3).is_finite()
+        && m4.transform_vector3(a3).is_finite() && std.f64.is_finite(m4.determinant())
+        && m4.try_inverse() is .Some(_) && m4.solve(a4) is .Some(_)
+    let v = math.DMat4.look_at_rh(a3, math.DVec3.ZERO, math.DVec3.Y)
+    let p = math.DMat4.perspective_rh_zo(std.f64.PI * 0.25, 1.5, 0.1, 100.0)
+    let o = math.DMat4.orthographic_rh_no(-1.0, 1.0, -1.0, 1.0, 0.1, 100.0)
+    let okp = v.is_finite() && p.is_finite() && o.is_finite() && p.mul(v).mul_vec4(a4).is_finite()
+    ok2 && ok3 && ok4 && okq && okm3 && okm4 && okp
+}
+
+test "f64 math entry points perform zero heap allocations" {
+    assert exercise_f64_math_zero_alloc()
+}
