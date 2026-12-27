@@ -691,17 +691,6 @@ fn Routing.clear_provisional_focus(mut r: Routing) {
     r.submitted.focus = .None
 }
 
-/// Returns `true` when `hits` projects `target` as a primary control in this window,
-/// including decorative controls omitted from `staged.tabs`.
-@budget(max_heap_allocs: 0)
-fn Routing.projects_control(r: Routing, m: Membership, hits: [Hit],
-    target: ui.authority.Target) -> bool {
-    if target.window != r.window || target.action == Action.Secondary.to_u32() { return false }
-    for h in hits {
-        if h.kind is .Button && m.projected(h) == .Some(target) { return true }
-    }
-    false
-}
 
 /// Auto mode publishes on return from Shell.present (encoding for Window).
 /// Deferred hosts submit and confirm independently using actual display receipts.
