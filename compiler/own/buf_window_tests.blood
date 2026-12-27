@@ -227,7 +227,7 @@ test "CP2 repeat before a get never promises a holder across the lowering split"
     let planned = plan_cfg(checked.cfg, sigs, checked.domains, checked.mode, checked.flow, checked.live,
         checked.facts, Map.new<blood.cfg.OpId, compiler.CSignature>(), mut plan_env)?
     assert !plan_env.op_at(blood.Ordinal.of(1)).buf_take
-    assert plan_env.op_at(blood.Ordinal.of(4)).buf_refill is Option.None
+    assert !plan_env.op_at(blood.Ordinal.of(4)).buf_refill
     assert planned.graph.blocks.rows.any(|b| b.term is blood.cfg.Term.Trap)
 }
 

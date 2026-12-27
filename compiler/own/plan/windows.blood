@@ -264,14 +264,12 @@ priv fn plan_window_holder(g: blood.cfg.Cfg, defs: Vec<Option<blood.cfg.OpId>>, 
 priv fn plan_buf_windows(g: blood.cfg.Cfg, domains: BodyDomains, flow: FlowResult, live: LiveResult, mut env: blood.cfg.WriteEnv, mut memo: compiler.AbiMemo) -> Vec<bool> fails { blood.Unsupported } {
     let windowed = Vec.filled(g.uses.rows.len(), false)
     for w in buf_window_shapes(g) {
-        let blood.cfg.Op.Intrinsic { dst, args } = g.op_view(w.get) else { continue }
-        if args.len() != 2 { continue }
-        let blood.cfg.Arg.Temp { temp: get_idx } = args[1] else { continue }
+        let blood.cfg.Op.Intrinsic { dst } = g.op_view(w.get) else { continue }
         let buf = g.place_view(g.use_site(w.site).place)
         if env.op_slot(w.get) is Option.Some || plan_computed(env, buf) || !(blood.cfg.lower_storage(env, g.temp_ty(dst), mut memo)? is blood.cfg.TempStorage.Counted) { continue }
         if plan_buf_lent(g, domains, flow, live, w.get, w.site) { continue }
         env.set_op_buf_take(w.get)
-        env.set_op_buf_refill(w.set, get_idx)
+        env.set_op_buf_refill(w.set)
         windowed[blood.Ordinal.index(w.site)] = true
     }
     for w in domains.buf_holders { if !windowed[blood.Ordinal.index(w.site)] { fail plan_invalid() } }
