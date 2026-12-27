@@ -68,13 +68,53 @@ priv fn provide_bind_one_param(env: Env, mut s: State, r: Request, owner: Target
     }
 }
 
-/// Whether a block terminator leaves the enclosing argument directly.
-priv fn provide_term_exits(term: blood.cfg.Term) -> bool {
-    match term {
-        blood.cfg.Term.Raise | blood.cfg.Term.Return | blood.cfg.Term.Nonlocal | blood.cfg.Term.Interrupt => true
-        blood.cfg.Term.Goto | blood.cfg.Term.Branch | blood.cfg.Term.Switch | blood.cfg.Term.Fallible
-        | blood.cfg.Term.Unreachable | blood.cfg.Term.Trap | blood.cfg.Term.Open => false
+/// Which exits `cfg_reaches_exit` counts while walking a builder region from `first_block` on.
+@derive(Copy)
+priv enum CfgExitWant {
+    /// Any early exit leaving a region, including edges before `first_block` or to `targets`.
+    Any
+    /// Only a return exit leaving the current body (`Return`, `Nonlocal(Return)`, or `targets`).
+    Return
+}
+
+/// Whether a block terminator matches `want`.
+priv fn cfg_term_matches_exit(term: blood.cfg.Term, want: CfgExitWant) -> bool {
+    match want {
+        .Any => match term {
+            blood.cfg.Term.Raise | blood.cfg.Term.Return | blood.cfg.Term.Nonlocal | blood.cfg.Term.Interrupt => true
+            blood.cfg.Term.Goto | blood.cfg.Term.Branch | blood.cfg.Term.Switch | blood.cfg.Term.Fallible
+            | blood.cfg.Term.Unreachable | blood.cfg.Term.Trap | blood.cfg.Term.Open => false
+        }
+        .Return => term is blood.cfg.Term.Return
+            || term is blood.cfg.Term.Nonlocal { kind: blood.cfg.NonlocalKind.Return, .. }
     }
+}
+
+/// Whether any block reachable from `seeds` within `first_block..` (via `CfgBuilder.successors`,
+/// including open gap/defer continuations, inline closure stubs, and `block_calls`) reaches a
+/// block in `targets` or a terminator matching `want`. Under `Any`, edges outside
+/// `first_block..b.blocks.len()` also count as exits; under `Return`, they are skipped after
+/// checking `targets` (so an enclosing `ret_scope` join created before `first_block` still hits).
+priv fn cfg_reaches_exit(b: CfgBuilder, seeds: Vec<blood.cfg.BlockId>, first_block: u64, targets: Vec<blood.cfg.BlockId>, want: CfgExitWant) -> bool {
+    let n_blocks = b.blocks.len()
+    let first = if first_block < n_blocks { first_block } else { n_blocks }
+    let seen: Vec<bool> = Vec.filled(n_blocks - first, false)
+    let work: Vec<blood.cfg.BlockId> = seeds.clone()
+    loop {
+        let to = work.pop() ?? break
+        if targets.contains(to) { return true }
+        let ti = blood.Ordinal.index(to)
+        if ti >= n_blocks || ti < first_block {
+            if want is .Any { return true }
+            continue
+        }
+        let si = ti - first
+        if seen[si] { continue }
+        seen[si] = true
+        if cfg_term_matches_exit(b.blocks[ti].term, want) { return true }
+        work.append_move(b.successors(ti))
+    }
+    false
 }
 
 /// Whether evaluating a layer constructor argument starting at `start_bb` / `first_op` can leave
@@ -88,8 +128,7 @@ priv fn provide_arg_exited(s: State, start_bb: Option<blood.cfg.BlockId>, first_
     let Option.Some(sbb) = start_bb else { return false }
     let sbi = blood.Ordinal.index(sbb)
     let outer = v_outer_exits(s)
-    if provide_term_exits(s.b.blocks[sbi].term) { return true }
-    let seen: Vec<bool> = Vec.filled(s.b.blocks.len(), false)
+    if cfg_term_matches_exit(s.b.blocks[sbi].term, CfgExitWant.Any) { return true }
     let seeds: Vec<blood.cfg.BlockId> = blood.cfg.term_targets(s.b.blocks[sbi].term)
     if s.b.blocks[sbi].term is blood.cfg.Term.Open && !(s.b.at is .Some(cur) && cur == sbb) {
         if s.b.open_cont(sbi) is Option.Some(to) { seeds.push(to) }
@@ -112,22 +151,7 @@ priv fn provide_arg_exited(s: State, start_bb: Option<blood.cfg.BlockId>, first_
             _ => ()
         }
     }
-    let work: Vec<u64> = []
-    for to in seeds {
-        let ti = blood.Ordinal.index(to)
-        if ti >= seen.len() || ti < first_block || outer.contains(to) { return true }
-        if !seen[ti] { seen[ti] = true; work.push(ti) }
-    }
-    loop {
-        let bi = work.pop() ?? break
-        if provide_term_exits(s.b.blocks[bi].term) { return true }
-        for to in s.b.successors(bi) {
-            let ti = blood.Ordinal.index(to)
-            if ti >= seen.len() || ti < first_block || outer.contains(to) { return true }
-            if !seen[ti] { seen[ti] = true; work.push(ti) }
-        }
-    }
-    false
+    cfg_reaches_exit(s.b, seeds, first_block, outer, CfgExitWant.Any)
 }
 
 /// The steps from `at` on, then the body (`inner.expr`). A cleanup's scope is everything after

@@ -1,0 +1,223 @@
+/// Regression tests for `verify_bir_own`'s `BufGet { take: true }` / `BufSet { taken: true }`
+/// hole guard and indirect-hole lender tracking.
+namespace blood.prove;
+
+priv fn bt_verdict(m: compiler.BirModule, f: compiler.BirFunction) -> str {
+    try { verify_bir_own(m, f)?; "ok" }
+    catch { OwnInvalid { block, inst, rule, .. } => "${rule.name()}@${block}:${inst}" }
+}
+
+priv fn bt_trap() -> compiler.BirTerminator {
+    compiler.BirTerminator.Trap { kind: compiler.BirTrapKind.AssertionFailed, origin: Option.None }
+}
+
+priv fn bt_io() -> compiler.InstOwnership {
+    compiler.InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option.None, changes: [] }
+}
+
+priv fn bt_drop_reg(r: u32) -> compiler.InstOwnership {
+    compiler.InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option.Some(r), changes: [] }
+}
+
+priv fn bt_use_reg(r: u32) -> compiler.InstOwnership {
+    compiler.InstOwnership { dead_uses: [r], single_use_dead: [r], unused_def: Option.None, changes: [] }
+}
+
+priv fn bt_mod() -> compiler.BirModule {
+    let m = compiler.empty_module()
+    // 0=unit, 1=u64, 2=str, 3=buf<str>, 4=[str], 5=view buf<str>, 6=buf<buf<str>>, 7=[buf<str>].
+    m.types = [
+        compiler.BirTypeNode.Unit,
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 },
+        compiler.BirTypeNode.Str,
+        compiler.BirTypeNode.Buf { elem: 2 },
+        compiler.BirTypeNode.Slice { elem: 2 },
+        compiler.BirTypeNode.View { elem: 3 },
+        compiler.BirTypeNode.Buf { elem: 3 },
+        compiler.BirTypeNode.Slice { elem: 3 },
+    ]
+    m
+}
+
+test "verify_bir_own rejects aliasing uses, mismatched refills, and exits on open BufGet take" {
+    let m = bt_mod()
+    let no = compiler.RcFlags { borrowed: false, needs_zero: false }
+    let bor = compiler.RcFlags { borrowed: true, needs_zero: false }
+    let io = bt_io()
+    let uninit = compiler.SlotState.Uninit
+    let s0 = compiler.BirSlot { id: 0, name: "b", ty: 3, kind: compiler.BirSlotKind.Local, ownership: compiler.BirSlotOwn.Ordinary }
+    let s1 = compiler.BirSlot { id: 1, name: "stage", ty: 3, kind: compiler.BirSlotKind.Temp, ownership: compiler.BirSlotOwn.Ordinary }
+    // Regs: 0=u64(0), 1=str, 2=str, 3=buf<str>, 4=buf<str>, 5=unit, 6=u64(1),
+    // 7=[str], 8=view buf<str>, 9=buf<str>(bor).
+    let rts: Vec<u32> = [1, 2, 2, 3, 3, 0, 1, 4, 5, 3]
+    let rfs: Vec<compiler.RcFlags> = [no, no, no, no, no, no, no, no, no, bor]
+    let fresh = vo_inst(compiler.BirOp.BufNew { dst: 4, elem_ty: 2 }, Option.None)
+    let fill0 = vo_inst(compiler.BirOp.StorePlace { place: vo_root(0), src: 4 }, Option.Some(compiler.OwnershipOp.Fill { access: compiler.BirMem.Root { at: vo_root(0) }, src: compiler.BirValueUse.Consume { reg: 4 } }))
+    let fresh3 = vo_inst(compiler.BirOp.BufNew { dst: 3, elem_ty: 2 }, Option.None)
+    let fill1 = vo_inst(compiler.BirOp.StorePlace { place: vo_root(1), src: 3 }, Option.Some(compiler.OwnershipOp.Fill { access: compiler.BirMem.Root { at: vo_root(1) }, src: compiler.BirValueUse.Consume { reg: 3 } }))
+    let rep0 = vo_inst(compiler.BirOp.StorePlace { place: vo_root(0), src: 3 }, Option.Some(compiler.OwnershipOp.Replace { access: compiler.BirMem.Root { at: vo_root(0) }, src: compiler.BirValueUse.Consume { reg: 3 } }))
+    let c0 = vo_inst(compiler.BirOp.Const { dst: 0, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U64, bits: 0 } }, Option.None)
+    let c1 = vo_inst(compiler.BirOp.Const { dst: 6, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U64, bits: 1 } }, Option.None)
+    let take1 = vo_inst(compiler.BirOp.BufGet { dst: 1, source: compiler.BirBufRead.Place { place: vo_root(0) }, index: 0, bounds: compiler.Bounds.Checked, take: true }, Option.None)
+    let take2 = vo_inst(compiler.BirOp.BufGet { dst: 2, source: compiler.BirBufRead.Place { place: vo_root(0) }, index: 6, bounds: compiler.Bounds.Checked, take: true }, Option.None)
+    let set_ok = vo_inst(compiler.BirOp.BufSet { place: vo_root(0), index: 0, elem: 1, bounds: compiler.Bounds.Checked, taken: true }, Option.None)
+    let set_bad_idx = vo_inst(compiler.BirOp.BufSet { place: vo_root(0), index: 6, elem: 1, bounds: compiler.Bounds.Checked, taken: true }, Option.None)
+    let set_plain = vo_inst(compiler.BirOp.BufSet { place: vo_root(0), index: 0, elem: 1, bounds: compiler.Bounds.Checked, taken: false }, Option.None)
+    let drain0 = vo_inst(compiler.BirOp.BufDropFrom { place: vo_root(0), start: 6 }, Option.None)
+    let drain1 = vo_inst(compiler.BirOp.BufDropFrom { place: vo_root(1), start: 6 }, Option.None)
+    let mv0 = vo_inst(compiler.BirOp.TakeSlot { dst: 3, slot: 0 }, Option.Some(compiler.OwnershipOp.Take { dst: 3, access: compiler.BirMem.Root { at: vo_root(0) } }))
+    let st1 = vo_inst(compiler.BirOp.StorePlace { place: vo_root(1), src: 3 }, Option.Some(compiler.OwnershipOp.Fill { access: compiler.BirMem.Root { at: vo_root(1) }, src: compiler.BirValueUse.Consume { reg: 3 } }))
+    let hd = OwnRule.HoleAtDrop.name()
+    let hr = OwnRule.HoleAtReturn.name()
+
+    // Plain drop at inst 4 is refused.
+    assert bt_verdict(m, vo_fn([s0.clone()], rts.clone(), [fresh.clone(), fill0.clone(), c0.clone(), take1.clone(), vo_drop(vo_root(0)), vo_unit(5)], 5, rfs.clone(), [no], [uninit], [io.clone(), vo_filled(0, [4]), io.clone(), bt_drop_reg(1), vo_chg(0, uninit), io.clone()])) == "${hd}@0:4"
+    // Trap-terminated cases pin the exact offending instruction (no trailing DropSlot to mask it).
+    assert bt_verdict(m, vo_term_fn([], [s0.clone()], rts.clone(), [fresh.clone(), fill0.clone(), c0.clone(), take1.clone(), fresh3.clone(), rep0], 5, rfs.clone(), [no], [uninit], [io.clone(), vo_filled(0, [4]), io.clone(), bt_drop_reg(1), io.clone(), bt_use_reg(3)], bt_trap())) == "${hd}@0:5"
+    assert bt_verdict(m, vo_term_fn([], [s0.clone()], rts.clone(), [fresh.clone(), fill0.clone(), c0.clone(), take1.clone(), set_plain], 5, rfs.clone(), [no], [uninit], [io.clone(), vo_filled(0, [4]), io.clone(), io.clone(), bt_use_reg(1)], bt_trap())) == "${hd}@0:4"
+    let pop0 = vo_inst(compiler.BirOp.BufPop { dst: 2, place: vo_root(0), bounds: compiler.Bounds.Checked }, Option.None)
+    assert bt_verdict(m, vo_term_fn([], [s0.clone()], rts.clone(), [fresh.clone(), fill0.clone(), c0.clone(), take1.clone(), pop0], 5, rfs.clone(), [no], [uninit], [io.clone(), vo_filled(0, [4]), io.clone(), bt_drop_reg(1), bt_drop_reg(2)], bt_trap())) == "${hd}@0:4"
+    let trunc0 = vo_inst(compiler.BirOp.BufTruncate { place: vo_root(0), len: 0 }, Option.None)
+    assert bt_verdict(m, vo_term_fn([], [s0.clone()], rts.clone(), [fresh.clone(), fill0.clone(), c0.clone(), take1.clone(), trunc0], 5, rfs.clone(), [no], [uninit], [io.clone(), vo_filled(0, [4]), io.clone(), bt_drop_reg(1), io.clone()], bt_trap())) == "${hd}@0:4"
+    let push0 = vo_inst(compiler.BirOp.BufPush { place: vo_root(0), elem: 1 }, Option.None)
+    assert bt_verdict(m, vo_term_fn([], [s0.clone()], rts.clone(), [fresh.clone(), fill0.clone(), c0.clone(), take1.clone(), push0], 5, rfs.clone(), [no], [uninit], [io.clone(), vo_filled(0, [4]), io.clone(), io.clone(), bt_use_reg(1)], bt_trap())) == "${hd}@0:4"
+    let swap01 = vo_inst(compiler.BirOp.SwapPlaces { a: vo_root(0), b: vo_root(1) }, Option.None)
+    assert bt_verdict(m, vo_term_fn([], [s0.clone(), s1.clone()], rts.clone(), [fresh.clone(), fill0.clone(), fresh3, fill1, c0.clone(), take1.clone(), swap01], 5, rfs.clone(), [no, no], [uninit, uninit], [io.clone(), vo_filled(0, [4]), io.clone(), vo_filled(1, [3]), io.clone(), bt_drop_reg(1), io.clone()], bt_trap())) == "${hd}@0:6"
+    let slice0 = vo_inst(compiler.BirOp.BufSlice { dst: 7, elem_ty: 2, place: vo_root(0), start: 0, end: 6, bounds: compiler.Bounds.Checked, writable: true }, Option.None)
+    assert bt_verdict(m, vo_term_fn([], [s0.clone()], rts.clone(), [fresh.clone(), fill0.clone(), c0.clone(), c1.clone(), take1.clone(), slice0], 5, rfs.clone(), [no], [uninit], [io.clone(), vo_filled(0, [4]), io.clone(), io.clone(), bt_drop_reg(1), io.clone()], bt_trap())) == "${hd}@0:5"
+    let get_ro = vo_inst(compiler.BirOp.BufGet { dst: 2, source: compiler.BirBufRead.Place { place: vo_root(0) }, index: 0, bounds: compiler.Bounds.Checked, take: false }, Option.None)
+    assert bt_verdict(m, vo_term_fn([], [s0.clone()], rts.clone(), [fresh.clone(), fill0.clone(), c0.clone(), take1.clone(), get_ro], 5, rfs.clone(), [no], [uninit], [io.clone(), vo_filled(0, [4]), io.clone(), bt_drop_reg(1), bt_drop_reg(2)], bt_trap())) == "${hd}@0:4"
+    let lend0 = vo_inst(compiler.BirOp.LendPlace { dst: 8, place: vo_root(0) }, Option.None)
+    assert bt_verdict(m, vo_term_fn([], [s0.clone()], rts.clone(), [fresh.clone(), fill0.clone(), c0.clone(), take1.clone(), lend0], 5, rfs.clone(), [no], [uninit], [io.clone(), vo_filled(0, [4]), io.clone(), bt_drop_reg(1), io.clone()], bt_trap())) == "${hd}@0:4"
+    let load0 = vo_inst(compiler.BirOp.LoadPlace { dst: 9, place: vo_root(0) }, Option.Some(compiler.OwnershipOp.Read { dst: 9, access: compiler.BirMem.Root { at: vo_root(0) }, loan: 0 }))
+    assert bt_verdict(m, vo_term_fn([], [s0.clone()], rts.clone(), [fresh.clone(), fill0.clone(), c0.clone(), take1.clone(), load0], 5, rfs.clone(), [no], [uninit], [io.clone(), vo_filled(0, [4]), io.clone(), bt_drop_reg(1), io.clone()], bt_trap())) == "${hd}@0:4"
+    let call0 = vo_inst(compiler.BirOp.Call { dst: 5, callee: 0, args: [compiler.BirCallArg.ByPlace { place: vo_root(0), convention: compiler.ParamConvention.Inout }] }, Option.None)
+    assert bt_verdict(m, vo_term_fn([], [s0.clone()], rts.clone(), [fresh.clone(), fill0.clone(), c0.clone(), take1.clone(), call0], 5, rfs.clone(), [no], [uninit], [io.clone(), vo_filled(0, [4]), io.clone(), bt_drop_reg(1), io.clone()], bt_trap())) == "${hd}@0:4"
+
+    // Mismatched refill index, refill with no open take, and refill after two takes are refused.
+    assert bt_verdict(m, vo_term_fn([], [s0.clone()], rts.clone(), [fresh.clone(), fill0.clone(), c0.clone(), c1.clone(), take1.clone(), set_bad_idx], 5, rfs.clone(), [no], [uninit], [io.clone(), vo_filled(0, [4]), io.clone(), io.clone(), io.clone(), bt_use_reg(1)], bt_trap())) == "${hd}@0:5"
+    let pop1 = vo_inst(compiler.BirOp.BufPop { dst: 1, place: vo_root(0), bounds: compiler.Bounds.Checked }, Option.None)
+    assert bt_verdict(m, vo_term_fn([], [s0.clone()], rts.clone(), [fresh.clone(), fill0.clone(), c0.clone(), pop1, set_ok.clone()], 5, rfs.clone(), [no], [uninit], [io.clone(), vo_filled(0, [4]), io.clone(), io.clone(), bt_use_reg(1)], bt_trap())) == "${hd}@0:4"
+    assert bt_verdict(m, vo_term_fn([], [s0.clone()], rts.clone(), [fresh.clone(), fill0.clone(), c0.clone(), c1.clone(), take1.clone(), take2, set_ok.clone()], 5, rfs.clone(), [no], [uninit], [io.clone(), vo_filled(0, [4]), io.clone(), io.clone(), io.clone(), bt_drop_reg(2), bt_use_reg(1)], bt_trap())) == "${hd}@0:6"
+
+    // Taking from a constant buffer is refused as BorrowedWrite.
+    let take_const = vo_inst(compiler.BirOp.BufGet { dst: 1, source: compiler.BirBufRead.Const { def: 0, fields: [] }, index: 0, bounds: compiler.Bounds.Checked, take: true }, Option.None)
+    assert bt_verdict(m, vo_term_fn([], [], rts.clone(), [c0.clone(), take_const], 5, rfs.clone(), [], [], [io.clone(), bt_drop_reg(1)], bt_trap())) == "${OwnRule.BorrowedWrite.name()}@0:1"
+
+    // Return or interrupt with an open take is refused; trapping without dropping is accepted.
+    assert bt_verdict(m, vo_fn([s0.clone()], rts.clone(), [fresh.clone(), fill0.clone(), c0.clone(), take1.clone(), vo_unit(5)], 5, rfs.clone(), [no], [uninit], [io.clone(), vo_filled(0, [4]), io.clone(), bt_drop_reg(1), io.clone()])) == "${hr}@0:5"
+    assert bt_verdict(m, vo_term_fn([], [s0.clone()], rts.clone(), [fresh.clone(), fill0.clone(), c0.clone(), take1.clone()], 5, rfs.clone(), [no], [uninit], [io.clone(), vo_filled(0, [4]), io.clone(), bt_drop_reg(1)], compiler.BirTerminator.Interrupt { origin: Option.None })) == "${hr}@0:4"
+    assert bt_verdict(m, vo_term_fn([], [s0.clone()], rts.clone(), [fresh.clone(), fill0.clone(), c0.clone(), take1.clone()], 5, rfs.clone(), [no], [uninit], [io.clone(), vo_filled(0, [4]), io.clone(), bt_drop_reg(1)], bt_trap())) == "ok"
+
+    // Matching-index refill, direct BufDropFrom (start = 1), and TakeSlot -> BufDropFrom pass.
+    assert bt_verdict(m, vo_fn([s0.clone()], rts.clone(), [fresh.clone(), fill0.clone(), c0.clone(), take1.clone(), set_ok, vo_drop(vo_root(0)), vo_unit(5)], 5, rfs.clone(), [no], [uninit], [io.clone(), vo_filled(0, [4]), io.clone(), io.clone(), bt_use_reg(1), vo_chg(0, uninit), io.clone()])) == "ok"
+    assert bt_verdict(m, vo_fn([s0.clone()], rts.clone(), [fresh.clone(), fill0.clone(), c0.clone(), c1.clone(), take1.clone(), drain0, vo_drop(vo_root(0)), vo_unit(5)], 5, rfs.clone(), [no], [uninit], [io.clone(), vo_filled(0, [4]), io.clone(), io.clone(), bt_drop_reg(1), io.clone(), vo_chg(0, uninit), io.clone()])) == "ok"
+    assert bt_verdict(m, vo_fn([s0.clone(), s1.clone()], rts.clone(), [fresh.clone(), fill0.clone(), c0.clone(), c1, take1.clone(), mv0.clone(), st1.clone(), drain1, vo_drop(vo_root(1)), vo_unit(5)], 5, rfs.clone(), [no, no], [uninit, uninit], [io.clone(), vo_filled(0, [4]), io.clone(), io.clone(), bt_drop_reg(1), vo_chg(0, uninit), vo_filled(1, [3]), io.clone(), vo_chg(1, uninit), io.clone()])) == "ok"
+    assert bt_verdict(m, vo_term_fn([], [s0, s1], rts, [fresh, fill0, c0, take1, mv0, st1], 5, rfs, [no, no], [uninit, uninit], [io.clone(), vo_filled(0, [4]), io.clone(), bt_drop_reg(1), vo_chg(0, uninit), vo_filled(1, [3])], bt_trap())) == "${hd}@0:4"
+}
+
+test "verify_bir_own keeps lender slot protected while an indirect slice BufGet take is open" {
+    let m = bt_mod()
+    let no = compiler.RcFlags { borrowed: false, needs_zero: false }
+    let bor = compiler.RcFlags { borrowed: true, needs_zero: false }
+    let io = bt_io()
+    let uninit = compiler.SlotState.Uninit
+    let s0 = compiler.BirSlot { id: 0, name: "outer", ty: 6, kind: compiler.BirSlotKind.Local, ownership: compiler.BirSlotOwn.Ordinary }
+    let s1 = compiler.BirSlot { id: 1, name: "sl", ty: 7, kind: compiler.BirSlotKind.Local, ownership: compiler.BirSlotOwn.Ordinary }
+    // Regs: 0=u64(0), 1=u64(1), 2=buf<buf<str>>, 3=[buf<str>], 4=str, 5=unit, 6=buf<str>(bor).
+    let rts: Vec<u32> = [1, 1, 6, 7, 2, 0, 3]
+    let rfs: Vec<compiler.RcFlags> = [no, no, no, no, no, no, bor]
+    let c0 = vo_inst(compiler.BirOp.Const { dst: 0, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U64, bits: 0 } }, Option.None)
+    let c1 = vo_inst(compiler.BirOp.Const { dst: 1, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U64, bits: 1 } }, Option.None)
+    let fresh = vo_inst(compiler.BirOp.BufNew { dst: 2, elem_ty: 3 }, Option.None)
+    let fill0 = vo_inst(compiler.BirOp.StorePlace { place: vo_root(0), src: 2 }, Option.Some(compiler.OwnershipOp.Fill { access: compiler.BirMem.Root { at: vo_root(0) }, src: compiler.BirValueUse.Consume { reg: 2 } }))
+    let mk_sl = vo_inst(compiler.BirOp.BufSlice { dst: 3, elem_ty: 3, place: vo_root(0), start: 0, end: 1, bounds: compiler.Bounds.Checked, writable: true }, Option.None)
+    let fill1 = vo_inst(compiler.BirOp.StorePlace { place: vo_root(1), src: 3 }, Option.Some(compiler.OwnershipOp.Fill { access: compiler.BirMem.Root { at: vo_root(1) }, src: compiler.BirValueUse.Acquire { reg: 3 } }))
+    let sl0 = compiler.BirPlace { root: 1, projections: [compiler.BirProj.Index { index: 0, elem_ty: 3, bounds: compiler.Bounds.Checked }] }
+    let take_sl = vo_inst(compiler.BirOp.BufGet { dst: 4, source: compiler.BirBufRead.Place { place: sl0.clone() }, index: 0, bounds: compiler.Bounds.Checked, take: true }, Option.None)
+    let set_sl = vo_inst(compiler.BirOp.BufSet { place: sl0, index: 0, elem: 4, bounds: compiler.Bounds.Checked, taken: true }, Option.None)
+    let read0 = vo_inst(compiler.BirOp.BufGet { dst: 6, source: compiler.BirBufRead.Place { place: vo_root(0) }, index: 0, bounds: compiler.Bounds.Checked, take: false }, Option.None)
+    let rfs_own6 = rfs.clone(); rfs_own6[6] = no
+    let lk = OwnRule.LenderKilled.name()
+    let hd = OwnRule.HoleAtDrop.name()
+    let init_s1 = vo_chg(1, compiler.SlotState.Init)
+
+    // Dropping or reading `s0` after `s1` dies, before `Trap`, is refused while `s1[0]` is open.
+    assert bt_verdict(m, vo_term_fn([], [s0.clone(), s1.clone()], rts.clone(), [c0.clone(), c1.clone(), fresh.clone(), fill0.clone(), mk_sl.clone(), fill1.clone(), take_sl.clone(), vo_drop(vo_root(0))], 5, rfs.clone(), [no, no], [uninit, uninit], [io.clone(), io.clone(), io.clone(), vo_filled(0, [2]), io.clone(), init_s1.clone(), bt_drop_reg(4), vo_chg(0, uninit)], bt_trap())) == "${lk}@0:7"
+    assert bt_verdict(m, vo_term_fn([], [s0.clone(), s1.clone()], rts.clone(), [c0.clone(), c1.clone(), fresh.clone(), fill0.clone(), mk_sl.clone(), fill1.clone(), take_sl.clone(), read0], 5, rfs_own6.clone(), [no, no], [uninit, uninit], [io.clone(), io.clone(), io.clone(), vo_filled(0, [2]), io.clone(), init_s1.clone(), bt_drop_reg(4), bt_drop_reg(6)], bt_trap())) == "${lk}@0:7"
+    // An `Inout` call with empty `call_muts` may still read `s0`, so it is refused while open.
+    let call_ro = vo_inst(compiler.BirOp.Call { dst: 5, callee: 0, args: [compiler.BirCallArg.ByPlace { place: vo_root(0), convention: compiler.ParamConvention.Inout }] }, Option.None)
+    let f_cm = vo_term_fn([], [s0.clone(), s1.clone()], rts.clone(), [c0.clone(), c1.clone(), fresh.clone(), fill0.clone(), mk_sl.clone(), fill1.clone(), take_sl.clone(), call_ro.clone()], 5, rfs.clone(), [no, no], [uninit, uninit], [io.clone(), io.clone(), io.clone(), vo_filled(0, [2]), io.clone(), init_s1.clone(), bt_drop_reg(4), io.clone()], bt_trap())
+    f_cm.call_muts = [compiler.BirCallMut { callee: 0, args: [[]] }]
+    assert bt_verdict(m, f_cm) == "${lk}@0:7"
+    // Same for a tuple `(buf<buf<str>>, u64)` whose `call_muts` names only disjoint field 1.
+    let mt = bt_mod()
+    mt.types.push(compiler.BirTypeNode.Tuple { items: [6, 1] })
+    let st0 = compiler.BirSlot { id: 0, name: "pair", ty: 8, kind: compiler.BirSlotKind.Local, ownership: compiler.BirSlotOwn.Ordinary }
+    let st0_a = compiler.BirPlace { root: 0, projections: [compiler.BirProj.Field { field_idx: 0, field_ty: 6 }] }
+    let rts_t = rts.clone(); rts_t.push(8)
+    let rfs_t = rfs.clone(); rfs_t.push(no)
+    let mk_tup = vo_inst(compiler.BirOp.MakeTuple { dst: 7, ty: 8, elems: [2, 0] }, Option.None)
+    let fill_t = vo_inst(compiler.BirOp.StorePlace { place: vo_root(0), src: 7 }, Option.Some(compiler.OwnershipOp.Fill { access: compiler.BirMem.Root { at: vo_root(0) }, src: compiler.BirValueUse.Consume { reg: 7 } }))
+    let mk_sl_a = vo_inst(compiler.BirOp.BufSlice { dst: 3, elem_ty: 3, place: st0_a, start: 0, end: 1, bounds: compiler.Bounds.Checked, writable: true }, Option.None)
+    let f_disj = vo_term_fn([], [st0, s1.clone()], rts_t, [c0.clone(), c1.clone(), fresh.clone(), mk_tup, fill_t, mk_sl_a, fill1.clone(), take_sl.clone(), call_ro], 5, rfs_t, [no, no], [uninit, uninit], [io.clone(), io.clone(), io.clone(), bt_use_reg(2), vo_filled(0, [7]), io.clone(), init_s1.clone(), bt_drop_reg(4), io.clone()], bt_trap())
+    f_disj.call_muts = [compiler.BirCallMut { callee: 0, args: [[[compiler.BirMutStep.Field { field_idx: 1 }]]] }]
+    assert bt_verdict(mt, f_disj) == "${lk}@0:8"
+    // Distinct aliasing nested `BufGet { take: true }` (`s0` vs `s0[0]`) fails in either order.
+    let s0_0 = compiler.BirPlace { root: 0, projections: [compiler.BirProj.Index { index: 0, elem_ty: 3, bounds: compiler.Bounds.Checked }] }
+    let take_outer = vo_inst(compiler.BirOp.BufGet { dst: 6, source: compiler.BirBufRead.Place { place: vo_root(0) }, index: 0, bounds: compiler.Bounds.Checked, take: true }, Option.None)
+    let take_inner = vo_inst(compiler.BirOp.BufGet { dst: 4, source: compiler.BirBufRead.Place { place: s0_0 }, index: 0, bounds: compiler.Bounds.Checked, take: true }, Option.None)
+    assert bt_verdict(m, vo_term_fn([], [s0.clone()], rts.clone(), [c0.clone(), fresh.clone(), fill0.clone(), take_outer.clone(), take_inner.clone()], 5, rfs_own6.clone(), [no], [uninit], [io.clone(), io.clone(), vo_filled(0, [2]), bt_drop_reg(6), bt_drop_reg(4)], bt_trap())) == "${hd}@0:4"
+    assert bt_verdict(m, vo_term_fn([], [s0.clone()], rts.clone(), [c0.clone(), fresh.clone(), fill0.clone(), take_inner, take_outer], 5, rfs_own6, [no], [uninit], [io.clone(), io.clone(), vo_filled(0, [2]), bt_drop_reg(4), bt_drop_reg(6)], bt_trap())) == "${hd}@0:4"
+    // Closing `s1[0]` with matching-index `BufSet { taken: true }` releases the lender mark.
+    assert bt_verdict(m, vo_fn([s0, s1], rts, [c0, c1, fresh, fill0, mk_sl, fill1, take_sl, set_sl, vo_drop(vo_root(0)), vo_unit(5)], 5, rfs, [no, no], [uninit, uninit], [io.clone(), io.clone(), io.clone(), vo_filled(0, [2]), io.clone(), init_s1, io.clone(), bt_use_reg(4), vo_chg(0, uninit), io])) == "ok"
+}
+
+test "verify_bir_own joins BufGet take states across branches to Many on mismatch" {
+    let m = bt_mod()
+    m.types.push(compiler.BirTypeNode.Bool)
+    let no = compiler.RcFlags { borrowed: false, needs_zero: false }
+    let io = bt_io()
+    let init = compiler.SlotState.Init
+    let uninit = compiler.SlotState.Uninit
+    let s0 = compiler.BirSlot { id: 0, name: "b", ty: 6, kind: compiler.BirSlotKind.Local, ownership: compiler.BirSlotOwn.Ordinary }
+    // Regs: 0=u64(0), 1=u64(1), 2=bool, 3..5=buf<str>, 6=unit, 7=buf<buf<str>>.
+    let rts: Vec<u32> = [1, 1, 8, 3, 3, 3, 0, 6]
+    let rfs: Vec<compiler.RcFlags> = [no, no, no, no, no, no, no, no]
+    let fresh = vo_inst(compiler.BirOp.BufNew { dst: 7, elem_ty: 3 }, Option.None)
+    let fill0 = vo_inst(compiler.BirOp.StorePlace { place: vo_root(0), src: 7 }, Option.Some(compiler.OwnershipOp.Fill { access: compiler.BirMem.Root { at: vo_root(0) }, src: compiler.BirValueUse.Consume { reg: 7 } }))
+    let c0 = vo_inst(compiler.BirOp.Const { dst: 0, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U64, bits: 0 } }, Option.None)
+    let c1 = vo_inst(compiler.BirOp.Const { dst: 1, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U64, bits: 1 } }, Option.None)
+    let cb = vo_inst(compiler.BirOp.Const { dst: 2, value: compiler.BirLiteral.Bool { value: true } }, Option.None)
+    let t_r0_a = vo_inst(compiler.BirOp.BufGet { dst: 3, source: compiler.BirBufRead.Place { place: vo_root(0) }, index: 0, bounds: compiler.Bounds.Checked, take: true }, Option.None)
+    let t_r0_b = vo_inst(compiler.BirOp.BufGet { dst: 4, source: compiler.BirBufRead.Place { place: vo_root(0) }, index: 0, bounds: compiler.Bounds.Checked, take: true }, Option.None)
+    let t_r1_b = vo_inst(compiler.BirOp.BufGet { dst: 4, source: compiler.BirBufRead.Place { place: vo_root(0) }, index: 1, bounds: compiler.Bounds.Checked, take: true }, Option.None)
+    let mk_s = vo_inst(compiler.BirOp.BufNew { dst: 5, elem_ty: 2 }, Option.None)
+    let set0 = vo_inst(compiler.BirOp.BufSet { place: vo_root(0), index: 0, elem: 5, bounds: compiler.Bounds.Checked, taken: true }, Option.None)
+    let hd = OwnRule.HoleAtDrop.name()
+    // One(r0) + Clean -> Many; One(r0) + One(r1) -> Many; One(r0) + One(r0) -> One(r0).
+    let cases: Vec<(Vec<compiler.BirInst>, Vec<compiler.InstOwnership>, str)> = [
+        ([], [], "${hd}@3:1"),
+        ([t_r1_b], [bt_drop_reg(4)], "${hd}@3:1"),
+        ([t_r0_b], [bt_drop_reg(4)], "ok"),
+    ]
+    for (else_insts, else_own, want) in cases {
+        let f = vo_blocks_fn(
+            [s0.clone()], rts.clone(), 0,
+            [
+                compiler.BirBlock { id: 0, label: "b0", insts: [fresh.clone(), fill0.clone(), c0.clone(), c1.clone(), cb.clone()], term: compiler.BirTerminator.Branch { cond: 2, then_bb: 1, else_bb: 2, weights: Option.None }, loop_origin: Option.None },
+                compiler.BirBlock { id: 1, label: "b1", insts: [t_r0_a.clone()], term: compiler.BirTerminator.Jump { target: 3 }, loop_origin: Option.None },
+                compiler.BirBlock { id: 2, label: "b2", insts: else_insts.clone(), term: compiler.BirTerminator.Jump { target: 3 }, loop_origin: Option.None },
+                compiler.BirBlock { id: 3, label: "b3", insts: [mk_s.clone(), set0.clone(), vo_drop(vo_root(0)), vo_unit(6)], term: compiler.BirTerminator.Return { value: 6, origin: Option.None }, loop_origin: Option.None },
+            ],
+            rfs.clone(), [no],
+            [
+                compiler.BlockOwnership { dead_on_entry: [], entry: [uninit], insts: [io.clone(), vo_filled(0, [7]), io.clone(), io.clone(), io.clone()] },
+                compiler.BlockOwnership { dead_on_entry: [], entry: [init], insts: [bt_drop_reg(3)] },
+                compiler.BlockOwnership { dead_on_entry: [], entry: [init], insts: else_own.clone() },
+                compiler.BlockOwnership { dead_on_entry: [], entry: [init], insts: [io.clone(), bt_use_reg(5), vo_chg(0, uninit), io.clone()] },
+            ],
+        )
+        assert bt_verdict(m, f) == want
+    }
+}

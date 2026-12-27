@@ -541,7 +541,12 @@ priv fn write_buf_str_intrinsic(ctx: IntrinsicCtx, row: blood.intrinsics.Intrins
         | blood.intrinsics.IntrinsicId.BufStrView => { write_buf_read_intrinsic(ctx, dt, row, mut out)?; return }
         blood.intrinsics.IntrinsicId.BufGet => { write_buf_get_intrinsic(ctx, dt, mut out)?; return }
         blood.intrinsics.IntrinsicId.BufPop => compiler.BirOp.BufPop { dst, place: write_site_arg(ctx.env, ctx.g, ctx.args[0])?, bounds: compiler.Bounds.Checked }
-        blood.intrinsics.IntrinsicId.BufSet => { write_unit_after(compiler.BirOp.BufSet { place: write_site_arg(ctx.env, ctx.g, ctx.args[0])?, index: write_arg(ctx.args[1])?, elem: write_arg(ctx.args[2])?, bounds: compiler.Bounds.Checked, taken: op_buf_refill(ctx.env, ctx.oi) }, dst, ctx.origin, mut out); return }
+        blood.intrinsics.IntrinsicId.BufSet => {
+            let refill = op_buf_refill(ctx.env, ctx.oi)
+            let index = match refill { Option.Some(at) => write_id(at), Option.None => write_arg(ctx.args[1])? }
+            write_unit_after(compiler.BirOp.BufSet { place: write_site_arg(ctx.env, ctx.g, ctx.args[0])?, index, elem: write_arg(ctx.args[2])?, bounds: compiler.Bounds.Checked, taken: refill is Option.Some }, dst, ctx.origin, mut out)
+            return
+        }
         blood.intrinsics.IntrinsicId.BufPush => { write_unit_after(compiler.BirOp.BufPush { place: write_site_arg(ctx.env, ctx.g, ctx.args[0])?, elem: write_arg(ctx.args[1])? }, dst, ctx.origin, mut out); return }
         blood.intrinsics.IntrinsicId.BufPushWithinCap => {
             let compiler.BirTypeNode.Enum { def } = ctx.env.module.types[dt.to_u64()] else { fail WriteGap.Shape }
