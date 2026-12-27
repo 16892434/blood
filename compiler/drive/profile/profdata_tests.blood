@@ -1098,7 +1098,7 @@ test "profile merge: end-to-end mock llvm-profdata, sidecar symlink fallback, an
         std.os.replace_file(ro_vp.clone(), pgo_vintage_seal(stamp.clone()).view_of(), .RenameOnly)?
         let .Some(ro_stamp) = blood.emit.stamp_output_file(ro_bin.clone(), mut disk) else { assert false; return }
         let ro_rec = blood.emit.OutputReceipt { primary: ro_stamp.clone(), companions: [], absent: [] }
-        assert blood.emit.verify_output_artifact(ro_bin.clone(), ro_rec, mut disk)
+        assert blood.emit.verify_output_artifact(ro_bin.clone(), ro_rec, mut disk) is .Hit
         assert (try std.os.lstat(ro_vp.clone())).is_ok()
         let wrong_digest = blood.Hash { a: ro_stamp.digest.a ^ 1u64, b: ro_stamp.digest.b, c: ro_stamp.digest.c, d: ro_stamp.digest.d }
         assert blood.emit.retire_output_pgo_vintage_if_primary(ro_bin.clone(), wrong_digest, .Some(ro_stamp.mode), mut disk) is .PrimaryChanged
