@@ -487,6 +487,7 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     } else {
         if target_is_windows(target) {
             push_windows_f16_libcalls(mut out)
+            push_windows_i128_div_libcalls(mut out, target)
         }
         if mode is .HostExport && rt_tls_uses_accessor(RtMode.Shared, target) {
             push_shared_tls_accessors(mut out, link)
