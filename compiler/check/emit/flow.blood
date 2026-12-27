@@ -756,13 +756,33 @@ priv fn CfgBuilder.fallible_landings(mut b: CfgBuilder, errors: Vec<blood.SlotPa
     (landings, ok)
 }
 
+/// Which side edges `CfgBuilder.successors_in` includes alongside terminators, open continuations,
+/// inline-closure stubs, and settled defer raise stubs.
+@derive(Copy, Eq)
+pub enum SuccEdges {
+    /// Include `block_calls` `leave`/`fail_leave` and `DeferExpansion.outer` splice chains.
+    All
+    /// Omit `block_calls` `leave`/`fail_leave` and `DeferExpansion.outer` splice chains (used when
+    /// testing whether this body's own control flow can reach a loop exit, return, or raise).
+    Direct
+}
+
 /// A block's successors while the graph is open: its terminator's, or for a block still Open that a
 /// settle-later gap or a defer run will fill, where that fill goes on to (open_cont), and the
 /// side successors no terminator names (side_successors).
 pub fn CfgBuilder.successors(b: CfgBuilder, i: u64) -> Vec<blood.cfg.BlockId> {
-    let out = b.side_successors(i)
-    if !(b.blocks[i].term is blood.cfg.Term.Open) { out.append_move(blood.cfg.term_targets(b.blocks[i].term)) }
-    else if b.open_cont(i) is .Some(cont) { out.push(cont) }
+    b.successors_in(i, .All)
+}
+
+/// Like `successors`, filtered by `edges`.
+pub fn CfgBuilder.successors_in(b: CfgBuilder, i: u64, edges: SuccEdges) -> Vec<blood.cfg.BlockId> {
+    let out = b.op_successors(i, edges)
+    if b.blocks[i].term is blood.cfg.Term.Open {
+        out.append_move(b.open_side(i, edges))
+        if b.open_cont(i) is .Some(cont) { out.push(cont) }
+    } else {
+        out.append_move(blood.cfg.term_targets(b.blocks[i].term))
+    }
     out
 }
 
@@ -778,16 +798,16 @@ pub fn CfgBuilder.open_cont(b: CfgBuilder, i: u64) -> Option<blood.cfg.BlockId> 
 /// a block formal's exit chains and loop step (op_successors), and for an Open gap or defer run
 /// entry its fill's other exits (open_side).
 pub fn CfgBuilder.side_successors(b: CfgBuilder, i: u64) -> Vec<blood.cfg.BlockId> {
-    let out = b.op_successors(i)
-    if b.blocks[i].term is blood.cfg.Term.Open { out.append_move(b.open_side(i)) }
+    let out = b.op_successors(i, .All)
+    if b.blocks[i].term is blood.cfg.Term.Open { out.append_move(b.open_side(i, .All)) }
     out
 }
 
 /// An Open gap's or defer run's exits besides its continuation. A block literal in a gap reaches
-/// its stubs. A defer run still to be filled reaches its action's raise stubs and the chains its
-/// action's block calls leave by (`DeferExpansion.outer`): an inner defer's run in them holds
-/// calls an enclosing run's copy must find (`defer { defer { a() }; defer { b() } }`).
-priv fn CfgBuilder.open_side(b: CfgBuilder, i: u64) -> Vec<blood.cfg.BlockId> {
+/// its stubs. A defer run still to be filled reaches its action's raise stubs and, under
+/// `SuccEdges.All`, the chains its action's block calls leave by (`DeferExpansion.outer`): an
+/// inner defer's run in them holds calls an enclosing run's copy must find.
+priv fn CfgBuilder.open_side(b: CfgBuilder, i: u64, edges: SuccEdges) -> Vec<blood.cfg.BlockId> {
     let id: blood.cfg.BlockId = blood.Ordinal.of(i)
     let out: Vec<blood.cfg.BlockId> = []
     for g in b.gaps {
@@ -800,24 +820,28 @@ priv fn CfgBuilder.open_side(b: CfgBuilder, i: u64) -> Vec<blood.cfg.BlockId> {
         for e in tpl.expansions {
             if e.entry_bb != id { continue }
             for r in e.raises { out.push(r.1) }
-            for o in e.outer {
-                if o.leave is Option.Some(c) { out.push(c.entry); out.push(c.last) }
-                if o.fail is Option.Some(c) { out.push(c.entry); out.push(c.last) }
+            if edges is .All {
+                for o in e.outer {
+                    if o.leave is Option.Some(c) { out.push(c.entry); out.push(c.last) }
+                    if o.fail is Option.Some(c) { out.push(c.entry); out.push(c.last) }
+                }
             }
             return out
         }
     }
     out
 }
-priv fn CfgBuilder.op_successors(b: CfgBuilder, i: u64) -> Vec<blood.cfg.BlockId> {
+priv fn CfgBuilder.op_successors(b: CfgBuilder, i: u64, edges: SuccEdges) -> Vec<blood.cfg.BlockId> {
     let out: Vec<blood.cfg.BlockId> = []
     for id in b.blocks[i].ops {
         match b.g.op_view(id) {
             blood.cfg.Op.Closure { closure, .. } => if b.g.closure_view(closure).inline is Option.Some(meta) { for s in meta.stubs { out.push(s.to) } }
             blood.cfg.Op.Call => for bc in b.g.block_calls {
                 if bc.op != id { continue }
-                if bc.leave is Option.Some(c) { out.push(c.entry); out.push(c.last) }
-                if bc.fail_leave is Option.Some(c) { out.push(c.entry); out.push(c.last) }
+                if edges is .All {
+                    if bc.leave is Option.Some(c) { out.push(c.entry); out.push(c.last) }
+                    if bc.fail_leave is Option.Some(c) { out.push(c.entry); out.push(c.last) }
+                }
                 if bc.step is Option.Some(s) {
                     if s.brk is Option.Some(value) { out.push(value) }
                     if s.cont is Option.Some(value) { out.push(value) }
