@@ -1332,11 +1332,20 @@ priv layer NoUnameProcess: std.sys.Process {
     fn exit(_code: u8) { () }
 }
 
-test "receipt_identity fails closed when uname is unavailable" {
+test "receipt_identity resolves runner without spawning uname" {
+    assert uname_os_for(.Linux) == "Linux"
+    assert uname_os_for(.MacOs) == "Darwin"
+    assert uname_os_for(.Windows) == "Windows_NT"
+    assert uname_os_for(.Wasm) == "Wasm"
+    assert uname_arch_for(.Linux, .X86_64) == "x86_64"
+    assert uname_arch_for(.Linux, .Aarch64) == "aarch64"
+    assert uname_arch_for(.MacOs, .Aarch64) == "arm64"
+    assert uname_arch_for(.Windows, .X86_64) == "x86_64"
+    let .Some(arch) = host_uname_arch() else { assert false; return }
     let res: Result<ReceiptIdentity, str> = provide { NoUnameProcess, FakeStrobeEnv } { receipt_identity() }
     match res {
-        .Ok(_) => assert false,
-        .Err(msg) => assert std.text.contains(msg, "uname failed"),
+        .Ok(id) => assert id.runner == "${host_uname_os()}-${arch}",
+        .Err(_) => assert false,
     }
 }
 
