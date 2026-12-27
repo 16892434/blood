@@ -197,13 +197,16 @@ test "spliced inline block calling a captured callable twice on generic mut T do
     assert use_buf2.verdict == "accepted"
     assert use_node.verdict == "accepted"
 
-    // Reading a multi-element field under a catch-all root keeps loans stored on its uncollapsed
-    // `extra_view_paths` descendant when the collapsed path is interned without a view slot.
+    // Reading a multi-element field under a catch-all root keeps loans stored on uncollapsed or
+    // partially collapsed `extra_view_paths` slots when the 1-element path has no view slot.
     let wide_fields = ""
     for i in 0u64..256u64 { wide_fields.push("pub f${i}: [u64], ") }
     let wide_src = "namespace p;\n@derive(Copy) struct Cell { data: [u64] }\n@derive(Copy) struct Outer { b: Cell }\nstruct Wide { ${wide_fields}a: [[Outer; 1]; 1] }\nfn set_data(mut dst: [u64], v: [u64]) { dst = v }\nfn peek(a: [[Outer; 1]; 1]) -> [u64] { a[0][0].b.data }\nfn bad(mut w: Wide, ro: [u64]) { let _ = peek(w.a); set_data(mut w.a[0][0].b.data, ro); let c = w.a[0][0].b; c.data[0] = 1u64 }\n"
     let wide_bad = compile_probe_closed(wide_src, ".bad")?
     assert wide_bad.verdict == "cannot_mutate_immutable_borrow"
+    let wide3_src = "namespace p;\n@derive(Copy) struct Outer { b: [u64] }\nstruct Wide { ${wide_fields}a: [[[Outer; 1]; 1]; 1] }\nfn set_data2(mut dst: [[Outer; 1]; 1], v: [u64]) { dst = [[Outer { b: v }]] }\nfn peek(a: [[[Outer; 1]; 1]; 1]) -> [u64] { a[0][0][0].b }\nfn bad3(mut w: Wide, ro: [u64]) { let _ = peek(w.a); set_data2(mut w.a[0], ro); let s = w.a[0][0][0].b; s[0] = 1u64 }\n"
+    let wide_bad3 = compile_probe_closed(wide3_src, ".bad3")?
+    assert wide_bad3.verdict == "cannot_mutate_immutable_borrow"
     let wide_fn = compile_probe_closed("namespace p;\npub struct WF { ${wide_fields}pub fns: buf<fn() -> ()> }\nfn id<T>(move x: T) -> T { x }\npub fn use_wf(move w: WF, g: fn() -> ()) { std.buf_push<fn() -> ()>(mut w.fns, move g); let w2 = id<WF>(move w); w2.f0[0] = 1u64 }\n", ".use_wf")?
     assert wide_fn.verdict == "accepted"
 }
