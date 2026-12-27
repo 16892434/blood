@@ -16,7 +16,7 @@ priv fn tramp_abort_block(mut out: str, m: BirModule, mut memo: EmitMemo, target
     out.push("cb_abort:\n")
     if m.uses_arena { out.push("  br i1 %cb_arena_owned, label %cb_abort_out, label %cb_abort_ret\ncb_abort_out:\n  call void ${cb_arena_exit_sym()}()\n  br label %cb_abort_ret\ncb_abort_ret:\n") }
     push_cb_sentinel_pop(mut out, embeds_eh, mask_node, pal)
-    if cdylib_firewall(rt_mode, target) { push_cb_jmp_restore(mut out, "abort") }
+    if cdylib_firewall(rt_mode, target) { push_cb_jmp_restore(mut out, rt_mode, target, "abort") }
     out.push(export_cont_restore_from_ptr_ir(rt_mode, target, "cba", "%cb_csave", "cba_done"))
     out.push("cba_done:\n")
     out.push(ret_ir)
@@ -24,7 +24,7 @@ priv fn tramp_abort_block(mut out: str, m: BirModule, mut memo: EmitMemo, target
     // initialized, so only the arena ownership flag and firewall state saved in `head` are live.
     out.push("cb_abort_pre:\n")
     if m.uses_arena { out.push("  br i1 %cb_arena_owned, label %cb_abpre_out, label %cb_abpre_ret\ncb_abpre_out:\n  call void ${cb_arena_exit_sym()}()\n  br label %cb_abpre_ret\ncb_abpre_ret:\n") }
-    if cdylib_firewall(rt_mode, target) { push_cb_jmp_restore(mut out, "abpre") }
+    if cdylib_firewall(rt_mode, target) { push_cb_jmp_restore(mut out, rt_mode, target, "abpre") }
     out.push(ret_ir)
 }
 
@@ -379,7 +379,7 @@ pub fn trampoline_for(mut rows: Vec<EmitRow>, m: BirModule, mut memo: EmitMemo, 
     tramp_arena_restore(mut out, m, flags)
     if m.uses_arena { out.push("  br i1 %cb_arena_owned, label %cb_arena_out, label %cb_ret\ncb_arena_out:\n  call void ${cb_arena_exit_sym()}()\n  br label %cb_ret\ncb_ret:\n") }
     push_cb_sentinel_pop(mut out, embeds_eh, mask_node, pal)
-    if guard_jmp { push_cb_jmp_restore(mut out, "ret") }
+    if guard_jmp { push_cb_jmp_restore(mut out, rt_mode, target, "ret") }
     out.push(export_cont_restore_from_ptr_ir(rt_mode, target, "cbr", "%cb_csave", "cbr_done"))
     out.push("cbr_done:\n")
     match result { .Some(v) => out.push("  ret $rt $v\n"), .None => out.push("  ret void\n") }
@@ -394,7 +394,7 @@ pub fn trampoline_for(mut rows: Vec<EmitRow>, m: BirModule, mut memo: EmitMemo, 
                 out.push(cb_cont_clear_ir(rt_mode, target, "cbec"))
                 out.push("  br i1 %cb_arena_owned, label %cb_eh_arena_out, label %cb_eh_ret\ncb_eh_arena_out:\n  call void ${cb_arena_exit_sym()}()\n  br label %cb_eh_ret\ncb_eh_ret:\n")
             }
-            push_cb_jmp_restore(mut out, "eh")
+            push_cb_jmp_restore(mut out, rt_mode, target, "eh")
             if m.uses_arena {
                 out.push(export_cont_restore_from_ptr_ir(rt_mode, target, "cber", "%cb_csave", "cber_done"))
                 out.push("cber_done:\n")
