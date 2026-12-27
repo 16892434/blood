@@ -817,11 +817,12 @@ priv fn flow_collect_effects(ctx: FlowSolveCtx, loans: LoanTable, slabs: FlowSla
                     let place = ctx.g.use_site(site).place
                     let base = flow_path(ctx.g, ctx.domains, place)
                     if mut_formal_handle_step(ctx.g, ctx.env, ctx.g.place(place).ty) is .Some(step) {
-                        flow_note_write_into(ctx.g, ctx.env, ctx.domains, loans, cur, oi.to_u32(), base, [step], false, mut param_changes)?
+                        flow_note_write_into(ctx.g, ctx.env, ctx.domains, .Some(ctx.mode), loans, cur, oi.to_u32(), base, [step], false, mut param_changes)?
                     }
                     for written in oracle_closure_changes(ctx.oracle, closure, k) {
                         let is_trunc = flow_steps_end_synth_deref(ctx.g, ctx.env, ctx.domains, base, written.steps)
-                        flow_note_write_at_into(FlowWriteCtx { g: ctx.g, env: ctx.env, d: ctx.domains, loans, cur }, oi.to_u32(), base, written.steps, WriteTarget.WholePlaceMut, if is_trunc { WriteTrunc.SynthDeref } else { WriteTrunc.Exact }, mut call_writes.memo, mut param_changes)?
+                        let wctx = FlowWriteCtx { g: ctx.g, env: ctx.env, d: ctx.domains, loans, cur, mode: .Some(ctx.mode) }
+                        flow_note_write_at_into(wctx, oi.to_u32(), base, written.steps, .WholePlaceMut, if is_trunc { .SynthDeref } else { .Exact }, mut call_writes.memo, mut param_changes)?
                     }
                 }
             }
@@ -853,7 +854,7 @@ priv fn flow_record_op_touches(ctx: FlowSolveCtx, loans: LoanTable, cur: StateCu
             // the argument's own borrowed handle is unconditionally writable.
             if ctx.g.ops.rows[oi] is blood.cfg.Op.SpliceMut { site } {
                 if mut_formal_handle_step(ctx.g, ctx.env, ctx.g.place(ctx.g.use_site(site).place).ty) is Option.Some(step) {
-                    flow_note_write_into(ctx.g, ctx.env, ctx.domains, loans, cur, oi.to_u32(), value, [step], false, mut param_changes)?
+                    flow_note_write_into(ctx.g, ctx.env, ctx.domains, .Some(ctx.mode), loans, cur, oi.to_u32(), value, [step], false, mut param_changes)?
                 }
                 continue
             }
@@ -862,7 +863,7 @@ priv fn flow_record_op_touches(ctx: FlowSolveCtx, loans: LoanTable, cur: StateCu
             // A write through a local slice alias (`let mut a = s; a[0] = 1`) or a sub-slice
             // temp (`f(mut s[0..1])`) is a write of the parameter it was taken from: the
             // place a write reaches through its `mut` loans is what the summary names.
-            if touch.access is blood.cfg.Access.Fill || held_mut { flow_note_write_into(ctx.g, ctx.env, ctx.domains, loans, cur, oi.to_u32(), value, [], held_mut, mut param_changes)? }
+            if touch.access is .Fill || held_mut { flow_note_write_into(ctx.g, ctx.env, ctx.domains, .Some(ctx.mode), loans, cur, oi.to_u32(), value, [], held_mut, mut param_changes)? }
         }
     }
 }
@@ -908,7 +909,7 @@ priv fn flow_record_call_effects(ctx: FlowSolveCtx, loans: LoanTable, cur: State
                     Option.None => false,
                 }
                 let check_rebound = flow_has_entry_loan(loans, param_i)
-                let wctx = FlowWriteCtx { g: ctx.g, env: ctx.env, d: ctx.domains, loans, cur }
+                let wctx = FlowWriteCtx { g: ctx.g, env: ctx.env, d: ctx.domains, loans, cur, mode: .Some(ctx.mode) }
                 let n_changes = sig.changes[i].len()
                 let rebound: Option<bool> = if !check_rebound { .Some(false) } else if n_changes <= 1 { .Some(true) } else { .None }
                 if !skip {
@@ -988,7 +989,7 @@ priv fn flow_record_call_effects(ctx: FlowSolveCtx, loans: LoanTable, cur: State
         if binder is blood.Binder.Mut {
             let formal = sg_arg_ty(ctx.g, args[i])
             if mut_formal_handle_step(ctx.g, ctx.env, formal) is .Some(step) {
-                flow_note_write_into(ctx.g, ctx.env, ctx.domains, loans, cur, oi.to_u32(), base, [step], false, mut param_changes)?
+                flow_note_write_into(ctx.g, ctx.env, ctx.domains, .Some(ctx.mode), loans, cur, oi.to_u32(), base, [step], false, mut param_changes)?
             }
         }
     }
@@ -1023,7 +1024,8 @@ priv fn flow_note_call_write(
     } else { false }
     // `sig.changes` does not distinguish element overwrite from whole-place `mut`,
     // so pass `WriteTarget.WholePlaceMut` once `steps` crosses a handle.
-    flow_note_write_at_into(FlowWriteCtx { g: ctx.g, env: ctx.env, d: ctx.domains, loans, cur }, oi.to_u32(), origin, steps, WriteTarget.WholePlaceMut, if is_trunc { WriteTrunc.SynthDeref } else { WriteTrunc.Exact }, mut memo, mut param_changes)?
+    let wctx = FlowWriteCtx { g: ctx.g, env: ctx.env, d: ctx.domains, loans, cur, mode: .Some(ctx.mode) }
+    flow_note_write_at_into(wctx, oi.to_u32(), origin, steps, .WholePlaceMut, if is_trunc { .SynthDeref } else { .Exact }, mut memo, mut param_changes)?
 }
 
 priv fn flow_arg_is_scope_frame(g: blood.cfg.Cfg, d: BodyDomains, arg: blood.cfg.Arg) -> bool {

@@ -322,6 +322,7 @@ priv struct FlowWriteCtx {
     priv d: view BodyDomains
     priv loans: view LoanTable
     priv cur: view StateCursor
+    priv mode: Option<view ModeResult> = .None
 }
 /// Whether `steps` crosses an `Element` or `Deref` step.
 @inline
@@ -511,18 +512,31 @@ priv fn flow_note_open_slot(ctx: FlowWriteCtx, site: u32, sp: OwnPathId, seen: V
     if !sbits.any(|x| x != 0) { return }
     let sp_steps = ctx.d.tree.paths[blood.Ordinal.index(sp)].steps.clone()
     flow_append_handle_write_steps(ctx.g, ctx.env, ctx.d, sp, mut sp_steps, site)?
-    flow_note_level(ctx.g, ctx.env, ctx.d, ctx.loans, site, sbits, sp, sp_steps, WriteTarget.WholePlaceMut, trunc, seen, mut pending)?
+    flow_note_level(ctx, site, sbits, sp, sp_steps, .WholePlaceMut, trunc, seen, mut pending)?
 }
 
 priv fn flow_note_write(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, loans: LoanTable, cur: StateCursor, site: u32, base: OwnPathId, extra: Vec<blood.PathStep>, whole_place_mut: bool, mut rows: Vec<Vec<blood.ParamPath>>) fails { blood.Unsupported } {
     let set = flow_param_rows_wrap(std.mem.replace(mut rows, []))
     defer { rows = move set.rows }
-    flow_note_write_into(g, env, d, loans, cur, site, base, extra, whole_place_mut, mut set)?
+    flow_note_write_into(g, env, d, .None, loans, cur, site, base, extra, whole_place_mut, mut set)?
 }
 
-priv fn flow_note_write_into(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, loans: LoanTable, cur: StateCursor, site: u32, base: OwnPathId, extra: Vec<blood.PathStep>, whole_place_mut: bool, mut set: FlowParamRows) fails { blood.Unsupported } {
+priv fn flow_note_write_into(
+    g: blood.cfg.Cfg,
+    env: blood.Sigs,
+    d: BodyDomains,
+    mode: Option<view ModeResult>,
+    loans: LoanTable,
+    cur: StateCursor,
+    site: u32,
+    base: OwnPathId,
+    extra: Vec<blood.PathStep>,
+    whole_place_mut: bool,
+    mut set: FlowParamRows,
+) fails { blood.Unsupported } {
     let memo: Option<TypeMemo> = .None
-    flow_note_write_at_into(FlowWriteCtx { g, env, d, loans, cur }, site, base, extra, if whole_place_mut { WriteTarget.WholePlaceMut } else { WriteTarget.PathOnly }, WriteTrunc.Exact, mut memo, mut set)?
+    let target: WriteTarget = if whole_place_mut { .WholePlaceMut } else { .PathOnly }
+    flow_note_write_at_into(FlowWriteCtx { g, env, d, loans, cur, mode }, site, base, extra, target, .Exact, mut memo, mut set)?
 }
 
 /// First `Element` step on a value whose elements its type does not name: a type
@@ -786,7 +800,7 @@ priv fn flow_note_write_at_into(ctx: FlowWriteCtx, site: u32, base: OwnPathId, e
                 let bits = flow_path_words(ctx.d, ctx.cur.origins, slot, false)
                 if bits.any(|x| x != 0) {
                     if through || (target is WriteTarget.WholePlaceMut) || !at_end {
-                        flow_note_level(ctx.g, ctx.env, ctx.d, ctx.loans, site, bits, level, steps, target, trunc, seen, mut pending)?
+                        flow_note_level(ctx, site, bits, level, steps, target, trunc, seen, mut pending)?
                     } else {
                         for li in own_bits(bits, ctx.loans.metas.len()) {
                             if flow_closure_own_in_place(ctx.g, ctx.d, ctx.loans, li) { saw_storage = true; break }
@@ -802,7 +816,7 @@ priv fn flow_note_write_at_into(ctx: FlowWriteCtx, site: u32, base: OwnPathId, e
                 let (slot, matched) = found
                 let cbits = flow_path_words(ctx.d, ctx.cur.origins, slot, false)
                 if cbits.any(|x| x != 0) {
-                    flow_note_level_from(ctx.g, ctx.env, ctx.d, ctx.loans, site, cbits, slot, steps, matched, target, trunc, seen, mut pending)?
+                    flow_note_level_from(ctx, site, cbits, slot, steps, matched, target, trunc, seen, mut pending)?
                 }
             }
         }
@@ -813,7 +827,7 @@ priv fn flow_note_write_at_into(ctx: FlowWriteCtx, site: u32, base: OwnPathId, e
             let bits = flow_path_words(ctx.d, ctx.cur.origins, slot, false)
             if !bits.any(|x| x != 0) { at = ctx.d.tree.paths[blood.Ordinal.index(level)].up; continue }
             if ctx.d.tree.paths[blood.Ordinal.index(level)].steps.len() > steps.len() { break }
-            flow_note_level(ctx.g, ctx.env, ctx.d, ctx.loans, site, bits, level, steps, target, trunc, seen, mut pending)?
+            flow_note_level(ctx, site, bits, level, steps, target, trunc, seen, mut pending)?
             break
         }
     }
@@ -950,15 +964,67 @@ priv fn flow_cached_suffix_crosses(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDom
         }
     }
 }
+/// Whether writing `suffix` (starting at step `from`) at `level` stays inside an independently
+/// owned, concrete, handle-free `Storage` copy (`flow_owned_copy_root`, such as a retained mixed
+/// join or a field taken from one). Unlike `check_own_place`, this permits slotted owning roots
+/// such as `[str; 2]` (whose root view slot carries the retained borrow loan, making
+/// `flow_can_hold_store` true), while failing closed on missing `mode`, truncated writes,
+/// collapsed-prefix mismatches, derefs, handles, folded/cut slots, and handle-crossing suffixes.
+priv fn flow_own_copy_write(
+    ctx: FlowWriteCtx,
+    level: OwnPathId,
+    from: u64,
+    suffix: Vec<blood.PathStep>,
+    trunc: WriteTrunc,
+    mut suffix_crosses_cache: Option<bool>,
+) -> bool {
+    if !(trunc is .Exact) { return false }
+    let .Some(mode) = ctx.mode else { return false }
+    let lx = blood.Ordinal.index(level)
+    if lx >= ctx.d.tree.paths.len() { return false }
+    let lp = ctx.d.tree.paths[lx]
+    if lp.steps.len() != from || lp.has_deref || path_handle(ctx.d, level) != .Storage
+        || flow_behind_handle(ctx.d, level) || flow_path_folded(ctx.d, level) {
+        return false
+    }
+    if !flow_owned_copy_root(ctx.g, ctx.d, mode, lp.root) { return false }
+    !flow_cached_suffix_crosses(ctx.g, ctx.env, ctx.d, level, suffix, mut suffix_crosses_cache)
+}
+
 /// Follows the loans `bits` holds at `level` for a write of `steps` (`flow_note_write`): each
 /// pending place is where the write lands one hop back toward the parameter it reaches.
-priv fn flow_note_level(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, loans: LoanTable, site: u32, bits: Vec<u64>, level: OwnPathId, steps: Vec<blood.PathStep>, target: WriteTarget, trunc: WriteTrunc, seen: Vec<(OwnPathId, Vec<blood.PathStep>)>, mut pending: Vec<(OwnPathId, Vec<blood.PathStep>, bool)>) fails { blood.Unsupported } {
-    let from = d.tree.paths[blood.Ordinal.index(level)].steps.len()
-    flow_note_level_from(g, env, d, loans, site, bits, level, steps, from, target, trunc, seen, mut pending)?
+priv fn flow_note_level(
+    ctx: FlowWriteCtx,
+    site: u32,
+    bits: Vec<u64>,
+    level: OwnPathId,
+    steps: Vec<blood.PathStep>,
+    target: WriteTarget,
+    trunc: WriteTrunc,
+    seen: Vec<(OwnPathId, Vec<blood.PathStep>)>,
+    mut pending: Vec<(OwnPathId, Vec<blood.PathStep>, bool)>,
+) fails { blood.Unsupported } {
+    let from = ctx.d.tree.paths[blood.Ordinal.index(level)].steps.len()
+    flow_note_level_from(ctx, site, bits, level, steps, from, target, trunc, seen, mut pending)?
 }
 /// `flow_note_level` with the prefix of `steps` that names `level` given explicitly: a
 /// collapsed slot read via `flow_read_collapsed_slot` matches up to its own uncollapsed depth.
-priv fn flow_note_level_from(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, loans: LoanTable, site: u32, bits: Vec<u64>, level: OwnPathId, steps: Vec<blood.PathStep>, from: u64, target: WriteTarget, trunc: WriteTrunc, seen: Vec<(OwnPathId, Vec<blood.PathStep>)>, mut pending: Vec<(OwnPathId, Vec<blood.PathStep>, bool)>) fails { blood.Unsupported } {
+priv fn flow_note_level_from(
+    ctx: FlowWriteCtx,
+    site: u32,
+    bits: Vec<u64>,
+    level: OwnPathId,
+    steps: Vec<blood.PathStep>,
+    from: u64,
+    target: WriteTarget,
+    trunc: WriteTrunc,
+    seen: Vec<(OwnPathId, Vec<blood.PathStep>)>,
+    mut pending: Vec<(OwnPathId, Vec<blood.PathStep>, bool)>,
+) fails { blood.Unsupported } {
+    let g = ctx.g
+    let env = ctx.env
+    let d = ctx.d
+    let loans = ctx.loans
     let suffix = [steps[i] for i in from..steps.len()]
     // Whether the write goes *through* the value at `level` (into what it holds or looks
     // at), not into the value's own storage.
@@ -968,6 +1034,7 @@ priv fn flow_note_level_from(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, 
     let want_cache: Option<OpenDepth> = Option<OpenDepth>.None
     let has_handle_step = loans.spliced_captures > 0u32 && (through || suffix.any(|s| s is blood.PathStep.Element || s is blood.PathStep.Deref))
     let suffix_crosses_cache: Option<bool> = Option.None
+    let own_copy_cache: Option<bool> = .None
     let n = loans.metas.len()
     let expanded: Vec<u64> = []
     let use_exp = flow_has_handed_out(loans, bits, .None)
@@ -1018,7 +1085,23 @@ priv fn flow_note_level_from(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, 
             // place's: a write through it writes what the place holds, so the lender is followed
             // as a `mut` one is.
             let in_place_storage = (suffix.len() > 0 || (target is WriteTarget.WholePlaceMut)) && path_handle(d, level) == HandleKind.Storage && flow_closure_own_in_place(g, d, loans, li)
-            if loan.kind != blood.LoanKind.Mut && !flow_entry_move_formal(g, d, loans, li) && !(through && flow_in_place_loan(g, loans, li)) && !in_place_storage {
+            // A non-`Mut` copyable in-place loan carried on an independently owned, handle-free
+            // copy (such as `let xs = r.xs; xs[0] = ...` after a retained mixed join) records
+            // owning-sink provenance, not physical aliasing with the lender's storage.
+            let follow_in_place = if through && loan.kind != .Mut && flow_in_place_loan(g, loans, li) {
+                let own_copy = match own_copy_cache {
+                    .Some(v) => v
+                    .None => {
+                        let v = flow_own_copy_write(ctx, level, from, suffix, trunc, mut suffix_crosses_cache)
+                        own_copy_cache = .Some(v)
+                        v
+                    }
+                }
+                !own_copy || check_in_place_loan(g, d, loans, li, .Uncopyable)
+            } else {
+                false
+            }
+            if loan.kind != .Mut && !flow_entry_move_formal(g, d, loans, li) && !follow_in_place && !in_place_storage {
                 if !has_handle_step || !flow_entry_spliced_capture(g, d, loans, li) { continue }
                 let crosses = flow_cached_suffix_crosses(g, env, d, level, suffix, mut suffix_crosses_cache)
                 if !crosses { continue }

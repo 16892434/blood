@@ -437,3 +437,109 @@ test "owned value: mut root entry loan stays scoped to root refills and direct t
     assert mixed("${pre}fn eat(move v: std.Vec<u64>) { () }\nfn ok(mut a: std.Vec<u64>, move b: std.Vec<u64>) { eat(move a); a = move b }", ".ok")? == "accepted"
     assert mixed("${pre}fn eat<T>(move v: T) { () }\nfn ok<T>(mut a: T, move b: T) { eat<T>(move a); a = move b }", ".ok")? == "accepted"
 }
+
+test "owned value: reading fields of a coalesced or joined default stays accepted while escapes fail" {
+    let std_hdr = "namespace std\ntrait Clone {}\nfn std.text.len(s: str) -> u64 = @intrinsic(\"str_len\")\nfn std.text.push(mut s: str, t: str) = @intrinsic(\"str_push\")\nnamespace p\n"
+    let types_a = "pub struct Inner { pub height: u64 = 0, pub name: str = \"\" }\npub struct Middle { pub inner: std.Option<Inner> = .None, pub names: std.Vec<str> = [] }\npub struct Outer { pub mid: std.Option<Middle> = .None }\n"
+    let types_b = "pub struct WithView { pub v: view u64, pub name: str = \"\" }\npub struct Arr { pub xs: [str; 2] = [\"\", \"\"] }\npub struct Holder { pub opt: std.Option<Inner> = .None }\npub struct GWrap<T> { pub names: std.Vec<str>, pub t: T }\n"
+    let types_c = "pub struct MyErr { pub msg: str = \"\" }\npub struct ErrBox { pub err: MyErr = MyErr {} }\npub enum Choice { Text { s: str }, Empty }\n"
+    let fns = "pub fn eat_vec(move v: std.Vec<str>) {}\npub fn see_opt(o: std.Option<Middle>) {}\npub fn peek(h: Holder) -> view std.Option<Inner> from { h } { h.opt }\npub fn Middle.total(m: Middle) -> u64 { m.names.len() }\n"
+    let hdr = "${std_hdr}${types_a}${types_b}${types_c}${fns}"
+
+    let ok_cases = [
+        "pub fn f(v: std.Option<Middle>) -> u64 { let m = v ?? Middle {}; let n: u64 = 0; for _ in m.names { n += 1 }; n }",
+        "pub fn f(v: std.Option<Middle>) -> u64 { let m = v ?? Middle {}; let i = m.inner ?? Inner {}; i.height }",
+        "pub fn f(v: std.Option<Outer>) -> u64 { let o = v ?? Outer {}; let m = o.mid ?? Middle {}; let i = m.inner ?? Inner {}; let s = i.name; i.height + s.len() }",
+        "pub fn f(v: std.Option<Middle>) -> u64 { let n: u64 = 0; for _ in (v ?? Middle {}).names { n += 1 }; n }",
+        "pub fn f(v: std.Option<Middle>) -> u64 { ((v ?? Middle {}).inner ?? Inner {}).height + (v ?? Middle {}).total() }",
+        "pub fn f(v: std.Option<Middle>) -> u64 { let m = v ?? Middle {}; let ns = m.names; let i = m.inner ?? Inner {}; ns.len() + i.height }",
+        "pub fn f(v: std.Option<Middle>) -> std.Vec<str> { let m = v ?? Middle {}; let ns = m.names; ns.clone() }",
+        "pub fn f(v: std.Option<Middle>) -> u64 { let m = v ?? Middle {}; match m.inner { .Some(i) => i.height, .None => 0 } }",
+        "pub fn f(v: std.Option<Middle>) -> u64 { let m = v ?? Middle {}; if m.inner is .Some(i) { i.height } else { 0 } }",
+        "pub fn f(c: bool, m: Middle) -> u64 { let a = m; let mid = if c { a } else { Middle {} }; let n: u64 = 0; for _ in mid.names { n += 1 }; n }",
+        "pub fn f(v: std.Option<Middle>) -> u64 { let m = match v { .Some(x) => x, .None => Middle {} }; let n: u64 = 0; for s in m.names { n += s.len() }; n }",
+        "pub fn f(opt: std.Option<(str, str)>, move d: (str, str)) -> u64 { let (a, _b) = match opt { .Some(pair) => pair, .None => move d }; a.len() }",
+        "pub fn f(v: std.Option<Middle>) -> u64 { let Middle { inner, names } = v ?? Middle {}; let i = inner ?? Inner {}; names.len() + i.height }",
+        "pub fn f(v: std.Option<Middle>) -> u64 { let ns = { let m = v ?? Middle {}; m.names }; ns.len() }",
+        "pub fn f(v: std.Option<Middle>) -> u64 { let n: u64 = 0; for _ in 0..3 { for _ in (v ?? Middle {}).names { n += 1 } }; n }",
+        "pub fn f(rows: std.Vec<std.Option<Middle>>, i: u64) -> u64 { let m = rows[i] ?? Middle {}; let n: u64 = 0; for _ in m.names { n += 1 }; n }",
+        "pub fn f(v: std.Option<Arr>) -> u64 { let a = v ?? Arr {}; let xs = a.xs; xs[0].len() }",
+        "pub fn f(v: std.Option<Choice>) -> u64 { let e = v ?? .Empty; match e { .Text { s } => s.len(), .Empty => 0 } }",
+        "pub fn f(v: std.Option<std.Option<Inner>>) -> Inner { (v ?? .None) ?? Inner {} }",
+        "pub fn f(v: std.Option<Choice>) -> str { let e = v ?? .Empty; match e { .Text { s } => s, .Empty => \"\" } }",
+        "pub fn f(mut v: std.Option<Choice>) -> u64 { match v ?? .Empty { .Text { s } => { v = .None; s.len() }, .Empty => 0 } }",
+        "pub fn f(v: std.Option<Middle>) -> Inner { let m = v ?? Middle {}; m.inner ?? Inner {} }",
+        "pub fn f(v: std.Option<Middle>, c: bool) -> std.Vec<str> { let m = v ?? Middle {}; let out: std.Vec<str> = if c { m.names } else { [\"a\".clone()] }; let _ = m.names.len(); out }",
+        "pub fn f(v: std.Option<Arr>, c: bool) -> str { let a = v ?? Arr {}; let xs = a.xs; let out: str = if c { xs[0] } else { \"a\".clone() }; out }",
+        "pub fn f(v: std.Option<view Middle>) -> u64 { let d = Middle {}; let m: view Middle = v ?? d; let n: u64 = 0; for _ in m.names { n += 1 }; n }",
+        "pub fn f(v: std.Option<view Middle>) -> u64 { let m = v ?? Middle {}; let i = m.inner ?? Inner {}; i.height }",
+    ]
+    for i in 0..ok_cases.len() {
+        let pb = compile_probe_closed_home("${hdr}${ok_cases[i]}", ".f")?
+        assert "${i}:${pb.verdict}" == "${i}:accepted"
+        let _ = gate_run_body(move pb)?
+    }
+
+    let bad_cases = [
+        ("pub fn f(v: std.Option<Middle>) -> Middle { v ?? Middle {} }", "view_escapes"),
+        ("pub fn f(v: std.Option<Middle>) -> std.Vec<str> { let m = v ?? Middle {}; m.names }", "view_escapes"),
+        ("pub fn f(v: std.Option<Middle>) -> std.Vec<str> { (v ?? Middle {}).names }", "view_escapes"),
+        ("pub fn f(v: std.Option<Middle>) -> std.Option<Inner> { let m = v ?? Middle {}; m.inner }", "view_escapes"),
+        ("pub fn f(v: std.Option<Inner>) -> str { let i = v ?? Inner {}; i.name }", "view_escapes"),
+        ("pub fn f(c: bool, m: Middle) -> std.Vec<str> { let a = m; let mid = if c { a } else { Middle {} }; mid.names }", "moved_read_param"),
+        ("pub fn f(v: std.Option<Inner>) -> view str { let i = v ?? Inner {}; i.name }", "view_escapes"),
+        ("pub fn f(v: std.Option<Inner>) -> view str from { v } { let i = v ?? Inner {}; let s = i.name; s }", "view_escapes"),
+        ("pub fn f(v: std.Option<Inner>) -> view str from { v } { (v ?? Inner {}).name }", "view_escapes"),
+        ("pub fn f(v: std.Option<Middle>) -> view str from { v } { let m = v ?? Middle {}; let i = m.inner ?? Inner {}; i.name }", "view_escapes"),
+        ("pub fn f(v: std.Option<view Middle>) -> view Middle { v ?? Middle {} }", "view_escapes"),
+        ("pub fn f(v: std.Option<view Inner>) -> view str { (v ?? Inner {}).name }", "view_escapes"),
+        ("pub fn f(v: std.Option<Inner>) -> u64 { let out: std.Option<view str> = .None; { let i = v ?? Inner {}; let s = i.name; out = .Some(s) }; match out { .Some(s) => s.len(), .None => 0 } }", "view_escapes"),
+        ("pub fn f(v: std.Option<Middle>) -> view str { let m = v ?? Middle {}; for s in m.names { return s }; \"\" }", "view_escapes"),
+        ("pub fn f(v: std.Option<Middle>) -> u64 { let m = v ?? Middle {}; let n: u64 = 0; for s in move m.names { n += s.len() }; n }", "view_escapes"),
+        ("pub fn f(v: std.Option<Middle>) { let m = v ?? Middle {}; eat_vec(move m.names) }", "view_escapes"),
+        ("pub fn f(v: std.Option<Middle>) { eat_vec(move (v ?? Middle {}).names) }", "view_escapes"),
+        ("pub fn f(v: std.Option<Middle>) { let m = v ?? Middle {}; eat_vec(m.names) }", "view_escapes"),
+        ("pub fn f(v: std.Option<Middle>) { let m = v ?? Middle {}; let ns = m.names; eat_vec(ns) }", "view_escapes"),
+        ("pub fn f(v: std.Option<Middle>) { let m = v ?? Middle {}; let _ = { let _: u64 = 0; move m.names } }", "view_escapes"),
+        ("pub fn f(v: std.Option<Middle>) { let m = v ?? Middle {}; let ns = m.names; let _ = { let _: u64 = 0; move ns } }", "view_escapes"),
+        ("pub fn f(v: std.Option<Middle>) -> Middle { let m = v ?? Middle {}; Middle { inner: .None, names: m.names } }", "view_escapes"),
+        ("pub fn f(v: std.Option<Middle>) -> Middle { Middle { names: [], ..(v ?? Middle {}) } }", "view_escapes"),
+        ("pub fn f(v: std.Option<Middle>) -> Middle { let m = v ?? Middle {}; let out = Middle {}; out.names = m.names; out }", "view_escapes"),
+        ("pub fn f(v: std.Option<Middle>, mut dst: std.Vec<str>) { let m = v ?? Middle {}; dst = m.names }", "view_escapes"),
+        ("pub fn f(v: std.Option<ErrBox>) fails { MyErr } { let b = v ?? ErrBox {}; fail b.err }", "view_escapes"),
+        ("pub fn f(v: std.Option<Arr>) { let a = v ?? Arr {}; let s = a.xs[0]; s.push(\"!\"); a.xs[0] = \"x\".clone() }", "view_escapes"),
+        ("pub fn f<T: std.Clone>(v: std.Option<GWrap<T>>, move d: GWrap<T>) -> u64 { let w = v ?? d; let n: u64 = 0; for _ in w.names { n += 1 }; n }", "view_escapes"),
+        ("pub fn f(mut rows: std.Vec<Middle>, i: u64) -> u64 { let r = rows[i]; r.inner = .None; let ns = r.names; ns.push(\"x\".clone()); ns.len() }", "view_escapes"),
+        ("pub fn f() -> str { let h = Holder {}; let i = match peek(h) { .Some(v) => v, .None => Inner {} }; i.name }", "view_escapes"),
+        ("pub fn f(h: Holder) -> str from {} { let i = match peek(h) { .Some(v) => v, .None => Inner {} }; i.name }", "view_escapes"),
+        ("pub fn f(h: Holder) -> view str { let i = match peek(h) { .Some(v) => v, .None => Inner {} }; i.name }", "view_escapes"),
+        ("pub fn f() -> u64 { let out: std.Vec<str> = []; { let o: std.Option<Middle> = .Some(Middle {}); let m = o ?? Middle {}; out = m.names; see_opt(o) }; out.len() }", "view_escapes"),
+        ("pub fn f(mut v: std.Option<Middle>) -> u64 { let m = v ?? Middle {}; let ns = m.names; v = .None; ns.len() }", "live_view"),
+        ("pub fn f(v: std.Option<WithView>, x: view u64) -> u64 { let w = v ?? WithView { v: x }; w.name.len() }", "unsupported:ownership"),
+    ]
+    for i in 0..bad_cases.len() {
+        let (body, want) = bad_cases[i]
+        let got = compile_probe_closed_home("${hdr}${body}", ".f")?.verdict
+        assert "${i}:${got}" == "${i}:${want}"
+    }
+
+    // Mutating an element of an independently owned copy does not publish a write on the lender.
+    let write_cases = [
+        "pub fn h(c: bool, src: Arr) -> u64 { let a = src; let r = if c { a } else { Arr {} }; let xs = r.xs; xs[0] = \"b\".clone(); xs[0].len() }\npub fn caller(c: bool, src: Arr) -> u64 { h(c, src) }",
+        "pub fn h(c: bool, src: Arr) -> u64 { let a = src; let r = if c { a } else { Arr {} }; let xs: [str; 2] = if c { r.xs } else { [\"a\".clone(), \"b\".clone()] }; xs[0] = \"c\".clone(); xs[0].len() + r.xs[0].len() }\npub fn caller(c: bool, src: Arr) -> u64 { h(c, src) }",
+        "pub fn h(c: bool, src: [str; 2]) -> u64 { let a = src; let xs = if c { a } else { [\"\", \"\"] }; xs[0] = \"b\".clone(); xs[0].len() }\npub fn caller(c: bool, src: [str; 2]) -> u64 { h(c, src) }",
+    ]
+    for i in 0..write_cases.len() {
+        let src = "${hdr}${write_cases[i]}"
+        let hp = compile_probe_closed_home(src, ".h")?
+        assert "${i}:h:${hp.verdict}" == "${i}:h:accepted"
+        let (_, pchanges, schanges, status) = ps_solve_changes_probe(move hp, false)?
+        assert "${i}:status:${status}" == "${i}:status:ok"
+        assert pchanges[1].len() == 0
+        assert schanges[1].len() == 0
+        let _ = gate_run_body(compile_probe_closed_home(src, ".h")?)?
+        let cp = compile_probe_closed_home(src, ".caller")?
+        assert "${i}:caller:${cp.verdict}" == "${i}:caller:accepted"
+        let _ = gate_run_body(move cp)?
+    }
+}

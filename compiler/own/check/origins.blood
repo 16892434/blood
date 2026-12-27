@@ -283,6 +283,24 @@ priv fn check_scope_frame_anchor_loan(g: blood.cfg.Cfg, d: BodyDomains, loans: L
     ti < d.type_own.len() && d.type_own[ti].is_scope_frame
 }
 
+@derive(Copy)
+priv enum ScopeFrameAnchor { Keep, Skip }
+
+/// Whether loan `li` is an in-place borrow matching `want` after the shared `ScopeFrame` anchor and
+/// callable-origin exemptions used by `check_in_place_authority` and `flow_copy_ancestor_in_place`.
+priv fn check_in_place_loan_applies(
+    g: blood.cfg.Cfg,
+    d: BodyDomains,
+    loans: LoanTable,
+    li: u64,
+    want: InPlaceWant,
+    anchor: ScopeFrameAnchor,
+) -> bool {
+    if !check_in_place_loan(g, d, loans, li, want) { return false }
+    if anchor is .Skip && check_scope_frame_anchor_loan(g, d, loans, li) { return false }
+    !check_callable_origin(g, loans, li)
+}
+
 /// Whether slot `slot`, at or under `path`, is reached through a reference (a `view`, `mut`,
 /// slice or callable) at or below `path`: a view position of the value, not its storage.
 priv fn check_through_ref(d: BodyDomains, path: OwnPathId, slot: OwnPathId) -> bool {

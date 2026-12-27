@@ -61,6 +61,33 @@ priv fn check_read_feeds_exit(g: blood.cfg.Cfg, mode: ModeResult, oi: u64, dst: 
         _ => false
     }
 }
+
+/// Whether op `oi` is a `Use.Value` projected `Op.Read` accepted by `flow_forwards_projected_copy`
+/// (non-indexed, concrete `own_may_copy_owned` root and destination, excluding `has_param`) whose
+/// source place type is also `own_may_copy_owned` and whose destination temp has a root view slot.
+/// `flow_step_read` forwards strict-ancestor in-place loans onto `dst`, keeping owning sinks
+/// checked while letting read-only consumers (such as `for` and chained `??`) proceed.
+priv fn check_owned_proj_read(
+    g: blood.cfg.Cfg,
+    d: BodyDomains,
+    mode: ModeResult,
+    path: OwnPathId,
+    ty: blood.TyId,
+    oi: u64,
+) -> bool {
+    if oi >= g.ops.rows.len() { return false }
+    let .Read { dst, site } = g.ops.rows[oi] else { return false }
+    let ui = blood.Ordinal.index(site)
+    let di = blood.Ordinal.index(dst)
+    let ti = blood.Ordinal.index(ty)
+    if ui >= g.uses.rows.len() || di >= g.temps.rows.len() || ti >= d.type_own.len() { return false }
+    if !(g.uses.rows[ui].how is .Value) || !own_may_copy_owned(d.type_own[ti]) { return false }
+    if !flow_forwards_projected_copy(g, d, mode, path, g.temp_ty(dst)) { return false }
+    let .Some(droot) = flow_root(d, .Temp(dst)) else { return false }
+    let dx = blood.Ordinal.index(droot)
+    dx < d.path_view_slot.len() && d.path_view_slot[dx] is .Some(_)
+}
+
 /// Rejects taking an owning/linear value out of, or mutating in place, a local or temp whose own
 /// storage (or an enclosing `Storage` ancestor) currently holds an in-place borrow loan of an
 /// owning/linear value. A `.Take` skips its own slot for a whole-slot `Op.Read` of a `.Lent`
@@ -72,9 +99,14 @@ priv fn check_read_feeds_exit(g: blood.cfg.Cfg, mode: ModeResult, oi: u64, dst: 
 /// `Release.Take` from a `Borrowed` local. A non-`.Lent` whole-slot `Root.Temp` `Op.Read` (such
 /// as a mixed join from `lower_joins` or `close_gap`) requires `.Uncopyable` because the borrowed
 /// arm retains an independent copy for `own_may_copy_owned` types while `flow_step_read` keeps
-/// in-place `Use` loans for downstream owning sinks; explicit `Root.Local` non-exit `move` reads
-/// and all projected takes require `.AnyOwned` (and projected takes also inspect strict
-/// `Storage` ancestors, since `flow_copy_paths` does not copy an ancestor's root loan). A
+/// in-place `Use` loans for downstream owning sinks. Likewise, a non-indexed `Use.Value`
+/// projected `Op.Read` out of an owned `own_may_copy_owned` local or temp into a slotted
+/// `own_may_copy_owned` temp (`check_owned_proj_read`) requires `.Uncopyable`, because the root
+/// holds an independent copy and `flow_copy_ancestor_in_place` forwards strict-ancestor in-place
+/// loans onto the destination for downstream owning sinks (matching whole-slot reads; moving
+/// `Op.Bind` and retained `Release.Copy` keep their existing transfer rules). Explicit
+/// `Root.Local` non-exit `move` reads and all other projected takes
+/// require `.AnyOwned` (and projected takes always inspect strict `Storage` ancestors). A
 /// `holds_ref && linear` take (such as a `Task`) requires `.Linear` on `path` itself, matching
 /// `check_owned_path`; and
 /// `ScopeFrame` anchor loans on non-`ScopeFrame` roots or paths are skipped. A write to a
@@ -109,7 +141,8 @@ priv fn check_in_place_authority(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeRes
             if ti < d.type_own.len() && !own_requires_owned(d.type_own[ti]) { return }
             let is_whole_read = !has_steps && oi < g.ops.rows.len() && g.ops.rows[oi] is .Read
             let is_temp_read = is_whole_read && d.tree.paths[ix].root is .Temp
-            want = if is_temp_read { .Uncopyable } else { .AnyOwned }
+            let is_owned_proj_read = has_steps && check_owned_proj_read(g, d, mode, path, ty, oi)
+            want = if is_temp_read || is_owned_proj_read { .Uncopyable } else { .AnyOwned }
             let is_borrowed_local = d.tree.paths[ix].root is .Local(local)
                 && (blood.Ordinal.index(local) >= mode.local_storage.len()
                     || mode.local_storage[blood.Ordinal.index(local)] is .Borrowed)
@@ -143,7 +176,7 @@ priv fn check_in_place_authority(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeRes
         let off = cur.origins.slot_off[blood.Ordinal.index(slot)]
         if off == std.u32.MAX { continue }
         let level_want: InPlaceWant = if level == path && target_ref_linear { .Linear } else { want }
-        let skip_sf_anchor = !root_has_sf && !path_has_scope_frame(d, level)
+        let anchor: ScopeFrameAnchor = if !root_has_sf && !path_has_scope_frame(d, level) { .Skip } else { .Keep }
         let base = off.to_u64()
         for wi in 0..ws {
             let word = cur.origins.words[base + wi]
@@ -151,10 +184,8 @@ priv fn check_in_place_authority(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeRes
                 let li = (wi << 6) + word.trailing_zeros()
                 word = word & (word - 1)
                 if li >= n { break }
-                if !check_in_place_loan(g, d, flow.loans, li, level_want) { continue }
-                if skip_sf_anchor && check_scope_frame_anchor_loan(g, d, flow.loans, li) { continue }
+                if !check_in_place_loan_applies(g, d, flow.loans, li, level_want, anchor) { continue }
                 if level == path && target_closure_lent && access is .Take { ty, .. } && check_closure_read_use_exempt(g, d, flow.loans, li, d.type_own[blood.Ordinal.index(ty)]) { continue }
-                if check_callable_origin(g, flow.loans, li) { continue }
                 match access {
                     .Take => {
                         let before = out.diags.len()

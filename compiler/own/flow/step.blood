@@ -1006,11 +1006,106 @@ priv fn flow_take_strips_entry_loan(ctx: FlowStepCtx, strip: TakeStrip, li: u64)
     }
 }
 
+/// Whether `root` is an owned local (`StorageMode.Owned`) or temp (`ValMode.Own`) of a concrete,
+/// `own_may_copy_owned`, scope-frame-free type, so it physically owns an independent copy
+/// (including a mixed join arm retained by `mode_retain_join_fills`). Open generic (`has_param`)
+/// types stay excluded via `own_may_copy_owned`, matching `check_in_place_authority`'s
+/// `.Uncopyable` join gate, because an instantiation can hold borrowed storage. Fails closed on
+/// out-of-range indices.
+priv fn flow_owned_copy_root(
+    g: blood.cfg.Cfg,
+    d: BodyDomains,
+    mode: ModeResult,
+    root: blood.cfg.Root,
+) -> bool {
+    let owned = match root {
+        .Local(local) => {
+            let li = blood.Ordinal.index(local)
+            li < mode.local_storage.len() && mode.local_storage[li] is .Owned
+        }
+        .Temp(temp) => {
+            let ti = blood.Ordinal.index(temp)
+            ti < mode.temp_mode.len() && mode.temp_mode[ti] is .Own
+        }
+        .Arena => false
+    }
+    if !owned { return false }
+    let .Some(rty) = flow_root_ty(g, root) else { return false }
+    let rti = blood.Ordinal.index(rty)
+    rti < d.type_own.len() && !type_has_scope_frame(d, rty) && own_may_copy_owned(d.type_own[rti])
+}
+
+/// Whether `path` is a non-indexed projection (crossing no deref or handle) out of a
+/// `flow_owned_copy_root` into an owning, `own_may_copy_owned`, scope-frame-free `dst_ty`.
+/// Indexed projections stay excluded because indexed takes use vacancy/refill lowering.
+/// Shared by `flow_copy_ancestor_in_place` and `check_owned_proj_read`; fails closed on
+/// out-of-range indices.
+priv fn flow_forwards_projected_copy(
+    g: blood.cfg.Cfg,
+    d: BodyDomains,
+    mode: ModeResult,
+    path: OwnPathId,
+    dst_ty: blood.TyId,
+) -> bool {
+    let px = blood.Ordinal.index(path)
+    if px >= d.tree.paths.len() { return false }
+    let node = d.tree.paths[px]
+    if node.steps.len() == 0 || node.has_element || node.has_deref || flow_behind_handle(d, path) {
+        return false
+    }
+    if !flow_owned_copy_root(g, d, mode, node.root) { return false }
+    let dti = blood.Ordinal.index(dst_ty)
+    if dti >= d.type_own.len() || type_has_scope_frame(d, dst_ty) { return false }
+    let dst_own = d.type_own[dti]
+    own_requires_owned(dst_own) && own_may_copy_owned(dst_own)
+}
+
+/// Copies in-place borrow loans from strict `Storage` ancestors of `path` onto `into`'s root slot
+/// when `flow_forwards_projected_copy` holds and a projected `Release.Take` `Op.Read` moves the
+/// field without attaching the operation's own `use_loan` to the destination. `flow_copy_paths`
+/// only copies slots at or under `path`, so a retained mixed join (`let m = opt ?? Default {}`)
+/// would otherwise drop its root borrow loan when a field is taken out of `m`.
+priv fn flow_copy_ancestor_in_place(
+    ctx: FlowStepCtx,
+    mut sc: OriginScratch,
+    path: OwnPathId,
+    into: OwnPathId,
+    dst_ty: blood.TyId,
+) {
+    if sc.touched.len() == 0 { return }
+    let d = ctx.d
+    if !flow_forwards_projected_copy(ctx.g, d, ctx.m, path, dst_ty) { return }
+    let ws = sc.word_stride.to_u64()
+    let n = ctx.loans.metas.len()
+    let at = d.tree.paths[blood.Ordinal.index(path)].up
+    while at is .Some(level) {
+        let lx = blood.Ordinal.index(level)
+        at = d.tree.paths[lx].up
+        if path_handle(d, level) != .Storage { continue }
+        let .Some(slot) = d.path_view_slot[lx] else { continue }
+        let off = sc.slot_off[blood.Ordinal.index(slot)]
+        if off == std.u32.MAX { continue }
+        let anchor: ScopeFrameAnchor = if path_has_scope_frame(d, level) { .Keep } else { .Skip }
+        let base = off.to_u64()
+        for wi in 0..ws {
+            let word = sc.words[base + wi]
+            while word != 0 {
+                let li = (wi << 6) + word.trailing_zeros()
+                word = word & (word - 1)
+                if li >= n { break }
+                if !check_in_place_loan_applies(ctx.g, d, ctx.loans, li, .AnyOwned, anchor) { continue }
+                flow_path_add_bit(d, mut sc, into, li)
+            }
+        }
+    }
+}
+
 /// Pre-touch `Op.Read` origin propagation: copy source paths; on a non-lent borrow-free take,
 /// strip non-move root `BlockEntry` `Storage` loans (except spliced inline captures), or
 /// apply a direct non-lent whole `Binder.Mut` parameter's
 /// `ParamTake` action (strip only its root shell entry loan, or replace it with the held token);
-/// attach the use loan for retained reads, and copy taint.
+/// attach the use loan for borrowing reads (or forward strict-ancestor in-place loans on projected
+/// `Release.Take` reads from owned copyable roots), and copy taint.
 priv fn flow_step_read(ctx: FlowStepCtx, mut cur: StateCursor, oi: u64, dst: blood.cfg.TempId, site: blood.cfg.UseId) {
     let ui = blood.Ordinal.index(site)
     let u = ctx.g.uses.rows[ui]
@@ -1072,6 +1167,8 @@ priv fn flow_step_read(ctx: FlowStepCtx, mut cur: StateCursor, oi: u64, dst: blo
             flow_path_add_bit(ctx.d, mut cur.origins, into, blood.Ordinal.index(loan))
             if closure_own { flow_add_storage_tree_loans(ctx.d, ctx.loans, mut cur, into, oi) }
         }
+    } else if !copies && rel is .Take {
+        flow_copy_ancestor_in_place(ctx, mut cur.origins, path, into, made_ty)
     }
     if copies {
         if !(made.holds_ref || made.has_param) { flow_path_clear(ctx.d, mut cur.origins, into) }
