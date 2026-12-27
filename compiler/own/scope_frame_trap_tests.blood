@@ -254,3 +254,35 @@ test "scope frame handles cross-block scope_exit parity, lowered scope/race, and
     live_scope_frames(pm.cfg, dm, mut sink_m)
     assert own_bit(sink_m.bits, 0u64, blood.Ordinal.index(dt_slot))
 }
+
+test "scope frame trap: collapsed multi-Element ScopeFrame paths stay live on Trap" {
+    // (a) Direct collapsed slot `b.h.*.kids.items[].kids.items.sf` (same-block, cross-block,
+    //     non-recursive `Leaf`, and `[[Leaf; 1]; 1]` without `view`).
+    let hdr_a = "struct FNode { sf: ScopeFrame, kids: std.Vec<FNode> }\nstruct Mid { sf: ScopeFrame, kids: std.Vec<FNode> }\nstruct Outer { sf: ScopeFrame, kids: std.Vec<Mid> }\nstruct Holder { h: view Outer }\nstruct Leaf { sf: ScopeFrame }\nstruct LMid { kids: std.Vec<Leaf> }\nstruct LOuter { kids: std.Vec<LMid> }\nstruct LHolder { h: view LOuter }\nservice MakeH { fn mk() -> Holder; fn mk_l() -> LHolder; fn mk_arr() -> [[Leaf; 1]; 1] }\nfn sink(s: str) { let _ = s }\n"
+    let a_same = "${hdr_a}fn f() needs { Tasks, MakeH } { let data = make_str(); let b = MakeH.mk(); let t = Tasks.fork(b.h.kids[0u64].kids[0u64].sf) { => sink(data) }; cancel(move t); data = make_str(); assert false }"
+    let a_xblk = "${hdr_a}fn f(c: bool) needs { Tasks, MakeH } { let data = make_str(); let b = MakeH.mk(); let t = Tasks.fork(b.h.kids[0u64].kids[0u64].sf) { => sink(data) }; cancel(move t); if c { let _ = 1u64 }; data = make_str(); assert false }"
+    let a_leaf = "${hdr_a}fn f(c: bool) needs { Tasks, MakeH } { let data = make_str(); let b = MakeH.mk_l(); let t = Tasks.fork(b.h.kids[0u64].kids[0u64].sf) { => sink(data) }; cancel(move t); if c { let _ = 1u64 }; data = make_str(); assert false }"
+    let a_arr = "${hdr_a}fn f(c: bool) needs { Tasks, MakeH } { let data = make_str(); let a = MakeH.mk_arr(); let t = Tasks.fork(a[0u64][0u64].sf) { => sink(data) }; cancel(move t); if c { let _ = 1u64 }; data = make_str(); assert false }"
+    // Positive control: joining the task clears the newly recognized collapsed `ScopeFrame` slot.
+    let a_join = "${hdr_a}fn f(c: bool) needs { Tasks, MakeH } { let data = make_str(); let a = MakeH.mk_arr(); let t = Tasks.fork(a[0u64][0u64].sf) { => sink(data) }; Tasks.join_raw(move t); if c { let _ = 1u64 }; data = make_str(); assert false }"
+
+    // (b) Truncated collapsed prefix `b.h.*.kids.items[].kids.items.mid` (whose only tracked child
+    //     is `mid.0: [u64]`) reached via `flow_extend_lender` across `MakeM.id(b.h)` must still
+    //     satisfy `path_has_scope_frame` so `flow_add_frame_bits` deposits onto `b.h`.
+    let hdr_b = "struct MNode { sf: ScopeFrame, mid: ([u64], std.Vec<MNode>) }\nstruct Mid { sf: ScopeFrame, kids: std.Vec<MNode> }\nstruct Outer { sf: ScopeFrame, kids: std.Vec<Mid> }\nstruct Holder { h: view Outer }\nservice MakeM { fn mk() -> Holder; fn id(h: view Outer) -> view Outer }\nfn sink(s: str) { let _ = s }\n"
+    let b_xblk = "${hdr_b}fn f(c: bool) needs { Tasks, MakeM } { let data = make_str(); let b = MakeM.mk(); let t = Tasks.fork(MakeM.id(b.h).kids[0u64].kids[0u64].mid.1[0u64].sf) { => sink(data) }; cancel(move t); if c { let _ = 1u64 }; data = make_str(); assert false }"
+    let b_rebind = "${hdr_b}fn f(c: bool) needs { Tasks, MakeM } { let data = make_str(); let b = MakeM.mk(); let h2 = MakeM.id(b.h); let t = Tasks.fork(h2.kids[0u64].kids[0u64].mid.1[0u64].sf) { => sink(data) }; cancel(move t); h2 = MakeM.mk().h; if c { let _ = 1u64 }; data = make_str(); assert false }"
+    let b_codes = sft_codes(b_xblk, ".f")?
+    let b_has_lv = b_codes.contains("live_view")
+
+    let got = "a_same=${sft_verdict(a_same, ".f")?} a_xblk=${sft_verdict(a_xblk, ".f")?} a_leaf=${sft_verdict(a_leaf, ".f")?} a_arr=${sft_verdict(a_arr, ".f")?} a_join=${sft_verdict(a_join, ".f")?} b_xblk_lv=${b_has_lv} b_rebind=${sft_verdict(b_rebind, ".f")?}"
+    std.r#test.assert_msg(got == "a_same=live_view a_xblk=live_view a_leaf=live_view a_arr=live_view a_join=accepted b_xblk_lv=true b_rebind=live_view", got)
+
+    // Unprojectable collapsed path under a `ScopeFrame` root yields `(false, true)`.
+    let pa = compile_probe_closed_home("${SFT_PRELUDE}${a_arr}\n", ".f")?
+    let memo = type_memo_new()
+    let om = origin_memo_new()
+    let bad_path = OwnPath { root: .Local { local: blood.Ordinal.of(0u64) }, steps: [.Element, .Field { index: 99u32 }], up: .None, has_element: true, has_deref: false, linear_ancestor: false, tin: 0u32, tout: 0u32 }
+    let pf = classify_projected_path(pa.cfg, pa.env, mut memo, mut om, .Some(blood.Ordinal.of(0u64)), bad_path, .None, true, true, .None, false, .None)
+    assert !pf.scope_frame && pf.contains_scope_frame && !pf.plain_slice
+}
