@@ -131,8 +131,9 @@ For CPU/GPU agreement, hash with integers (the prelude's `pcg3d`), never
 
 `Shader.msl()` emits a standalone MSL 3.x module for parsed shaders (no `.GpuOnly` fallback; it fails
 with `Error` on `.GpuOnly` shaders and on emitter-only rejections such as unsequenced calls sharing
-the loop budget; type, constant-range, non-finite constant and constant-bitcast, and depth
-checks run in `load_source`).
+the loop budget, excessive MSL nesting depth, or negative/wide abstract shift counts on
+multi-component swizzle writes; type, constant-range, non-finite constant and constant-bitcast,
+and expression and statement depth checks run in `load_source`).
 
 - **Bindings:** bind `pack_frame` to `[[buffer(0)]]` (`Frame`, 32 bytes) and `pack_params` to
   `[[buffer(1)]]` (`Params`, matching `Schema.size()` and field offsets, verified with `static_assert`).

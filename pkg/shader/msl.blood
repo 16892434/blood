@@ -11,6 +11,9 @@ priv const H_I32: u32 = 256; priv const H_U32: u32 = 512
 priv const H_IADD: u32 = 1024; priv const H_ISUB: u32 = 2048; priv const H_IMUL: u32 = 4096; priv const H_INEG: u32 = 8192
 priv const K_NONE: u8 = 255
 priv const MAX_MSL_DEPTH: u64 = 96
+// The parser allows 64 nested blocks and lowers each `for` loop to 3 statement nodes
+// (S_BLOCK, S_LOOP, S_BLOCK); keep statement checking separate from MAX_MSL_DEPTH.
+priv const MAX_CHECK_STMT_DEPTH: u64 = 192
 priv const EC_UNKNOWN: u8 = 0; priv const EC_NONCONST: u8 = 1; priv const EC_CONST: u8 = 2; priv const EC_FALSE: u8 = 3; priv const EC_TRUE: u8 = 4
 priv const SWZ_CH: [str; 4] = ["x", "y", "z", "w"]
 priv const BIN_SYM: [str; 16] = ["+", "-", "*", "/", "%", "<", "<=", ">", ">=", "==", "!=", "&", "|", "^", "<<", ">>"]
@@ -49,6 +52,7 @@ priv struct MslScan {
     priv slot_lc_state: Vec<u8> = []
     priv memo: MslMemo = MslMemo {}
     priv depth: u64 = 0
+    priv stmt_depth: u64 = 0
     priv loop_depth: u32 = 0
 }
 priv struct MslEmit {
@@ -281,7 +285,8 @@ priv struct MslPlan {
 }
 
 /// Validates types, constants, reachable recursion, and subset limits for `p` against `schema`.
-/// Emitter-only sequencing checks stay in `emit_shader_msl`.
+/// Emitter-only sequencing, tighter MSL nesting, and multi-lane swizzle-shift u32-range checks
+/// stay in `emit_shader_msl`.
 priv fn check_shader_prog(p: Prog, schema: Schema) -> MslPlan fails { Error } {
     let nf: u64 = p.funcs.len()
     let nc: u64 = p.consts.len()
@@ -530,7 +535,7 @@ priv fn push_entries(entry: u64, mut em: MslEmit) {
 priv fn mark_assigned(p: Prog, id: u32, depth: u64, mut out: Vec<bool>) fails { Error } {
     if id == NONE || id.to_u64() >= p.stmts.len() { return }
     let s: St = p.stmts[id.to_u64()]
-    if depth >= MAX_MSL_DEPTH { fail serr("nesting limit exceeded", s.line.to_u64()) }
+    if depth >= MAX_CHECK_STMT_DEPTH { fail serr("nesting limit exceeded", s.line.to_u64()) }
     if s.op == S_ASSIGN && s.a.to_u64() < out.len() { out[s.a.to_u64()] = true }
     else if s.op == S_BLOCK && s.a.to_u64() + s.n.to_u64() <= p.list.len() {
         for j in 0..s.n.to_u64() { mark_assigned(p, p.list[s.a.to_u64() + j], depth + 1, mut out)? }
@@ -1343,8 +1348,8 @@ priv fn scan_stmt(p: Prog, id: u32, mut sc: MslScan, mut info: MslInfo) fails { 
     if id.to_u64() >= p.stmts.len() { fail serr("invalid statement id", 0) }
     let s: St = p.stmts[id.to_u64()]
     let ln: u64 = s.line.to_u64()
-    if sc.depth >= MAX_MSL_DEPTH { fail serr("nesting limit exceeded", ln) }
-    sc.depth += 1
+    if sc.stmt_depth >= MAX_CHECK_STMT_DEPTH { fail serr("nesting limit exceeded", ln) }
+    sc.stmt_depth += 1
     if s.op == S_BLOCK {
         let at: u64 = s.a.to_u64()
         if at + s.n.to_u64() > p.list.len() { fail serr("invalid block slice", ln) }
@@ -1407,7 +1412,11 @@ priv fn scan_stmt(p: Prog, id: u32, mut sc: MslScan, mut info: MslInfo) fails { 
                 if lk != K_I && lk != K_U { fail serr("shift assignment requires an integer left operand", ln) }
                 if rk != K_I && rk != K_U && rk != K_A { fail serr("shift count must be an integer", ln) }
                 if rlanes != 1 && rlanes != llanes { fail serr("mismatched shift operand lanes", ln) }
-                if info.val[sb] is .Some(av) && av.n == 1 && is_abs(av.k) { check_abs_val(av, K_U, p.exprs[sb].line.to_u64())? }
+                // Multi-component swizzle shifts mask by 31 before `vecNu(...)` in WGSL lowering
+                // and on CPU; `check_seq_stmt` keeps MSL's stricter u32-range check.
+                if s.n < 2 && info.val[sb] is .Some(av) && av.n == 1 && is_abs(av.k) {
+                    check_abs_val(av, K_U, p.exprs[sb].line.to_u64())?
+                }
             } else if op == B_AND || op == B_OR || op == B_XOR {
                 if lk != K_I && lk != K_U { fail serr("bitwise assignment requires an integer left operand", ln) }
                 check_compat_k(lk, rk, "assignment", ln)?
@@ -1459,7 +1468,7 @@ priv fn scan_stmt(p: Prog, id: u32, mut sc: MslScan, mut info: MslInfo) fails { 
     } else if s.op == S_EXPR {
         let _ = scan_expr(p, s.a, mut sc, mut info)?
     }
-    sc.depth -= 1
+    sc.stmt_depth -= 1
 }
 
 priv fn ctor_can_brace(p: Prog, idx: u64, info: MslInfo) -> bool {
@@ -1524,6 +1533,13 @@ priv fn check_seq_stmt(p: Prog, id: u32, uses: [u8], mut info: MslInfo, depth: u
     if s.op == S_BLOCK {
         for j in 0..s.n.to_u64() { check_seq_stmt(p, p.list[s.a.to_u64() + j], uses, mut info, depth + 1)? }
     } else if s.op == S_STORE || s.op == S_ASSIGN {
+        let op = s.ty.to_u32()
+        if s.op == S_ASSIGN && s.n >= 2 && (op == B_SHL || op == B_SHR) {
+            let sb = s.b.to_u64()
+            if info.val[sb] is .Some(av) && av.n == 1 && is_abs(av.k) {
+                check_abs_val(av, K_U, p.exprs[sb].line.to_u64())?
+            }
+        }
         let _ = check_seq_expr(p, s.b, uses, mut info, depth + 1)?
     } else if s.op == S_IF {
         let _ = check_seq_expr(p, s.a, uses, mut info, depth + 1)?
