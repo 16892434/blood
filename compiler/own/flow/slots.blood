@@ -421,8 +421,15 @@ priv fn flow_path_clear(d: BodyDomains, mut sc: OriginScratch, path: OwnPathId) 
 priv fn flow_copy_paths(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, mut sc: OriginScratch, from_place: OwnPathId, into: OwnPathId, strong: bool) {
     if sc.touched.len() == 0 { return }
     // A place under a collapsed nested container is read where its loans were stored
-    // (`flow_read_path`): `a[0][0]` of `[[[u64]; 1]; 1]` is `a[]`'s slot, never an empty one.
-    let from = flow_read_path(d, from_place)
+    // (`flow_collapse_path`): `a[0][0]` of `[[[u64]; 1]; 1]` is `a[]`'s slot, never an empty one.
+    // Leave `flow_fold_slot` to `flow_folded_rows` below so a spilled field like `o.f255` reads
+    // only its enclosing catch-all slot rather than copying disjoint tracked siblings (matching
+    // `flow_path_add_tree` and `live_path`).
+    let from = if d.path_view_slot[blood.Ordinal.index(from_place)] is Option.Some {
+        from_place
+    } else {
+        match flow_collapse_path(d, from_place) { .Exact(p) | .Prefix(p) => p }
+    }
     if from != from_place && !flow_has_slot(d, into) { if strong { flow_path_clear(d, mut sc, into) }; return }
     // Read before `into` is cleared: `from` may lie under it.
     let folded = flow_folded_rows(g, d, loans, sc, from, into, Option<OwnPathId>.None)

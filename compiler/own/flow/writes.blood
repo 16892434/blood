@@ -222,15 +222,16 @@ priv fn flow_entry_writable_formal(g: blood.cfg.Cfg, d: BodyDomains, loans: Loan
         // A `view` is never the callee's own copy, however it was moved or captured: `move v: view S`
         // holds the caller's `S` where it stands (`path_handle`), and a place behind it is
         // what the view looks at (`flow_behind_view`), so a write there is the caller's.
-        // A callable's entry loan carries only captured origins, never a writable handle
-        // (matching `flow_seed_entry_loans` and `own_entry_held`).
+        // A callable's non-`mut` entry loan carries only captured origins, never a writable
+        // handle (matching `moved_mut` in `flow_seed_entry_loans` and `own_entry_held`).
         let hk = path_handle(d, lender)
         if hk == HandleKind.View || hk == HandleKind.Callable || flow_behind_view(d, lender) { return false }
         return true
     }
     false
 }
-/// Whether entry loan `li` stands on a `move` formal: `move x: T` mints a shared entry loan
+/// Whether entry loan `li` stands on a non-`view`, non-callable `move` formal: `move x: T` mints a
+/// shared entry loan
 /// (an instance of `T` may be a `view str`, `Vec<view str>.push`), yet a write through a copy
 /// of it writes what the caller gave: `let y = x; f(move y)`, `let Box { v } = b; f(move v)`
 /// and `let z = if c { a } else { b }; f(move z)` all reach the same loan, so the formal's

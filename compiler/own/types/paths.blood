@@ -130,7 +130,7 @@ priv fn view_visited(stack: Vec<ViewVisit>, id: u32, seen_elem: bool) -> bool {
 ///   generic `TyNode.Param` (so big structs like `FrontState` contribute 0 spurious slots).
 /// - Walks `View`/`Mut` (`[Deref ++ rest]`), `Slice`/`Buf`/`Array` (`[Element ++ rest]`,
 ///   collapsing nested containers to one `Element`), `Tuple`/`Struct`/`Enum`/`Refined`,
-///   `Closure`/`Fn`/`Param`, and synthetic `ScopeFrame`/`Task` `[]` slots.
+///   `Closure`/`Param` (skipping capture-free `Fn`), and synthetic `ScopeFrame`/`Task` `[]` slots.
 /// - Cut at `MAX_TYPE_DEPTH`, the prefix is one slot for all under it; cut at `MAX_VIEW_PATHS`,
 ///   the value's root is (`collect_view_paths`). A path with no slot of its own lands in the
 ///   nearest slot above it (`flow_extend_catch`), so no loan is stored where none tracks it.
@@ -178,9 +178,9 @@ priv enum ViewNode { Missing, Skip, Str, Leaf, View { elem: blood.TyId }, Mut { 
 priv fn tm_view_node(nodes: Vec<blood.TyNode>, i: u64) -> ViewNode {
     if i >= nodes.len() { return ViewNode.Missing }
     match nodes[i] {
-        blood.TyNode.Unit | blood.TyNode.Never | blood.TyNode.Bool | blood.TyNode.Int | blood.TyNode.Float | blood.TyNode.Simd | blood.TyNode.Infer => ViewNode.Skip
+        blood.TyNode.Unit | blood.TyNode.Never | blood.TyNode.Bool | blood.TyNode.Int | blood.TyNode.Float | blood.TyNode.Simd | blood.TyNode.Infer | blood.TyNode.Fn => ViewNode.Skip
         blood.TyNode.Str => ViewNode.Str
-        blood.TyNode.Fn | blood.TyNode.Closure | blood.TyNode.Param => ViewNode.Leaf
+        blood.TyNode.Closure | blood.TyNode.Param => ViewNode.Leaf
         .View(elem) => .View(elem)
         .Mut(elem) => .Mut(elem)
         blood.TyNode.Slice { elem } => ViewNode.Slice { elem }
