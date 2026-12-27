@@ -42,6 +42,7 @@ pub struct LinkPlan {
     pub protected_fids: Vec<std.sys.FileId> = []
     pub protected_ancestor_fids: Vec<std.sys.FileId> = []
     pub expected_parent_fid: Option<std.sys.FileId> = .None
+    pub header: Option<StagedSidecar> = .None
 }
 
 /// POSIX mode policy applied to the staged primary link output before publication.

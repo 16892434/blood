@@ -305,6 +305,7 @@ priv fn build_product_link_apple_dsym(
         out_path: staged_out.clone(),
         debug_symbols: false,
         expected_parent_fid: .None,
+        header: .None,
         ..plan.clone()
     }
     let (raw_output, compiled, spawned) = build_link_run(
@@ -365,9 +366,12 @@ priv fn build_product_link_apple_dsym(
         protected_fids: plan.protected_fids.clone(),
         protected_ancestor_fids: plan.protected_ancestor_fids.clone(),
         expected_parent_fid: plan.expected_parent_fid,
+        header: plan.header.clone(),
     }
     try { blood.drive_core.link_publish_staged(out, staged_out, sidecars)? } catch {
         std.os.Errno { code } => fail HostRefusal { text: "$head\nerrno $code" }
+        blood.drive_core.LinkFault.Cc { at, exit, stderr } => fail HostRefusal { text: "$head\n$at: exited $exit\n${std.text.trim(stderr)}" }
+        blood.drive_core.LinkFault.Spawn { at, path } => fail HostRefusal { text: "$head\n$at: could not start $path" }
     }
     (final_output, compiled, spawned)
 }

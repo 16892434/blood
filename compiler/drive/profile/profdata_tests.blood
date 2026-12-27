@@ -10,6 +10,14 @@ priv fn profdata_t_write_exec(path: str, body: str) needs { std.os.Libc } fails 
     }
 }
 
+priv fn pt_publish_staged(out_path: str, staged_tmp: str, sidecars: blood.drive_core.PublishSidecars) needs { std.os.Libc } fails { std.os.Errno } {
+    try { blood.drive_core.link_publish_staged(out_path, staged_tmp, sidecars)? } catch {
+        std.os.Errno { code } => fail std.os.Errno { code }
+        blood.drive_core.LinkFault.Cc { .. } => fail std.os.Errno { code: -1 }
+        blood.drive_core.LinkFault.Spawn { .. } => fail std.os.Errno { code: -1 }
+    }
+}
+
 test "profile profdata: parser handles LLVM 23 IR, Apple Clang front-end, extreme u64, demangling, and ProfK2Labels join" {
     let llvm_ir = "Instrumentation level: IR  entry_first = 0  instrument_loop_entries = 0\nTotal functions: 4\nMaximum function count: 18446744073709551615\nMaximum internal block count: 100\nTotal number of blocks: 12\nTotal count: 18446744073709551615\nTop 10 functions with the largest internal block counts: \n  blood$$app.hot$$00112233445566778899aabbccddeeff, max count = 18446744073709551615\n  ___blood_drop_t_abcdef0123456789, max count = 500\n  unit.c:blood$$app.priv$$fedcba9876543210, max count = 25\n  ns::fn(int, int), max count = 10\n\nDetailed summary:\n  ignored, max count = 9999\n"
     let labels = Map.new<str, (str, str)>()
@@ -889,16 +897,16 @@ test "profile merge: end-to-end mock llvm-profdata, sidecar symlink fallback, an
         let pfids: Vec<std.sys.FileId> = []
         let pafids: Vec<std.sys.FileId> = []
         qv2_collect_pgo_protected_fids(prot_out.clone(), "", "", mut pfids, mut pafids)?
-        let pr1 = try blood.drive_core.link_publish_staged(prot_out.clone(), prot_stg.clone(), blood.drive_core.PublishSidecars { protected_fids: pfids.clone() })
+        let pr1 = try pt_publish_staged(prot_out.clone(), prot_stg.clone(), blood.drive_core.PublishSidecars { protected_fids: pfids.clone() })
         assert match pr1 { .Ok(_) => false, .Err(e) => e.code == std.os.EEXIST }
         assert (std.sys.Fs.read_text(prot_out.clone()) ?? "") == "keep-prof"
         let wrong_pfid = std.sys.FileId { dev: 0u64, low: 0u64, high: 0u64 }
-        let pr2 = try blood.drive_core.link_publish_staged("${prot_dir}/other", prot_stg.clone(), blood.drive_core.PublishSidecars { expected_parent_fid: .Some(wrong_pfid) })
+        let pr2 = try pt_publish_staged("${prot_dir}/other", prot_stg.clone(), blood.drive_core.PublishSidecars { expected_parent_fid: .Some(wrong_pfid) })
         assert match pr2 { .Ok(_) => false, .Err(e) => e.code == std.os.EEXIST }
         let dfids: Vec<std.sys.FileId> = []
         let dafids: Vec<std.sys.FileId> = []
         qv2_collect_pgo_protected_fids(dsym_prof.clone(), "", "", mut dfids, mut dafids)?
-        let pr3 = try blood.drive_core.link_publish_staged(mac_app, prot_stg, blood.drive_core.PublishSidecars { retire_dsym: true, protected_fids: dfids, protected_ancestor_fids: dafids })
+        let pr3 = try pt_publish_staged(mac_app, prot_stg, blood.drive_core.PublishSidecars { retire_dsym: true, protected_fids: dfids, protected_ancestor_fids: dafids })
         assert match pr3 { .Ok(_) => false, .Err(e) => e.code == std.os.EEXIST }
         assert (std.sys.Fs.read_text(dsym_prof) ?? "") == "p"
         let sym_to_bs = "${root}/sym-to-bs"
@@ -957,7 +965,7 @@ test "profile merge: end-to-end mock llvm-profdata, sidecar symlink fallback, an
         qv2_collect_pgo_protected_fids(deep_prof.clone(), "", "", mut ddfids, mut ddafids)?
         let stg_deep = "${prot_dir}/deep.tmp"
         blood.drive_core.write_rsp(stg_deep.clone(), "bin")?
-        let pr_deep = try blood.drive_core.link_publish_staged(mac_app.clone(), stg_deep.clone(), blood.drive_core.PublishSidecars { retire_dsym: true, protected_fids: ddfids, protected_ancestor_fids: ddafids })
+        let pr_deep = try pt_publish_staged(mac_app.clone(), stg_deep.clone(), blood.drive_core.PublishSidecars { retire_dsym: true, protected_fids: ddfids, protected_ancestor_fids: ddafids })
         assert match pr_deep { .Ok(_) => false, .Err(e) => e.code == std.os.EEXIST }
         assert (std.sys.Fs.read_text(deep_prof) ?? "") == "dp"
         assert (try qv2_check_pgo_use_build_collisions("${root}/win.exe", blood.drive_core.WINDOWS_X64, .Executable, .None, "${root}/custom.pdb", "", "", ["/PDB:${root}/custom.pdb"])).is_err()
@@ -980,7 +988,7 @@ test "profile merge: end-to-end mock llvm-profdata, sidecar symlink fallback, an
         qv2_collect_pgo_protected_fids(outer_link, "", "", mut cfids, mut cafids)?
         let stg_chain = "${prot_dir}/chain.tmp"
         blood.drive_core.write_rsp(stg_chain.clone(), "bin")?
-        assert match (try blood.drive_core.link_publish_staged("${prot_dir}/chainapp", stg_chain, blood.drive_core.PublishSidecars { retire_dsym: true, protected_fids: cfids, protected_ancestor_fids: cafids })) { .Ok(_) => false, .Err(e) => e.code == std.os.EEXIST }
+        assert match (try pt_publish_staged("${prot_dir}/chainapp", stg_chain, blood.drive_core.PublishSidecars { retire_dsym: true, protected_fids: cfids, protected_ancestor_fids: cafids })) { .Ok(_) => false, .Err(e) => e.code == std.os.EEXIST }
         // Symlink target containing `..` after a directory symlink (`input -> hop/../p`, `hop -> dsym/sub`).
         let dot_dir = "${root}/dot-chain"
         let dot_real = "${dot_dir}/real.profdata"
@@ -1030,7 +1038,7 @@ test "profile merge: end-to-end mock llvm-profdata, sidecar symlink fallback, an
         blood.drive_core.write_rsp("${ok_dsym}/x", "old")?
         blood.drive_core.write_rsp(ok_abi.clone(), "stale-abi")?
         let ok_pfid = blood.drive_core.link_dir_fid_of_path(prot_dir.clone())
-        let pr_abi = try blood.drive_core.link_publish_staged(ok_app, stg_deep, blood.drive_core.PublishSidecars { state_stage: .Some("${prot_dir}/missing.abi"), retire_dsym: true, expected_parent_fid: ok_pfid })
+        let pr_abi = try pt_publish_staged(ok_app, stg_deep, blood.drive_core.PublishSidecars { state_stage: .Some("${prot_dir}/missing.abi"), retire_dsym: true, expected_parent_fid: ok_pfid })
         assert pr_abi.is_err()
         assert !(std.sys.Fs.exists(ok_abi) ?? true)
         assert !(std.sys.Fs.exists(ok_dsym) ?? true)
@@ -1071,7 +1079,7 @@ test "profile merge: end-to-end mock llvm-profdata, sidecar symlink fallback, an
         blood.drive_core.write_rsp(staged_bin.clone(), "new-bin")?
         blood.drive_core.write_file_bytes(staged_vp.clone(), pgo_vintage_seal(stamp.clone()).view_of())?
         let pub_err = try {
-            blood.drive_core.link_publish_staged(pub_bin.clone(), staged_bin.clone(), blood.drive_core.PublishSidecars { pgo_vintage_stage: .Some(staged_vp.clone()) })?
+            pt_publish_staged(pub_bin.clone(), staged_bin.clone(), blood.drive_core.PublishSidecars { pgo_vintage_stage: .Some(staged_vp.clone()) })?
             0i32
         } catch { std.os.Errno { code } => code }
         assert pub_err == std.os.EEXIST
@@ -1080,13 +1088,13 @@ test "profile merge: end-to-end mock llvm-profdata, sidecar symlink fallback, an
         std.os.unlink_quiet(pub_vp.clone())
         std.os.symlink(blood.drive_core.pgo_vintage_path(gen_bin.clone()), pub_vp.clone())?
         let pub_sym_err = try {
-            blood.drive_core.link_publish_staged(pub_bin.clone(), staged_bin.clone(), blood.drive_core.PublishSidecars { pgo_vintage_stage: .Some(staged_vp.clone()) })?
+            pt_publish_staged(pub_bin.clone(), staged_bin.clone(), blood.drive_core.PublishSidecars { pgo_vintage_stage: .Some(staged_vp.clone()) })?
             0i32
         } catch { std.os.Errno { code } => code }
         assert pub_sym_err == std.os.EEXIST && (std.sys.Fs.read_text(pub_bin.clone()) ?? "") == "old-bin"
         std.os.unlink_quiet(pub_vp.clone())
         std.os.replace_file(pub_vp.clone(), pgo_vintage_seal(PgoVintageStamp { entry: "old.main", ..stamp.clone() }).view_of(), .RenameOnly)?
-        blood.drive_core.link_publish_staged(pub_bin.clone(), staged_bin, blood.drive_core.PublishSidecars { pgo_vintage_stage: .Some(staged_vp) })?
+        pt_publish_staged(pub_bin.clone(), staged_bin, blood.drive_core.PublishSidecars { pgo_vintage_stage: .Some(staged_vp) })?
         assert (std.sys.Fs.read_text(pub_bin) ?? "") == "new-bin"
         assert pgo_vintage_read(pub_vp) == .Some(stamp.clone())
 

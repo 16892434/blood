@@ -709,6 +709,7 @@ priv fn lp_stage_and_publish_output(
         protected_fids: plan.protected_fids.clone(),
         protected_ancestor_fids: plan.protected_ancestor_fids.clone(),
         expected_parent_fid: .None,
+        header: .None,
     }
     let (staged_link, _) = link_package(staged_plan, precompiled_spec, objs_dir, cc_path, cc, mut disk)?
 
@@ -731,7 +732,9 @@ priv fn lp_stage_and_publish_output(
     // the staged binary onto `out_path` first (existing sidecars stay if that rename fails), then
     // publish or retire `.state-abi.json`, `.pdb`, `implib`, and `.dSYM` without short-circuiting;
     // a stale file is best-effort unlinked if a staged sidecar rename fails.
-    blood.drive_core.link_publish_staged(plan.out_path, staged_out, planned.sidecars)?
+    let sidecars = planned.sidecars
+    sidecars.header = plan.header.clone()
+    blood.drive_core.link_publish_staged(plan.out_path, staged_out, sidecars)?
 
     let out_receipt: Option<OutputReceipt> = match primary_opt {
         .Some(primary) if planned.ok => .Some(OutputReceipt { primary, companions, absent })

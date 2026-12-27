@@ -665,6 +665,7 @@ pub fn link_plan_for(plan: blood.drive_core.LinkPlan, cc: CcIdentity, objs_dir: 
         protected_fids: plan.protected_fids.clone(),
         protected_ancestor_fids: plan.protected_ancestor_fids.clone(),
         expected_parent_fid: plan.expected_parent_fid,
+        header: plan.header.clone(),
     }
 }
 
