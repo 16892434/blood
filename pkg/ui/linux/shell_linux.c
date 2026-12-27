@@ -42,6 +42,21 @@ static UiHostTable g_shells = UI_HOST_TABLE_INIT;
 
 #define BORROW_SHELL(var, host) UI_HOST_BORROW(LinuxShell, var, &g_shells, (host))
 
+static bool match_shell_ptr(void *cand, void *ctx) { return cand == ctx; }
+
+// Pins a live, non-closing shell by pointer (caller keeps target unfreed, e.g. under
+// g_wl_clip_mu) and returns its borrow handle, or 0 if already closing or absent.
+UI_LINUX_INTERNAL uint64_t ui_linux_borrow_shell_ptr(LinuxShell *target) {
+    if (!target) return 0uLL;
+    uint64_t handle = 0uLL;
+    return ui_host_table_borrow_matching(&g_shells, match_shell_ptr, target, &handle)
+        ? handle : 0uLL;
+}
+
+UI_LINUX_INTERNAL void ui_linux_end_borrow_shell(uint64_t handle) {
+    if (handle != 0uLL) ui_host_table_end_borrow(&g_shells, handle);
+}
+
 static _Thread_local bool tl_linux_in_live_cb = false;
 
 // Leaf lock guarding the per-slot generation handle, shell pointer and synthetic resize flag, so a
@@ -678,7 +693,8 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
     } else if (named != 0) {
         push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = named, .t_ns = ts });
     } else if ((mods & (MOD_PRIMARY | MOD_SUPER)) != 0) {
-        // Ctrl or Super chords name the key as pressed, lowercase, so Ctrl+K is 'k' with or without Shift.
+        // Ctrl or Super chords emit the given keysym lowercased (key_down_repeat already resolves
+        // Shift-consumed level-1 keys to level 0; only X11 core_override passes it as pressed).
         uint32_t ch = xkb_keysym_to_utf32(sym);
         if (ch >= 'A' && ch <= 'Z') ch += 32u;
         if (ch >= 32u && ch < 0xF700u) push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = (int32_t)ch, .t_ns = ts });
@@ -692,6 +708,35 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
 UI_LINUX_INTERNAL void key_down_repeat(LinuxShell *s, uint32_t key, bool is_repeat) {
     if (!s->xkb_st) return;
     xkb_keysym_t sym = xkb_state_key_get_one_sym(s->xkb_st, key);
+    uint32_t mods = xkb_mods(s->xkb_st);
+    if ((mods & (MOD_PRIMARY | MOD_SUPER)) != 0u && (mods & MOD_SHIFT) != 0u
+        && sym != XKB_KEY_NoSymbol && named_key_code(sym) == 0) {
+        // Report the active layout's unshifted base key so Ctrl+Shift+] emits ']', not '}',
+        // matching macOS (and Windows, except AZERTY VK 0..9 yields '1' vs '&' here).
+        // Require Shift to be consumed at level 1 so non-Shift level-2 types (such as
+        // grp:ctrl_space_toggle) stay intact; keep level >= 2 (AltGr) and non-printable level 0.
+        // X11 core-override (xmodmap) calls key_down_sym_repeat directly and is unchanged.
+        struct xkb_keymap *map = xkb_state_get_keymap(s->xkb_st);
+        xkb_layout_index_t lay = map
+            ? xkb_state_key_get_layout(s->xkb_st, key)
+            : XKB_LAYOUT_INVALID;
+        xkb_mod_index_t shift = map
+            ? xkb_keymap_mod_get_index(map, XKB_MOD_NAME_SHIFT)
+            : XKB_MOD_INVALID;
+        if (lay != XKB_LAYOUT_INVALID && shift != XKB_MOD_INVALID
+            && xkb_state_key_get_level(s->xkb_st, key, lay) == 1u
+            && xkb_state_mod_index_is_consumed(s->xkb_st, key, shift) == 1) {
+            const xkb_keysym_t *syms = NULL;
+            if (xkb_keymap_key_get_syms_by_level(map, key, lay, 0u, &syms) == 1
+                && syms && syms[0] != XKB_KEY_NoSymbol) {
+                uint32_t base = xkb_keysym_to_utf32(syms[0]);
+                if (base >= 32u && base != 127u
+                    && (base < 0xD800u || base > 0xDFFFu) && base < 0xF700u) {
+                    sym = syms[0];
+                }
+            }
+        }
+    }
     key_down_sym_repeat(s, sym, xkb_state_key_get_utf32(s->xkb_st, key), is_repeat);
 }
 
@@ -749,33 +794,66 @@ static bool linux_live_drive_ticks(bool animating, int limit, bool quit_sent, bo
 static void read_cmdline(LinuxShell *s) {
     FILE *f = fopen("/proc/self/cmdline", "rb");
     if (!f) return;
-    char buf[8192];
-    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-    fclose(f);
-    buf[n] = 0;
-    const char *argv[256];
-    int argc = 0;
-    for (size_t i = 0; i < n && argc < 256; i++) {
-        argv[argc++] = buf + i;
-        while (i < n && buf[i]) i++;
+    size_t cap = 4096u;
+    size_t n = 0u;
+    char *buf = malloc(cap);
+    if (!buf) {
+        fclose(f);
+        return;
     }
-    for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--headless-render") == 0 && i + 1 < argc) {
-            const char *arg = argv[++i];
-            int wn = snprintf(s->png_buf, sizeof(s->png_buf), "%s", arg);
-            if (wn > 0 && (size_t)wn < sizeof(s->png_buf) && n < sizeof(buf) - 1u) {
-                s->png_path = s->png_buf;
+    bool truncated = false;
+    for (;;) {
+        size_t want = cap - 1u - n;
+        size_t got = fread(buf + n, 1, want, f);
+        n += got;
+        if (got < want) {
+            if (ferror(f)) truncated = true;
+            break;
+        }
+        if (cap > SIZE_MAX / 2u) {
+            truncated = true;
+            break;
+        }
+        char *grown = realloc(buf, cap * 2u);
+        if (!grown) {
+            truncated = true;
+            break;
+        }
+        buf = grown;
+        cap *= 2u;
+    }
+    fclose(f);
+    buf[n] = '\0';
+    size_t eff_cap = truncated ? (n + 1u) : cap;
+    // Walk NUL-separated argv directly without a fixed argument-count cap; skip argv[0].
+    size_t i = 0u;
+    if (i < n) i += strlen(buf + i) + 1u;
+    while (i < n) {
+        const char *tok = buf + i;
+        i += strlen(tok) + 1u;
+        if (strcmp(tok, "--headless-render") == 0 && i < n) {
+            const char *arg = buf + i;
+            i += strlen(arg) + 1u;
+            if (linux_cmdline_arg_complete(buf, n, eff_cap, arg)) {
+                int wn = snprintf(s->png_buf, sizeof(s->png_buf), "%s", arg);
+                if (wn > 0 && (size_t)wn < sizeof(s->png_buf)) {
+                    s->png_path = s->png_buf;
+                }
             }
-        } else if (strcmp(argv[i], "--headless-daemon") == 0) {
-            s->headless_daemon = true;
-            s->custom_headless = true;
-        } else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
-            const char *arg = argv[++i];
-            if (linux_cmdline_arg_complete(buf, n, sizeof(buf), arg)) {
+        } else if (strcmp(tok, "--headless-daemon") == 0) {
+            if (linux_cmdline_arg_complete(buf, n, eff_cap, tok)) {
+                s->headless_daemon = true;
+                s->custom_headless = true;
+            }
+        } else if (strcmp(tok, "--frames") == 0 && i < n) {
+            const char *arg = buf + i;
+            i += strlen(arg) + 1u;
+            if (linux_cmdline_arg_complete(buf, n, eff_cap, arg)) {
                 parse_frames_arg(arg, &s->script_len, &s->live_frame_limit);
             }
         }
     }
+    free(buf);
 }
 
 static void destroy_shell(LinuxShell *s, bool save_png);
