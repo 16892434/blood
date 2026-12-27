@@ -244,6 +244,9 @@ priv struct ModeFixState {
     priv temp_mode: Vec<ValMode>
     priv releases: Vec<blood.Release>
     priv retained: Vec<bool>
+    /// Lazily filled (length `nl + nt`) on the first retention reset; locals occupy `0..nl` and
+    /// temps occupy `nl..nl + nt`. Constant between resets so each fixpoint pass stays monotone.
+    priv retained_roots: Vec<bool> = []
     priv next_local: Vec<ValMode>
     priv joined_temps: Vec<ValMode>
     priv joined_lent: Vec<ValMode>
@@ -458,21 +461,28 @@ priv fn mode_propagate_want_own(g: blood.cfg.Cfg, rpo: RpoCfg, mut want_own: Vec
             }
         }
     }
+    mode_csr_reach(edges, mut want_own)
+}
+
+/// Closes `reach` forward along directed `edges` in `O(reach.len() + edges.len())` time using a
+/// packed CSR adjacency list and `reach` itself as the visited set.
+priv fn mode_csr_reach(edges: Vec<(u32, u32)>, mut reach: Vec<bool>) {
     if edges.len() == 0 { return }
-    let counts: Vec<u32> = Vec.filled(nt, 0)
+    let nv = reach.len()
+    let counts: Vec<u32> = Vec.filled(nv, 0)
     for e in edges { counts[e.0.to_u64()] += 1 }
-    let (offsets, adj) = live_shell_pack_csr(nt, mut counts, edges)
+    let (offsets, adj) = live_shell_pack_csr(nv, mut counts, edges)
     let stack: Vec<u32> = []
-    for ti in 0..nt {
-        if want_own[ti] { stack.push(ti.to_u32()) }
+    for i in 0..nv {
+        if reach[i] { stack.push(i.to_u32()) }
     }
     loop {
         let di = (stack.pop() ?? break).to_u64()
         for p in offsets[di].to_u64()..offsets[di + 1].to_u64() {
             let si = adj[p]
             let su = si.to_u64()
-            if !want_own[su] {
-                want_own[su] = true
+            if !reach[su] {
+                reach[su] = true
                 stack.push(si)
             }
         }
@@ -586,8 +596,134 @@ priv fn mode_retain_join_fills(g: blood.cfg.Cfg, domains: BodyDomains, ix: ModeI
     changed
 }
 
+@inline
+priv fn mode_root_node(root: blood.cfg.Root, nl: u64, nt: u64) -> Option<u64> {
+    match root {
+        .Local { local } => {
+            let li = blood.Ordinal.index(local)
+            if li < nl { .Some(li) } else { .None }
+        }
+        .Temp { temp } => {
+            let ti = blood.Ordinal.index(temp)
+            if ti < nt { .Some(nl + ti) } else { .None }
+        }
+        .Arena => .None
+    }
+}
+
+/// Whether `dst` produced by op `oi` directly feeds its block's `Return` or `Raise` terminator.
+priv fn mode_read_feeds_exit(g: blood.cfg.Cfg, rpo: RpoCfg, oi: u64, dst: blood.cfg.TempId) -> bool {
+    if oi >= rpo.op_block.len() { return false }
+    let bi = blood.Ordinal.index(rpo.op_block[oi])
+    if bi >= g.blocks.rows.len() { return false }
+    match g.blocks.rows[bi].term {
+        .Return(value) => value == dst
+        .Raise { value, .. } => value == dst
+        _ => false
+    }
+}
+
+/// Closes `state.retained_roots` forward from `state.retained` through whole `Op.Fill`,
+/// non-`Use.Copy` `Op.Bind` from temps, non-`Use.Copy` `Op.Read` (`Move`/`Value`), and
+/// `edge_args` -> `block.params`. Called only on a retention reset so `retained_roots` stays
+/// constant across each fixpoint pass and costs nothing when no join arm is retained.
+priv fn mode_propagate_retained(g: blood.cfg.Cfg, rpo: RpoCfg, ix: ModeIndex, mut state: ModeFixState) {
+    let nl = g.locals.rows.len()
+    let nt = g.temps.rows.len()
+    let nv = nl + nt
+    if state.retained_roots.len() != nv {
+        state.retained_roots = Vec.filled(nv, false)
+    }
+    for ti in 0..nt {
+        if state.retained[ti] { state.retained_roots[nl + ti] = true }
+    }
+    let edges: Vec<(u32, u32)> = []
+    for op in g.ops.rows {
+        match op {
+            .Fill { dst, src } => {
+                let pi = blood.Ordinal.index(dst)
+                let si = blood.Ordinal.index(src)
+                if pi < g.places.rows.len() && si < nt && g.places.rows[pi].steps.len() == 0 {
+                    if mode_root_node(g.places.rows[pi].root, nl, nt) is .Some(dn) && nl + si != dn {
+                        edges.push(((nl + si).to_u32(), dn.to_u32()))
+                    }
+                }
+            }
+            .Bind { local, site } => {
+                let li = blood.Ordinal.index(local)
+                let ui = blood.Ordinal.index(site)
+                if li < nl && ui < g.uses.rows.len() && !(g.uses.rows[ui].how is .Copy) {
+                    let pi = blood.Ordinal.index(g.uses.rows[ui].place)
+                    if pi < g.places.rows.len() && g.places.rows[pi].root is .Temp { temp } {
+                        let ti = blood.Ordinal.index(temp)
+                        if ti < nt { edges.push(((nl + ti).to_u32(), li.to_u32())) }
+                    }
+                }
+            }
+            .Read { dst, site } => {
+                let di = blood.Ordinal.index(dst)
+                let ui = blood.Ordinal.index(site)
+                if di < nt && ui < g.uses.rows.len() && !ix.use_is_impl_copy[ui] {
+                    let u = g.uses.rows[ui]
+                    let pi = blood.Ordinal.index(u.place)
+                    if u.how is .Move | .Value && pi < g.places.rows.len() {
+                        if mode_root_node(g.places.rows[pi].root, nl, nt) is .Some(sn) && sn != nl + di {
+                            edges.push((sn.to_u32(), (nl + di).to_u32()))
+                        }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    if ix.has_edge_args {
+        for bi in 0..g.blocks.rows.len() {
+            if bi >= rpo.succs.len() || g.blocks.rows[bi].edge_args.len() == 0 { continue }
+            let targets = rpo.succs[bi]
+            for edge in g.blocks.rows[bi].edge_args {
+                let ei = edge.edge.to_u64()
+                if ei >= targets.len() { continue }
+                let tb = blood.Ordinal.index(targets[ei])
+                if tb >= g.blocks.rows.len() { continue }
+                let params = g.blocks.rows[tb].params
+                for i in 0..edge.args.len() {
+                    if i >= params.len() { continue }
+                    let si = blood.Ordinal.index(edge.args[i])
+                    let di = blood.Ordinal.index(params[i].temp)
+                    if si < nt && di < nt && si != di {
+                        edges.push(((nl + si).to_u32(), (nl + di).to_u32()))
+                    }
+                }
+            }
+        }
+    }
+    mode_csr_reach(edges, mut state.retained_roots)
+}
+
+/// Whether `u` is a projected read of a retained-join root that does not directly feed an exit.
+/// `flow_step_read` keeps the borrowed arm's in-place `Use` loan on retained `Use.Value` copies,
+/// so `check_in_place_authority` rejects projected `Release.Take`s; leaving non-owning last uses
+/// as `Release.Read` keeps read-only field iteration and matching borrowed without weakening it.
+@inline
+priv fn mode_keep_retained_proj_read(
+    g: blood.cfg.Cfg,
+    rpo: RpoCfg,
+    u: blood.cfg.UseSite,
+    rd: u32,
+    retained_roots: Vec<bool>,
+) -> bool {
+    if retained_roots.len() == 0 { return false }
+    let p = g.place_view(u.place)
+    if p.steps.len() == 0 { return false }
+    let .Some(node) = mode_root_node(p.root, g.locals.rows.len(), g.temps.rows.len()) else {
+        return false
+    }
+    if node >= retained_roots.len() || !retained_roots[node] { return false }
+    !(rd != std.u32.MAX && mode_read_feeds_exit(g, rpo, blood.Ordinal.index(u.op), blood.Ordinal.of(rd.to_u64())))
+}
+
 /// Classifies each use site as `Take`, `Copy`, or `Read` under the current mode assignment.
-priv fn mode_classify_releases(g: blood.cfg.Cfg, ix: ModeIndex, want_own: Vec<bool>, mut state: ModeFixState) {
+priv fn mode_classify_releases(g: blood.cfg.Cfg, rpo: RpoCfg, ix: ModeIndex, want_own: Vec<bool>, mut state: ModeFixState) {
     for ui in 0..g.uses.rows.len() {
         let u = g.uses.rows[ui]
         state.releases[ui] = match u.how {
@@ -603,7 +739,10 @@ priv fn mode_classify_releases(g: blood.cfg.Cfg, ix: ModeIndex, want_own: Vec<bo
                     else if ix.use_const_elem[ui] || ix.use_cell_copy[ui] { blood.Release.Copy }
                     else {
                         let take_dst = rd != std.u32.MAX && want_own[rd.to_u64()]
-                        if take_dst || (ix.use_can_take_dead[ui] && mode_place_mode(g, u.place, state.local_mode, state.temp_mode) != ValMode.Lent) { blood.Release.Take }
+                        let can_take = ix.use_can_take_dead[ui]
+                            && mode_place_mode(g, u.place, state.local_mode, state.temp_mode) != ValMode.Lent
+                            && !mode_keep_retained_proj_read(g, rpo, u, rd, state.retained_roots)
+                        if take_dst || can_take { blood.Release.Take }
                         else { blood.Release.Read }
                     }
                 }
@@ -785,7 +924,7 @@ priv fn mode_solve_fixpoint(g: blood.cfg.Cfg, domains: BodyDomains, oracle: Call
     let resets: u64 = 0
     loop {
         let changed = false
-        mode_classify_releases(g, ix, scan.want_own, mut state)
+        mode_classify_releases(g, rpo, ix, scan.want_own, mut state)
         if mode_propagate_ops(
             g, domains, oracle, ix.use_cell_copy, entry_modes, mut scan, mut state,
         ) {
@@ -798,6 +937,7 @@ priv fn mode_solve_fixpoint(g: blood.cfg.Cfg, domains: BodyDomains, oracle: Call
             if state.phase is .Propagate {
                 state.phase = .Settle
             } else if ix.tf_dst.len() > 0 && mode_retain_join_fills(g, domains, ix, mut state) {
+                mode_propagate_retained(g, rpo, ix, mut state)
                 for i in 0..nl { state.local_mode[i] = entry_modes[i] }
                 for i in 0..nt { state.temp_mode[i] = .Static }
                 state.phase = .Propagate

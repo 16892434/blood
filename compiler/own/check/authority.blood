@@ -51,16 +51,6 @@ priv enum PlaceAccess {
     Take { ty: blood.TyId, has_steps: bool }
 }
 
-priv fn check_read_feeds_exit(g: blood.cfg.Cfg, mode: ModeResult, oi: u64, dst: blood.cfg.TempId) -> bool {
-    if oi >= mode.rpo.op_block.len() { return false }
-    let bi = blood.Ordinal.index(mode.rpo.op_block[oi])
-    if bi >= g.blocks.rows.len() { return false }
-    match g.blocks.rows[bi].term {
-        .Return(value) => value == dst
-        .Raise { value, .. } => value == dst
-        _ => false
-    }
-}
 /// Rejects taking an owning/linear value out of, or mutating in place, a local or temp whose own
 /// storage (or an enclosing `Storage` ancestor) currently holds an in-place borrow loan of an
 /// owning/linear value. A `.Take` skips its own slot for a whole-slot `Op.Read` of a `.Lent`
@@ -123,7 +113,7 @@ priv fn check_in_place_authority(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeRes
                     || (!borrowed_copy_local
                         && blood.Ordinal.index(site) < g.uses.rows.len()
                         && !(g.uses.rows[blood.Ordinal.index(site)].how is .Move))
-                    || check_read_feeds_exit(g, mode, oi, dst))
+                    || mode_read_feeds_exit(g, mode.rpo, oi, dst))
             target_closure_lent = !has_steps && ti < d.type_own.len() && own_closure_lent(d.type_own[ti])
             target_ref_linear = ti < d.type_own.len() && d.type_own[ti].holds_ref && d.type_own[ti].linear
         }

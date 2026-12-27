@@ -437,3 +437,54 @@ test "owned value: mut root entry loan stays scoped to root refills and direct t
     assert mixed("${pre}fn eat(move v: std.Vec<u64>) { () }\nfn ok(mut a: std.Vec<u64>, move b: std.Vec<u64>) { eat(move a); a = move b }", ".ok")? == "accepted"
     assert mixed("${pre}fn eat<T>(move v: T) { () }\nfn ok<T>(mut a: T, move b: T) { eat<T>(move a); a = move b }", ".ok")? == "accepted"
 }
+
+test "owned value: read-only field uses of a mixed owned/lent ?? join stay borrowed reads" {
+    let hdr = """
+namespace p
+fn use_s(s: str) -> u64 { let _ = s; 1u64 }
+pub struct Inner { pub height: u64 = 0, pub name: str = "" }
+pub struct Middle { pub inner: std.Option<Inner> = .None, pub names: std.Vec<str> = [] }
+pub struct Outer { pub mid: std.Option<Middle> = .None }
+pub struct BoxV { pub xs: std.Vec<str> }
+fn take_v(move v: std.Vec<str>) -> u64 { v.len() }
+fn take_s(move s: str) -> u64 { use_s(s) }
+"""
+    let ok_cases: Vec<(str, str)> = [
+        ("count", "pub fn f(value: std.Option<Middle>) -> u64 { let middle = value ?? Middle {}; let n: u64 = 0; for _ in middle.names { n += 1 }; n }"),
+        ("count_item", "pub fn f(value: std.Option<Middle>) -> u64 { let middle = value ?? Middle {}; let n: u64 = 0; for s in middle.names { n += use_s(s) }; n }"),
+        ("height", "pub fn f(value: std.Option<Middle>) -> u64 { let middle = value ?? Middle {}; let inner = middle.inner ?? Inner {}; inner.height }"),
+        ("inner_name_len", "pub fn f(value: std.Option<Middle>) -> u64 { let middle = value ?? Middle {}; let inner = middle.inner ?? Inner {}; use_s(inner.name) }"),
+        ("nested_3", "pub fn f(value: std.Option<Outer>) -> u64 { let o = value ?? Outer {}; let m = o.mid ?? Middle {}; let i = m.inner ?? Inner {}; i.height }"),
+        ("temp_for", "pub fn f(value: std.Option<Middle>) -> u64 { let n: u64 = 0; for _ in (value ?? Middle {}).names { n += 1 }; n }"),
+        ("alias_for", "pub fn f(value: std.Option<Middle>) -> u64 { let m = value ?? Middle {}; let m2 = m; let n: u64 = 0; for _ in m2.names { n += 1 }; n }"),
+        ("match_inner", "pub fn f(value: std.Option<Middle>) -> u64 { let m = value ?? Middle {}; match m.inner { .Some(i) => i.height, .None => 0 } }"),
+        ("clone_ret", "pub fn f(value: std.Option<Middle>) -> std.Vec<str> { let m = value ?? Middle {}; let m2 = m.clone(); let xs = m2.names; xs }"),
+        ("reassign_ret", "pub fn f(value: std.Option<Middle>, move fresh: Middle) -> std.Vec<str> { let m = value ?? Middle {}; m = move fresh; m.names }"),
+        ("mut_then_for", "pub fn f(value: std.Option<Middle>) -> u64 { let m = value ?? Middle {}; std.Vec.push<str>(mut m.names, \"x\".clone()); let n: u64 = 0; for _ in m.names { n += 1 }; n }"),
+        ("whole_vec_for", "pub fn f(value: std.Option<std.Vec<str>>) -> u64 { let xs = value ?? std.Vec.new<str>(); let n: u64 = 0; for _ in xs { n += 1 }; n }"),
+        ("destruct_for", "pub fn f(opt: std.Option<(Middle, u64)>, move d: (Middle, u64)) -> u64 { let (m, _) = match opt { .Some(p) => p, .None => move d }; let n: u64 = 0; for _ in m.names { n += 1 }; n }"),
+    ]
+    let bad = ""
+    for (name, body) in ok_cases {
+        let p = compile_probe_closed_home("${hdr}${body}\n", ".f")?
+        if p.verdict != "accepted" {
+            bad.push("${name}=${p.verdict}(want accepted); ")
+        } else {
+            let _ = gate_run_body(move p)?
+        }
+    }
+    let ref_cases: Vec<(str, str)> = [
+        ("ret_names", "pub fn f(value: std.Option<Middle>) -> std.Vec<str> { let m = value ?? Middle {}; m.names }"),
+        ("ret_names_let", "pub fn f(value: std.Option<Middle>) -> std.Vec<str> { let m = value ?? Middle {}; let xs = m.names; xs }"),
+        ("ret_inner_name", "pub fn f(value: std.Option<Middle>) -> str { let m = value ?? Middle {}; let i = m.inner ?? Inner {}; i.name }"),
+        ("take_names", "pub fn f(value: std.Option<Middle>) -> u64 { let m = value ?? Middle {}; take_v(m.names) }"),
+        ("take_move_names", "pub fn f(value: std.Option<Middle>) -> u64 { let m = value ?? Middle {}; take_v(move m.names) }"),
+        ("box_names", "pub fn f(value: std.Option<Middle>) -> u64 { let m = value ?? Middle {}; let b = BoxV { xs: m.names }; b.xs.len() }"),
+        ("for_move_item", "pub fn f(value: std.Option<Middle>) -> u64 { let m = value ?? Middle {}; let n: u64 = 0; for s in m.names { n += take_s(move s) }; n }"),
+    ]
+    for (name, body) in ref_cases {
+        let got = compile_probe_closed_home("${hdr}${body}\n", ".f")?.verdict
+        if got != "view_escapes" { bad.push("${name}=${got}(want view_escapes); ") }
+    }
+    assert bad == ""
+}
