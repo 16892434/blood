@@ -477,7 +477,7 @@ test "rewrite bytes-to-vec fails closed atomically with exact offsets and compos
         // 9. Baseline-failing def mentioning `Bytes` blocks; unrelated failing def does not.
         let ws12 = "${tmp.path}/ws12"
         write_synthetic_bytes_std(ws12)
-        b2b_put(ws12, "app/ok.blood", ok_src)
+        b2b_put(ws12, "app/ok.blood", "${ok_src}pub fn broken_sib() -> u64 { \"nope\" }\n")
         b2b_put(ws12, "app/broken_other.blood", "namespace app\npub fn broken() -> u64 { \"nope\" }\n")
         let r12_ok = run_bytes_to_vec_pass(mut disk, ws12, db, .Commit, ["app"], .Compact)
         assert r12_ok.code == 0 && std.sys.Fs.read_text("$ws12/app/ok.blood")?.contains("Vec<u8>")
@@ -578,20 +578,56 @@ test "rewrite bytes-to-vec fails closed atomically with exact offsets and compos
         assert r19.code == 1 && r19.text.contains("app/wrap.blood:")
         assert std.sys.Fs.read_text("$ws19/app/wrap.blood")? == wrap19
 
-        // 12. Forward-only cursors match `byte_to_line_col` (BOM, double-BOM, CRLF, UTF-8) and `unshift_span_offset`.
+        // 12. Outside-`--in` receiver calls to absent destinations or watched `Bytes` methods cannot
+        //     silently switch to a `Vec<u8>` trait fallback, while unrelated outside calls stay allowed.
+        let ws20 = "${tmp.path}/ws20"
+        write_synthetic_bytes_std(ws20)
+        b2b_put(ws20, "app/api/lib.blood", api15)
+        b2b_put(ws20, "app/other/use.blood", """
+            namespace app
+            pub trait AltLossy { fn into_str_lossy(move x: Self) -> str }
+            impl AltLossy for Vec<u8> { fn into_str_lossy(move x: Vec<u8>) -> str { let _ = x; "alt" } }
+            pub fn read() -> str { app.mk().into_str_lossy() }
+            """)
+        let r20 = run_bytes_to_vec_pass(mut disk, ws20, db, .Commit, ["app/api"], .Compact)
+        assert r20.code == 1 && r20.text.contains("app/other/use.blood:4:")
+        assert std.sys.Fs.read_text("$ws20/app/api/lib.blood")? == api15
+        b2b_put(ws20, "app/other/use.blood", """
+            namespace app
+            pub trait AltGrow { fn grow(mut x: Self, n: u64) }
+            impl AltGrow for Vec<u8> { fn grow(mut x: Vec<u8>, n: u64) { let _ = n } }
+            pub fn bump() { let b = app.mk(); b.grow(4) }
+            """)
+        let r20_grow = run_bytes_to_vec_pass(mut disk, ws20, db, .Commit, ["app/api"], .Compact)
+        assert r20_grow.code == 1 && r20_grow.text.contains("app/other/use.blood:4:")
+        assert std.sys.Fs.read_text("$ws20/app/api/lib.blood")? == api15
+        b2b_put(ws20, "app/other/use.blood", "namespace app\npub fn keep() -> str { std.bytes.Bytes.new().into_str_lossy() }\n")
+        let r20_ok = run_bytes_to_vec_pass(mut disk, ws20, db, .Commit, ["app/api"], .Compact)
+        assert r20_ok.code == 0 && std.sys.Fs.read_text("$ws20/app/api/lib.blood")?.contains("Vec<u8>")
+
+        // 13. Already-failing callers outside `--in` cannot hide a new boundary mismatch (whether
+        //     the baseline error comes after or before the call); body-only edits stay allowed.
+        let ws21 = "${tmp.path}/ws21"
+        write_synthetic_bytes_std(ws21)
+        b2b_put(ws21, "app/api/lib.blood", api15)
+        b2b_put(ws21, "app/other/use.blood", "namespace app\npub fn g() -> u64 { let b: std.bytes.Bytes = app.mk(); let _ = b; \"bad\" }\n")
+        let r21_after = run_bytes_to_vec_pass(mut disk, ws21, db, .Commit, ["app/api"], .Compact)
+        assert r21_after.code == 1 && r21_after.text.contains("app/other/use.blood:2:")
+        assert std.sys.Fs.read_text("$ws21/app/api/lib.blood")? == api15
+        b2b_put(ws21, "app/other/use.blood", "namespace app\npub fn g() -> u64 { let x: u64 = \"bad\"; let b: std.bytes.Bytes = app.mk(); let _ = (x, b); 0 }\n")
+        let r21_before = run_bytes_to_vec_pass(mut disk, ws21, db, .Commit, ["app/api"], .Compact)
+        assert r21_before.code == 1 && r21_before.text.contains("app/other/use.blood:2:")
+        assert std.sys.Fs.read_text("$ws21/app/api/lib.blood")? == api15
+        b2b_put(ws21, "app/api/lib.blood", "namespace app\npub fn body_only() -> u64 { let b = std.bytes.Bytes.new(); b.len() }\n")
+        b2b_put(ws21, "app/other/use.blood", "namespace app\npub fn g() -> u64 { let _ = app.body_only(); \"bad\" }\n")
+        let r21_body = run_bytes_to_vec_pass(mut disk, ws21, db, .Commit, ["app/api"], .Compact)
+        assert r21_body.code == 0 && std.sys.Fs.read_text("$ws21/app/api/lib.blood")?.contains("Vec.new<u8>()")
+
+        // 14. Forward-only line cursor matches `byte_to_line_col` (BOM, double-BOM, CRLF, UTF-8).
         let sample = "\u{FEFF}\u{FEFF}a\r\n\u{00E9}x\n\u{1F600}z"
         let lc_cur = RewriteLineCursor {}
         for off in 0..(sample.len() + 2) {
             assert line_cursor_advance(mut lc_cur, sample, off) == blood.drive_core.byte_to_line_col(sample, off)
-        }
-        let eds = [
-            blood.rewrite.SpanEdit { lo: 1, hi: 4, after: "X" },
-            blood.rewrite.SpanEdit { lo: 6, hi: 6, after: "YYY" },
-            blood.rewrite.SpanEdit { lo: 8, hi: 10, after: "" },
-        ]
-        let ed_cur = EditUnshiftCursor {}
-        for off in 0..14 {
-            assert unshift_cursor_map(mut ed_cur, eds, off) == blood.rewrite.unshift_span_offset(eds, off)
         }
     }
 }

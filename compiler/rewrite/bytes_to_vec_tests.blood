@@ -11,12 +11,11 @@ priv fn bytes_to_vec_test_names(extra: Vec<str> = [], omit: str = "") -> blood.N
         "std.bytes.Bytes.from_vec_spare",
     ]
     let added = Set.new<str>()
-    for (full, action, target) in BYTES_TO_VEC_SYMBOLS {
+    for (full, _, target) in BYTES_TO_VEC_SYMBOLS {
         syms.push(full.clone())
-        let dest = symbol_dest_name(action, target)
         // Omit `std.Vec.into_str_lossy` by default to match `std` before that mirror lands.
-        if dest != "" && dest != "into_str_lossy" {
-            let vname = "std.Vec.$dest"
+        if target != "" && target != "into_str_lossy" {
+            let vname = "std.Vec.$target"
             if vname != omit && added.insert(vname.clone()) { syms.push(vname) }
         }
     }
@@ -125,33 +124,52 @@ test "Pass.BytesToVec contract, symbol table, and unshift_span_offset" {
     assert BytesToVec.dot_target("std.bytes.Bytes.push_u8") is .Other
     assert BytesToVec.dot_target("std.bytes.Writer.set") is .Other
     assert BytesToVec.dot_target("std.bytes.Bytes.push_byte") is .Other
-    // `WATCHED_DOTS` stays in 1-to-1 lockstep with `BYTES_TO_VEC_SYMBOLS` rows where `leaf != target`.
-    let changed_leaves = Set.new<str>()
+    assert BytesToVec.dot_target("std.bytes.set_byte") is .Other
+    // Every `Bytes`/`Writer` method row carries a dot rule iff `leaf != target`, and rows sharing
+    // a leaf (such as `resize` and `into_vec`) agree on form, target, and destination spelling.
+    let by_leaf = Map.new<str, (DotForm, BytesToVec.DotTarget, str)>()
     for (full, action, target) in BYTES_TO_VEC_SYMBOLS {
-        if !full.starts_with("std.bytes.Bytes.") && !full.starts_with("std.bytes.Writer.") { continue }
+        if !full.starts_with("std.bytes.Bytes.") && !full.starts_with("std.bytes.Writer.") {
+            assert symbol_dot_rule(action) is .None
+            continue
+        }
         let (_, leaf) = split_qualified(full)
-        if leaf != target {
-            let _ = changed_leaves.insert(leaf.clone())
-            let .Some((_, _, dest)) = watched_dot_entry(leaf) else { assert false; continue }
-            assert dest == symbol_dest_name(action, target)
-        } else {
-            assert watched_dot_entry(leaf) is .None
+        match symbol_dot_rule(action) {
+            .Some((form, dt)) => {
+                assert leaf != target
+                let row = (form, dt, target.clone())
+                match by_leaf.get_cloned(leaf) {
+                    .Some(prev) => assert prev == row
+                    .None => { by_leaf.insert(leaf, row) }
+                }
+            }
+            .None => assert leaf == target
         }
     }
-    assert changed_leaves.len() == WATCHED_DOTS.len()
+    assert by_leaf.len() == 10
 
-    // "0123456789" with [2, 5) -> "X" (shrink by 2) and [7, 7) -> "YY" (insert 2) => "01X56YY789"
+    // "0123456789ab" with [2, 5) -> "X", [7, 7) -> "YY", [8, 10) -> "" => "01X56YY7ab"
     let edits = [
         SpanEdit { lo: 2, hi: 5, after: "X" },
         SpanEdit { lo: 7, hi: 7, after: "YY" },
+        SpanEdit { lo: 8, hi: 10, after: "" },
     ]
-    assert unshift_span_offset(edits, 1) == 1
-    assert unshift_span_offset(edits, 2) == 2
-    assert unshift_span_offset(edits, 3) == 5
-    assert unshift_span_offset(edits, 5) == 7
-    assert unshift_span_offset(edits, 6) == 7
-    assert unshift_span_offset(edits, 7) == 7
-    assert unshift_span_offset(edits, 9) == 9
+    let expected: [(u64, u64); 11] = [
+        (0, 0), (1, 1), (2, 2), (3, 5), (4, 6), (5, 7), (6, 7), (7, 7), (8, 10), (9, 11), (10, 12),
+    ]
+    let cur = SpanUnshiftCursor.new()
+    for (new_off, orig_off) in expected {
+        assert cur.unshift(edits, new_off) == orig_off
+        assert unshift_span_offset(edits, new_off) == orig_off
+    }
+    // Repeat at a deletion boundary and rewind backward across consumed edits.
+    assert cur.unshift(edits, 8) == 10
+    assert cur.unshift(edits, 8) == 10
+    assert cur.unshift(edits, 2) == 2
+    assert cur.unshift(edits, 6) == 7
+    assert cur.unshift(edits, 5) == 7
+    assert cur.unshift(edits, 9) == 11
+    assert unshift_span_offset(edits, std.u64.MAX) == std.u64.MAX
 }
 
 test "BytesToVec rewrites qualified calls, nested edits, identities, leading-dot, and shadows" {
@@ -470,10 +488,9 @@ test "BYTES_TO_VEC_SYMBOLS destinations match real std/ declarations" {
                 if full.starts_with("std.Vec.") { let _ = vec_pub.insert(full[8..full.len()].clone()) }
             }
         }
-        for (full, action, target) in BYTES_TO_VEC_SYMBOLS {
-            let dest = symbol_dest_name(action, target)
-            if dest == "" || dest == "into_str_lossy" { continue }
-            if !vec_pub.contains(dest) { assert "missing std.Vec.$dest for $full" == "" }
+        for (full, _, target) in BYTES_TO_VEC_SYMBOLS {
+            if target == "" || target == "into_str_lossy" { continue }
+            if !vec_pub.contains(target) { assert "missing std.Vec.$target for $full" == "" }
         }
     }
 }

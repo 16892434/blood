@@ -1119,14 +1119,12 @@ priv fn prepare_rewrite_read(
     }
 }
 
-/// Mount `env.lib`, capture `program`, reconcile local digests against `rp`, apply `overrides`, and
-/// stage in memory with `meta` (default `StageMeta.Projection {}`) for `NameProjector` callers.
+/// Mount `env.lib`, capture `program`, verify local digests against `rp`, apply `overrides`, and
+/// stage in memory with `StageMeta.Projection {}` for `NameProjector` callers.
 priv fn stage_rewrite_projection(
     mut disk: blood.drive_core.Disk, root: str, env: RewriteCheckEnv,
     move program: blood.drive_core.PkgProgram, overrides: [Qv2Override],
     fmt: blood.diag.RenderFormat, mut rp: RewritePlan,
-    digest_mode: DigestMode = .Verify,
-    meta: blood.ingest.StageMeta = .Projection {},
 ) -> Result<(blood.drive_core.PkgProgram, QueryCapture, blood.ingest.Candidate), blood.diag.Rendered>
     needs { std.os.Libc }
 {
@@ -1140,11 +1138,11 @@ priv fn stage_rewrite_projection(
         let msg = qv2_import_text(.Rejected(capture.faults.clone()), capture.delta, .Compact).trim()
         return .Err(rewrite_error("resolve_failed", msg, fmt, 1, [], .Multi))
     }
-    if reconcile_rewrite_digests(stage_prog, prepare_observed_digests(capture), digest_mode, fmt, mut rp) is .Err(err) {
+    if reconcile_rewrite_digests(stage_prog, prepare_observed_digests(capture), .Verify, fmt, mut rp) is .Err(err) {
         return .Err(err)
     }
     prepare_apply_overrides(mut capture, overrides)
-    let cand = try { env.lib.stage(capture.delta, .WhenClean, ingest_workers(), meta)? } catch {
+    let cand = try { env.lib.stage(capture.delta, .WhenClean, ingest_workers(), .Projection {})? } catch {
         blood.drive_core.Corrupt { what, .. } => return .Err(rewrite_error("resolve_failed", "staging failed: $what", fmt, 1))
         blood.Unsupported => return .Err(rewrite_error("resolve_failed", "staging hit an unsupported construct", fmt, 1))
     }

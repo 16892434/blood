@@ -84,40 +84,50 @@ pub struct BytesToVec.FilePlan {
 }
 
 @derive(Copy, Eq)
+priv enum DotForm { Receiver, Leading }
+
+@derive(Copy, Eq)
 priv enum SymbolAction {
     BytesType
     WriterType
     /// `new` / `with_capacity`: always spell `<u8>` when called; refused as a bare fn value.
     GenericCtor
-    /// Generic `std.Vec` companion (`Vec.<target>` when called; refused as a bare fn value).
+    /// Same-name generic `std.Vec` companion (`Vec.<target>` on call; refused as bare fn value).
     GenericMethod
-    /// Concrete `std.Vec` companion (same name or renamed `*_u8`).
+    /// Renamed generic `std.Vec` companion; also watches open dot calls; refused as bare fn value.
+    GenericRenamed { form: DotForm, dot: BytesToVec.DotTarget }
+    /// Same-name concrete `std.Vec` companion.
     ConcreteMethod
+    /// Renamed concrete `std.Vec` companion; also watches open dot calls.
+    ConcreteRenamed { form: DotForm, dot: BytesToVec.DotTarget }
     /// `Writer.put_u{16,32,64}_{le,be}`: same name when called; refused as a bare fn value.
     WriterPut
     /// `Bytes.from_vec`, `Bytes.into_vec`, `Writer.into_vec`: identity; refused as bare fn value.
-    Identity
-    /// `Bytes.set`, `Writer.put_u8`, `std.bytes.set_byte`: `b[i] = v`; refused as bare fn value.
+    Identity { form: DotForm, dot: BytesToVec.DotTarget }
+    /// `Bytes.set`, `Writer.put_u8`: watched receiver dot, `b[i] = v`; refused as bare fn value.
     SetByte
-    /// `Writer.put_bytes`: `copy_from_slice(at, xs, 0, xs.len())`; refused as bare fn value.
+    /// `std.bytes.set_byte`: free function, `b[i] = v`; refused as bare fn value.
+    FreeSetByte
+    /// `Writer.put_bytes`: `<target>(at, xs, 0, xs.len())`; refused as bare fn value.
     PutBytes
 }
 
 /// Single source of truth for `std.bytes.Bytes` (type + 63 `pub fn`s), `std.bytes.Writer`
 /// (type + 24 `pub fn`s), and `std.bytes.set_byte` (1 `pub fn`). Total: 90 symbols.
+/// The third entry is the `std.Vec.<target>` destination (or `""` when none is called).
 priv const BYTES_TO_VEC_SYMBOLS: [(str, SymbolAction, str); 90] = [
     ("std.bytes.Bytes", .BytesType, ""),
     ("std.bytes.Writer", .WriterType, ""),
-    ("std.bytes.set_byte", .SetByte, ""),
+    ("std.bytes.set_byte", .FreeSetByte, ""),
     // std.bytes.Bytes (63 pub fns)
     ("std.bytes.Bytes.new", .GenericCtor, "new"),
     ("std.bytes.Bytes.with_capacity", .GenericCtor, "with_capacity"),
-    ("std.bytes.Bytes.zeroed", .ConcreteMethod, "zeroed_u8"),
-    ("std.bytes.Bytes.grow", .ConcreteMethod, "grow_u8"),
-    ("std.bytes.Bytes.resize", .ConcreteMethod, "resize_u8"),
-    ("std.bytes.Bytes.write_spare", .ConcreteMethod, "write_spare_u8"),
-    ("std.bytes.Bytes.into_vec", .Identity, ""),
-    ("std.bytes.Bytes.from_vec", .Identity, ""),
+    ("std.bytes.Bytes.zeroed", .ConcreteRenamed { form: .Leading, dot: .Zeroed }, "zeroed_u8"),
+    ("std.bytes.Bytes.grow", .ConcreteRenamed { form: .Receiver, dot: .Grow }, "grow_u8"),
+    ("std.bytes.Bytes.resize", .ConcreteRenamed { form: .Receiver, dot: .Resize }, "resize_u8"),
+    ("std.bytes.Bytes.write_spare", .ConcreteRenamed { form: .Receiver, dot: .WriteSpare }, "write_spare_u8"),
+    ("std.bytes.Bytes.into_vec", .Identity { form: .Receiver, dot: .IntoVec }, ""),
+    ("std.bytes.Bytes.from_vec", .Identity { form: .Leading, dot: .FromVec }, ""),
     ("std.bytes.Bytes.set", .SetByte, ""),
     ("std.bytes.Bytes.len", .GenericMethod, "len"),
     ("std.bytes.Bytes.is_empty", .GenericMethod, "is_empty"),
@@ -176,11 +186,11 @@ priv const BYTES_TO_VEC_SYMBOLS: [(str, SymbolAction, str); 90] = [
     // std.bytes.Writer (24 pub fns)
     ("std.bytes.Writer.new", .GenericCtor, "new"),
     ("std.bytes.Writer.with_capacity", .GenericCtor, "with_capacity"),
-    ("std.bytes.Writer.into_vec", .Identity, ""),
-    ("std.bytes.Writer.push_u8", .GenericMethod, "push"),
+    ("std.bytes.Writer.into_vec", .Identity { form: .Receiver, dot: .IntoVec }, ""),
+    ("std.bytes.Writer.push_u8", .GenericRenamed { form: .Receiver, dot: .PushU8 }, "push"),
     ("std.bytes.Writer.put_u8", .SetByte, ""),
-    ("std.bytes.Writer.put_bytes", .PutBytes, ""),
-    ("std.bytes.Writer.resize", .ConcreteMethod, "resize_u8"),
+    ("std.bytes.Writer.put_bytes", .PutBytes, "copy_from_slice"),
+    ("std.bytes.Writer.resize", .ConcreteRenamed { form: .Receiver, dot: .Resize }, "resize_u8"),
     ("std.bytes.Writer.len", .GenericMethod, "len"),
     ("std.bytes.Writer.is_empty", .GenericMethod, "is_empty"),
     ("std.bytes.Writer.view_of", .GenericMethod, "view_of"),
@@ -207,24 +217,6 @@ priv const CLI_DERIVE_NAMES: [str; 6] = [
 
 priv const CLI_VALUE_NAMES: [str; 2] = ["cli.Value", "std.cli.Value"]
 
-@derive(Copy, Eq)
-priv enum DotForm { Receiver, Leading }
-
-/// Single table for every `BYTES_TO_VEC_SYMBOLS` method whose name changes or lowers structurally
-/// (`leaf != target`); drives `may_match`, `is_watched_member`, `dot_target`, and `plan_open_dots`.
-priv const WATCHED_DOTS: [(str, DotForm, BytesToVec.DotTarget, str); 10] = [
-    ("set", .Receiver, .SetByte, ""),
-    ("grow", .Receiver, .Grow, "grow_u8"),
-    ("resize", .Receiver, .Resize, "resize_u8"),
-    ("write_spare", .Receiver, .WriteSpare, "write_spare_u8"),
-    ("into_vec", .Receiver, .IntoVec, ""),
-    ("push_u8", .Receiver, .PushU8, "push"),
-    ("put_u8", .Receiver, .SetByte, ""),
-    ("put_bytes", .Receiver, .PutBytes, "copy_from_slice"),
-    ("zeroed", .Leading, .Zeroed, "zeroed_u8"),
-    ("from_vec", .Leading, .FromVec, ""),
-]
-
 priv const STRINGIFIED_NEEDLES: [str; 6] = [
     "std.bytes.Bytes", "std.bytes.Writer", "std.bytes.set_byte",
     "bytes.Bytes", "bytes.Writer", "bytes.set_byte",
@@ -232,13 +224,31 @@ priv const STRINGIFIED_NEEDLES: [str; 6] = [
 
 priv const STATIC_NEEDLES: [str; 4] = ["Bytes", "Writer", "set_byte", "StringPool"]
 
-priv fn symbol_dest_name(action: SymbolAction, target: str) -> str {
-    if action is .PutBytes { "copy_from_slice" } else { target.clone() }
+/// Open dot-call form and target for `BYTES_TO_VEC_SYMBOLS` rows that rename or lower structurally.
+priv fn symbol_dot_rule(action: SymbolAction) -> Option<(DotForm, BytesToVec.DotTarget)> {
+    match action {
+        .GenericRenamed { form, dot } | .ConcreteRenamed { form, dot } | .Identity { form, dot } =>
+            .Some((form, dot))
+        .SetByte => .Some((.Receiver, .SetByte))
+        .PutBytes => .Some((.Receiver, .PutBytes))
+        .BytesType | .WriterType | .GenericCtor | .GenericMethod | .ConcreteMethod
+        | .WriterPut | .FreeSetByte => .None
+    }
+}
+
+priv fn symbol_leaf_start(full: str) -> u64 {
+    match (try std.text.rfind(full, ".")) {
+        .Ok(dot) => dot + 1
+        .Err => 0
+    }
 }
 
 priv fn watched_dot_entry(member: str) -> Option<(DotForm, BytesToVec.DotTarget, str)> {
-    for (m, form, dt, dest) in WATCHED_DOTS {
-        if m == member { return .Some((form, dt, dest.clone())) }
+    for (full, action, target) in BYTES_TO_VEC_SYMBOLS {
+        let .Some((form, dt)) = symbol_dot_rule(action) else { continue }
+        if full[symbol_leaf_start(full)..full.len()] == member {
+            return .Some((form, dt, target.clone()))
+        }
     }
     .None
 }
@@ -263,9 +273,8 @@ pub fn BytesToVec.new(
             if action is .WriterType { writer_type = .Some(h) }
             by_hash.insert(h, i)
         }
-        let dest = symbol_dest_name(action, target)
-        if dest != "" && checked_dests.insert(dest.clone()) && lookup("std.Vec.$dest") is .None {
-            let _ = missing_dests.insert(dest.clone())
+        if target != "" && checked_dests.insert(target.clone()) && lookup("std.Vec.$target") is .None {
+            let _ = missing_dests.insert(target.clone())
         }
     }
     let string_pool_type = lookup("std.ffi.StringPool")
@@ -290,8 +299,9 @@ pub fn BytesToVec.may_match(text: str) -> bool {
     for needle in STATIC_NEEDLES {
         if text.contains(needle) { return true }
     }
-    for (member, _, _, _) in WATCHED_DOTS {
-        if text.contains(member) { return true }
+    for (full, action, _) in BYTES_TO_VEC_SYMBOLS {
+        if symbol_dot_rule(action) is .None { continue }
+        if text.contains(full[symbol_leaf_start(full)..full.len()]) { return true }
     }
     false
 }
@@ -321,18 +331,15 @@ pub fn BytesToVec.is_watched_member(member: str) -> bool {
 
 /// Classify a resolved full callee name into a `BytesToVec.DotTarget`.
 pub fn BytesToVec.dot_target(full_name: str) -> BytesToVec.DotTarget {
-    if !full_name.starts_with("std.bytes.Bytes.") && !full_name.starts_with("std.bytes.Writer.") {
-        return .Other
+    for (full, action, _) in BYTES_TO_VEC_SYMBOLS {
+        if full == full_name {
+            return match symbol_dot_rule(action) {
+                .Some((_, dt)) => dt
+                .None => .Other
+            }
+        }
     }
-    let known = for (full, _, _) in BYTES_TO_VEC_SYMBOLS {
-        if full == full_name { break true }
-    } else { false }
-    if !known { return .Other }
-    let (_, leaf) = split_qualified(full_name)
-    match watched_dot_entry(leaf) {
-        .Some((_, dt, _)) => dt
-        .None => .Other
-    }
+    .Other
 }
 
 priv fn is_owned_declaration_name(full: str) -> bool {
@@ -893,12 +900,13 @@ priv fn plan_ref_site(
         return
     }
 
-    let dest = symbol_dest_name(action, target)
-    if dest != "" && planner.missing_dests.contains(dest) {
-        st.block(ps.lo, full, "cannot rewrite `$full`: destination `std.Vec.$dest` is absent from `std`")
+    if target != "" && planner.missing_dests.contains(target) {
+        st.block(ps.lo, full, "cannot rewrite `$full`: destination `std.Vec.$target` is absent from `std`")
         return
     }
-    if ctx.vec_expr_spell == "std.Vec" && ctx.std_local_shadowed && !(action is .Identity | .SetByte) {
+    if ctx.vec_expr_spell == "std.Vec" && ctx.std_local_shadowed
+        && !(action is .Identity | .SetByte | .FreeSetByte)
+    {
         st.block(ps.lo, full, "both `Vec` and `std` are shadowed here; rewrite manually")
         return
     }
@@ -911,11 +919,11 @@ priv fn plan_ref_site(
         // Bare function value: Blood rejects stored generic function values (`Vec.new<u8>`),
         // and `set`/`from_vec`/`into_vec`/`Writer.put_*` have no single-symbol replacement.
         match action {
-            .ConcreteMethod =>
+            .ConcreteMethod | .ConcreteRenamed =>
                 st.edits.push(SpanEdit { lo: ps.lo, hi: ps.hi, after: "${ctx.vec_expr_spell}.$target" })
-            .GenericCtor | .GenericMethod =>
+            .GenericCtor | .GenericMethod | .GenericRenamed =>
                 st.block(ps.lo, full, "`$full` used as a bare function value maps to generic `Vec.$target`; wrap it in a closure")
-            .SetByte | .Identity | .PutBytes | .WriterPut =>
+            .SetByte | .FreeSetByte | .Identity | .PutBytes | .WriterPut =>
                 st.block(ps.lo, full, "`$full` used as a bare function value cannot be rewritten automatically")
             .BytesType | .WriterType => ()
         }
@@ -929,14 +937,14 @@ priv fn plan_ref_site(
             }
             st.edits.push(SpanEdit { lo: ps.lo, hi: ps.hi, after: "${ctx.vec_expr_spell}.$target<u8>" })
         }
-        .GenericMethod | .ConcreteMethod | .WriterPut => {
+        .GenericMethod | .GenericRenamed | .ConcreteMethod | .ConcreteRenamed | .WriterPut => {
             st.edits.push(SpanEdit { lo: ps.lo, hi: ps.hi, after: "${ctx.vec_expr_spell}.$target" })
         }
         .Identity => {
             let .Some((sidx, args)) = require_call_args(tree, idx, pres, ceid, ps.lo, full, mut st) else { return }
             queue_call_identity(text, tree, sidx, ps.hi, args.view_of(), ps.lo, full, mut st)
         }
-        .SetByte => {
+        .SetByte | .FreeSetByte => {
             let .Some((sidx, args)) = require_call_args(tree, idx, pres, ceid, ps.lo, full, mut st) else { return }
             if args.len() != 3 || !(args[0].binder is .Mut)
                 || !(args[1].binder is .View) || !(args[2].binder is .View)
@@ -970,7 +978,7 @@ priv fn plan_ref_site(
                 return
             }
             emit_put_bytes(
-                text, tree, ps.lo, ps.hi, "${ctx.vec_expr_spell}.copy_from_slice",
+                text, tree, ps.lo, ps.hi, "${ctx.vec_expr_spell}.$target",
                 args[0].value, args[2].value, chi, full, mut st,
             )
         }
@@ -990,7 +998,7 @@ priv fn plan_open_dots(
 ) {
     for op in pres.draft.open {
         let .DotCall { expr: eid, member } = op else { continue }
-        let .Some((dot_form, _, dot_dest)) = watched_dot_entry(member) else { continue }
+        let .Some((dot_form, expected_dt, dot_dest)) = watched_dot_entry(member) else { continue }
         let sym = ".$member"
         let ei = eid.to_u64()
         if ei >= pres.expr_offsets.len() || ei >= pres.expr_ends.len() {
@@ -1018,6 +1026,10 @@ priv fn plan_open_dots(
                     st.block(sp.from, sym, "unresolved or ambiguous receiver type for `$sym`")
                     continue
                 }
+                if target != expected_dt {
+                    st.block(sp.from, sym, "unexpected target for receiver call `$sym`")
+                    continue
+                }
                 if dot_dest != "" && planner.missing_dests.contains(dot_dest) {
                     st.block(sp.from, sym, "cannot rewrite `$sym`: destination `std.Vec.$dot_dest` is absent from `std`")
                     continue
@@ -1032,10 +1044,8 @@ priv fn plan_open_dots(
                     continue
                 }
                 match target {
-                    .Grow => st.edits.push(SpanEdit { lo: mlo, hi: mhi, after: "grow_u8" })
-                    .Resize => st.edits.push(SpanEdit { lo: mlo, hi: mhi, after: "resize_u8" })
-                    .WriteSpare => st.edits.push(SpanEdit { lo: mlo, hi: mhi, after: "write_spare_u8" })
-                    .PushU8 => st.edits.push(SpanEdit { lo: mlo, hi: mhi, after: "push" })
+                    .Grow | .Resize | .WriteSpare | .PushU8 =>
+                        st.edits.push(SpanEdit { lo: mlo, hi: mhi, after: dot_dest.clone() })
                     .IntoVec => {
                         if args.len() != 0 {
                             st.block(sp.from, sym, "unexpected arguments to `$sym`")
@@ -1075,7 +1085,7 @@ priv fn plan_open_dots(
                             st.block(sp.from, sym, "labeled argument, comment, or unexpected syntax in `$sym` call")
                             continue
                         }
-                        emit_put_bytes(text, tree, mlo, mhi, "copy_from_slice", recv, args[1].value, chi, sym, mut st)
+                        emit_put_bytes(text, tree, mlo, mhi, dot_dest, recv, args[1].value, chi, sym, mut st)
                     }
                     .FromVec | .Zeroed | .Other | .Ambiguous =>
                         st.block(sp.from, sym, "unexpected target for receiver call `$sym`")
@@ -1095,6 +1105,10 @@ priv fn plan_open_dots(
                     st.block(sp.from, sym, "unresolved or ambiguous expected owner type for leading-dot `$sym`")
                     continue
                 }
+                if target != expected_dt {
+                    st.block(sp.from, sym, "unexpected target for leading-dot call `$sym`")
+                    continue
+                }
                 if dot_dest != "" && planner.missing_dests.contains(dot_dest) {
                     st.block(sp.from, sym, "cannot rewrite `$sym`: destination `std.Vec.$dot_dest` is absent from `std`")
                     continue
@@ -1111,7 +1125,7 @@ priv fn plan_open_dots(
                             st.block(clo, sym, "comment inside `$sym`; rewrite manually")
                             continue
                         }
-                        st.edits.push(SpanEdit { lo: clo, hi: chi, after: ".zeroed_u8" })
+                        st.edits.push(SpanEdit { lo: clo, hi: chi, after: ".$dot_dest" })
                     }
                     .FromVec => queue_call_identity(text, tree, sidx, ce.span.hi.to_u64(), args.view_of(), sp.from, sym, mut st)
                     _ => st.block(sp.from, sym, "unexpected target for leading-dot call `$sym`")

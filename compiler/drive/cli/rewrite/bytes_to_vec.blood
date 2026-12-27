@@ -9,7 +9,35 @@
 namespace blood.drive
 
 @derive(Copy, Eq)
-priv enum BytesToVecDefScope { Selected, OutsideCli }
+priv enum BytesToVecDefScope { Selected, Outside }
+
+/// One local definition outside `--in` whose baseline `TypedCore` digest is pinned so candidate
+/// verification rejects silent flips (`cli.Value` for `Bytes`, absent `std.Vec.*` destinations,
+/// or watched `Bytes`/`Writer` dot calls switching to a trait fallback on `Vec<u8>`).
+priv struct OutsideGuard {
+    priv path: str
+    priv offset: u64
+    priv name: blood_core.DefName
+    priv digest: Option<blood_core.ContentDigest>
+    priv symbol: str
+    priv message: str
+}
+
+@derive(Eq)
+priv struct ContractDigests {
+    priv sig: Option<blood_core.ContentDigest>
+    priv fields: Option<blood_core.ContentDigest>
+    priv effects: Option<blood_core.ContentDigest>
+}
+
+/// Baseline failure snapshot (populated only when `baseline_bad` is non-empty) so candidate
+/// verification rejects new diagnostics in already-failing definitions and already-failing callers
+/// of any selected definition whose `.Contract` changed (where an earlier error can hide a break).
+priv struct BaselineFailureGuard {
+    priv faults: Map<blood_core.DefName, Vec<(bool, Vec<u8>)>> = Map.new()
+    priv selected_contracts: Map<blood_core.DefName, ContractDigests> = Map.new()
+    priv selected_impl_traits: Map<blood_core.DefName, blood_core.DefName> = Map.new()
+}
 
 priv struct BytesToVecCheckFacts {
     priv by_file: Map<str, blood.rewrite.BytesToVec.FileFacts> = Map.new()
@@ -17,10 +45,9 @@ priv struct BytesToVecCheckFacts {
     /// Local `cli.Value`-reachable definitions (in or outside `--in`) that did not finish baseline
     /// checking; blocked when any `bytes-to-vec` edit is planned so inferred `Bytes` cannot flip.
     priv unchecked_cli_sites: Vec<(str, u64)> = []
-    /// Local definitions outside `--in` selecting `impl cli.Value for std.bytes.Bytes`, paired with
-    /// their baseline `TypedCore` digest so verification catches silent flips to `Vec<u8>`.
-    priv outside_cli_defs: Vec<(str, u64, blood_core.DefName, blood_core.ContentDigest)> = []
+    priv outside_guards: Vec<OutsideGuard> = []
     priv baseline_bad: Set<blood_core.DefName> = Set.new()
+    priv failure_guard: BaselineFailureGuard = BaselineFailureGuard {}
     priv has_group_issue: bool = false
     priv vec_impl_traits: Set<blood_core.DefName> = Set.new()
     priv cli_derived_types: Set<blood_core.DefName> = Set.new()
@@ -302,6 +329,46 @@ priv fn compute_reverse_reachable(
     seen
 }
 
+priv fn collect_reachable_dot_leaves(
+    mut cs: blood.query.QuerySession,
+    reachable: Set<blood_core.DefId>,
+    entries: [blood_core.DefEntry],
+    entry_at: Map<blood_core.DefId, u64>,
+    trait_or_service: Set<blood_core.DefId>,
+    mut owner_ops: Map<blood_core.DefId, Vec<str>>,
+) -> Set<str> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let leaves = Set.new<str>()
+    for rid in reachable.items_view() {
+        if entry_at.get_cloned(rid) is .Some(ri) && entries[ri].name.label != "" {
+            let _ = leaves.insert(label_leaf(entries[ri].name.label))
+        }
+        if trait_or_service.contains(rid) {
+            if load_owner_op_names(mut cs, rid, mut owner_ops)? is .Some(ops) {
+                for op in ops { let _ = leaves.insert(op.clone()) }
+            }
+        }
+    }
+    leaves
+}
+
+priv fn read_contract_digests(
+    mut cs: blood.query.QuerySession, id: blood_core.DefId,
+) -> ContractDigests needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let prod = blood.query.member_product(id, .Contract)
+    ContractDigests {
+        sig: cs.output_digest(prod, .Signature)?,
+        fields: cs.output_digest(prod, .Fields)?,
+        effects: cs.output_digest(prod, .Effects)?,
+    }
+}
+
+priv fn record_outside_hit(
+    mut slot: Option<(u64, str, str)>, at: u64, symbol: str, message: str,
+) {
+    let replace = match slot { .None => true, .Some((prev_at, _, _)) => at < prev_at }
+    if replace { slot = .Some((at, symbol.clone(), message.clone())) }
+}
+
 priv fn collect_bytes_to_vec_check_facts(
     mut read: Qv2Read,
     digests: std.BTreeMap<str, blood_core.ContentDigest>,
@@ -309,6 +376,16 @@ priv fn collect_bytes_to_vec_check_facts(
 ) -> BytesToVecCheckFacts needs { std.sys.Fs } fails { blood.query.QueryFault } {
     let out = BytesToVecCheckFacts {}
     let (baseline_bad, has_group_issue) = collect_rewrite_issue_baseline(mut read.cs)
+    let track_bad = !baseline_bad.is_empty()
+    if track_bad {
+        for issue in read.cs.result.issues {
+            if issue.member_id() is .Some(mid) && read.cs.binding(mid) is .Some(nm) {
+                out.failure_guard.faults.push_entry<blood_core.DefName, (bool, Vec<u8>)>(
+                    nm, (issue.blocked, issue.fault.clone()),
+                )
+            }
+        }
+    }
     let entry_at = Map.with_capacity<blood_core.DefId, u64>(read.entries.len())
     let known = KnownBytesIds {}
     let pub_names = Set.new<blood_core.DefName>()
@@ -368,6 +445,7 @@ priv fn collect_bytes_to_vec_check_facts(
     let owner_ops = Map.new<blood_core.DefId, Vec<str>>()
     let dependents = Map.new<blood_core.DefId, Vec<blood_core.DefId>>()
     let track_cli_graph = !known.cli_value_ids.is_empty() && known.bytes_id is .Some
+    let track_outside_dots = !known.missing_dest_leaves.is_empty() || !known.dot_targets.is_empty()
     let scan_indices: Vec<(u64, BytesToVecDefScope)> = []
     let trait_or_service = Set.new<blood_core.DefId>()
 
@@ -401,6 +479,9 @@ priv fn collect_bytes_to_vec_check_facts(
                     && self_type.id < def.types.len()
                 {
                     let trait_name = read.entries[ti].name
+                    if track_bad && !is_derived && wanted_names.contains(e.name) {
+                        out.failure_guard.selected_impl_traits.insert(e.name.clone(), trait_name.clone())
+                    }
                     match def.types[self_type.id] {
                         .Param => { let _ = out.vec_impl_traits.insert(trait_name.clone()) }
                         .Named { def: sd, args } => {
@@ -430,8 +511,16 @@ priv fn collect_bytes_to_vec_check_facts(
             }
         }
         if !is_derived {
-            if wanted_names.contains(e.name) { scan_indices.push((i, .Selected)) }
-            else if track_cli_graph && outside_names.contains(e.name) { scan_indices.push((i, .OutsideCli)) }
+            if wanted_names.contains(e.name) {
+                scan_indices.push((i, .Selected))
+                if track_bad {
+                    out.failure_guard.selected_contracts.insert(
+                        e.name.clone(), read_contract_digests(mut read.cs, e.id)?,
+                    )
+                }
+            } else if (track_cli_graph || track_outside_dots) && outside_names.contains(e.name) {
+                scan_indices.push((i, .Outside))
+            }
         }
     }
     for tn in bytes_impl_traits.items_view() {
@@ -452,26 +541,19 @@ priv fn collect_bytes_to_vec_check_facts(
     let cli_reachable: Set<blood_core.DefId> = if has_cli_bytes_impl {
         compute_reverse_reachable(known.cli_value_ids, dependents)
     } else { Set.new() }
-    let cli_dot_leaves = Set.new<str>()
-    if has_cli_bytes_impl {
-        for rid in cli_reachable.items_view() {
-            if entry_at.get_cloned(rid) is .Some(ri) && read.entries[ri].name.label != "" {
-                let _ = cli_dot_leaves.insert(label_leaf(read.entries[ri].name.label))
-            }
-            if trait_or_service.contains(rid) {
-                if load_owner_op_names(mut read.cs, rid, mut owner_ops)? is .Some(ops) {
-                    for op in ops { let _ = cli_dot_leaves.insert(op.clone()) }
-                }
-            }
-        }
-    }
+    let cli_dot_leaves: Set<str> = if has_cli_bytes_impl {
+        collect_reachable_dot_leaves(
+            mut read.cs, cli_reachable, read.entries.view_of(), entry_at, trait_or_service, mut owner_ops,
+        )?
+    } else { Set.new() }
 
     let names = Map.new<blood_core.DefId, str>()
     let no_hashes: [blood.Hash] = []
     for (i, scope) in scan_indices {
         let selected = scope is .Selected
-        if !selected && !has_cli_bytes_impl { continue }
+        if !selected && !has_cli_bytes_impl && !track_outside_dots { continue }
         let e = read.entries[i]
+        let def_ok = !has_group_issue && !baseline_bad.contains(e.name)
         let may_cli = has_cli_bytes_impl && cli_reachable.contains(e.id)
         let located: Option<(blood.diag.StoreSpanContext, u64, u64, u64)> = match read.sites.context(e.name) {
             .Some(ctx) if ctx.path != "" && digests.contains(ctx.path) => match ctx.anchor {
@@ -492,18 +574,28 @@ priv fn collect_bytes_to_vec_check_facts(
                     if may_cli { ff.unchecked_cli_defs.push(whole) }
                     out.by_file.insert(dp.clone(), move ff)
                 }
-                if may_cli { out.unchecked_cli_sites.push((dp, 0)) }
+                if may_cli {
+                    out.unchecked_cli_sites.push((dp, 0))
+                } else if !selected && track_outside_dots && def_ok {
+                    let dig = read.cs.output_digest(blood.query.member_product(e.id, .Check), .TypedCore)?
+                    out.outside_guards.push(OutsideGuard {
+                        path: dp, offset: 0, name: e.name.clone(), digest: dig, symbol: "bytes-to-vec",
+                        message: "unanchored definition outside `--in` changed during rewrite; include it or migrate manually",
+                    })
+                }
             }
             continue
         }
         if selected != matches_any_filter(ctx.path, filters) { continue }
         let body: view str = ctx.item_text[pfx..ctx.item_text.len()]
-        let may_b2v = selected && blood.rewrite.BytesToVec.may_match(body)
-        let may_missing = selected && !known.missing_dest_leaves.is_empty() && (for m in known.missing_dest_leaves.items_view() {
+        let body_matches = (selected || !known.dot_targets.is_empty()) && blood.rewrite.BytesToVec.may_match(body)
+        let may_b2v = selected && body_matches
+        let may_outside_dot = !selected && body_matches
+        let may_missing = !known.missing_dest_leaves.is_empty() && (for m in known.missing_dest_leaves.items_view() {
             if body.contains(m) { break true }
         } else { false })
         let may_cli_dot = has_cli_bytes_impl && !may_cli && !cli_dot_leaves.is_empty() && body.contains(".")
-        if !may_cli && !may_cli_dot && !may_b2v && !may_missing { continue }
+        if !may_cli && !may_cli_dot && !may_b2v && !may_outside_dot && !may_missing { continue }
         let .Some(input) = read.cs.member_at(e.id)? else { continue }
         let item_span = blood.rewrite.BytesToVec.Span { from: item_lo, to: item_hi }
         let draft_opt: Option<blood.Draft> = try {
@@ -519,14 +611,22 @@ priv fn collect_bytes_to_vec_check_facts(
                 if may_cli || may_cli_dot { ff.unchecked_cli_defs.push(item_span) }
                 out.by_file.insert(ctx.path.clone(), move ff)
             }
-            if may_cli || may_cli_dot { out.unchecked_cli_sites.push((ctx.path, item_lo)) }
+            if may_cli || may_cli_dot {
+                out.unchecked_cli_sites.push((ctx.path, item_lo))
+            } else if !selected && (may_outside_dot || may_missing) && def_ok {
+                let dig = read.cs.output_digest(blood.query.member_product(e.id, .Check), .TypedCore)?
+                out.outside_guards.push(OutsideGuard {
+                    path: ctx.path, offset: item_lo, name: e.name.clone(), digest: dig, symbol: "bytes-to-vec",
+                    message: "definition outside `--in` could not be inspected and changed during rewrite; include it or migrate manually",
+                })
+            }
             continue
         }
         let want_dots = Map.new<u32, str>()
         let missing_dots = Map.new<u32, str>()
         for o in draft.open {
             if o is .DotCall { expr, member } {
-                if selected && blood.rewrite.BytesToVec.is_watched_member(member) {
+                if (selected || may_outside_dot) && blood.rewrite.BytesToVec.is_watched_member(member) {
                     want_dots.insert(expr, member.clone())
                 } else if may_missing && known.missing_dest_leaves.contains(member) {
                     want_dots.insert(expr, member.clone())
@@ -536,7 +636,6 @@ priv fn collect_bytes_to_vec_check_facts(
             }
         }
         let has_identity_arg = selected && (body.contains("into_vec") || body.contains("from_vec"))
-        let def_ok = !has_group_issue && !baseline_bad.contains(e.name)
         if want_dots.is_empty() && !has_identity_arg && !may_cli {
             if may_b2v && (!def_ok || read.cs.output_digest(blood.query.member_product(e.id, .Check), .TypedCore)? is .None) {
                 let ff = out.by_file.remove(ctx.path) ?? blood.rewrite.BytesToVec.FileFacts {}
@@ -554,6 +653,7 @@ priv fn collect_bytes_to_vec_check_facts(
         let esp = ctx.smap.expr_spans.view_of()
         let tgts = input.targets.view_of()
         let checked = false
+        let outside_dot_hit: Option<(u64, str, str)> = .None
         if def_ok && lint_k2_core(mut read.cs, e.id)? is .Some(core) {
             match core.types {
                 .Header { witness_impls, .. } => {
@@ -595,10 +695,17 @@ priv fn collect_bytes_to_vec_check_facts(
                                     if blood.resolve.dot_is_trait_fallback(dc) {
                                         .Some(.Other)
                                     } else if known.missing_dest_handles.get_cloned(dc.target) is .Some((full, leaf)) {
-                                        push_missing_dot_note(
-                                            mut out.extra_blocked, ctx.path, at, full,
-                                            "cannot rewrite `$full`: destination `std.Vec.$leaf` is absent from `std`",
-                                        )
+                                        if selected {
+                                            push_missing_dot_note(
+                                                mut out.extra_blocked, ctx.path, at, full,
+                                                "cannot rewrite `$full`: destination `std.Vec.$leaf` is absent from `std`",
+                                            )
+                                        } else {
+                                            record_outside_hit(
+                                                mut outside_dot_hit, at, full,
+                                                "definition outside `--in` calls `$full` (`std.Vec.$leaf` is absent from `std`) and changed during rewrite; include it or migrate manually",
+                                            )
+                                        }
                                         continue
                                     } else {
                                         .Some(known.dot_targets.get_cloned(dc.target) ?? .Other)
@@ -609,9 +716,26 @@ priv fn collect_bytes_to_vec_check_facts(
                             } else { .None }
                             if is_missing_mem is .Some(mem) {
                                 if !(dt_opt is .Some(.Other)) {
-                                    push_missing_dot_note(
-                                        mut out.extra_blocked, ctx.path, at, ".$mem",
-                                        "unresolved receiver type for `.$mem` while `std.Vec.$mem` is absent from `std`",
+                                    if selected {
+                                        push_missing_dot_note(
+                                            mut out.extra_blocked, ctx.path, at, ".$mem",
+                                            "unresolved receiver type for `.$mem` while `std.Vec.$mem` is absent from `std`",
+                                        )
+                                    } else {
+                                        record_outside_hit(
+                                            mut outside_dot_hit, at, ".$mem",
+                                            "definition outside `--in` has an unresolved `.$mem` call (`std.Vec.$mem` is absent from `std`) and changed during rewrite; include it or migrate manually",
+                                        )
+                                    }
+                                }
+                                continue
+                            }
+                            if !selected {
+                                if !(dt_opt is .Some(.Other)) {
+                                    let mem = want_dots.get_view(eid) ?? ""
+                                    record_outside_hit(
+                                        mut outside_dot_hit, at, ".$mem",
+                                        "definition outside `--in` calls `.$mem` on `Bytes`/`Writer` (or an unresolved receiver) and changed during rewrite; include it or migrate manually",
                                     )
                                 }
                                 continue
@@ -647,12 +771,28 @@ priv fn collect_bytes_to_vec_check_facts(
         }
         if !selected {
             if !checked {
-                if may_cli { out.unchecked_cli_sites.push((ctx.path, item_lo)) }
-            } else if ff.cli_value_sites.len() > 0 {
-                let first_off = ff.cli_value_sites[0]
-                match read.cs.output_digest(blood.query.member_product(e.id, .Check), .TypedCore)? {
-                    .Some(dig) => out.outside_cli_defs.push((ctx.path, first_off, e.name.clone(), dig))
-                    .None => out.unchecked_cli_sites.push((ctx.path, first_off))
+                if may_cli {
+                    out.unchecked_cli_sites.push((ctx.path, item_lo))
+                } else if def_ok && !want_dots.is_empty() {
+                    let dig = read.cs.output_digest(blood.query.member_product(e.id, .Check), .TypedCore)?
+                    out.outside_guards.push(OutsideGuard {
+                        path: ctx.path, offset: item_lo, name: e.name.clone(), digest: dig, symbol: "bytes-to-vec",
+                        message: "definition outside `--in` with watched dot calls could not be inspected and changed during rewrite; include it or migrate manually",
+                    })
+                }
+            } else if ff.cli_value_sites.len() > 0 || outside_dot_hit is .Some {
+                let dig = read.cs.output_digest(blood.query.member_product(e.id, .Check), .TypedCore)?
+                if ff.cli_value_sites.len() > 0 {
+                    out.outside_guards.push(OutsideGuard {
+                        path: ctx.path.clone(), offset: ff.cli_value_sites[0], name: e.name.clone(),
+                        digest: dig, symbol: "cli.Value",
+                        message: "definition outside `--in` uses `cli.Value` for `std.bytes.Bytes` and changed during rewrite; include it or migrate manually",
+                    })
+                }
+                if outside_dot_hit is .Some((at, sym, msg)) {
+                    out.outside_guards.push(OutsideGuard {
+                        path: ctx.path, offset: at, name: e.name.clone(), digest: dig, symbol: sym, message: msg,
+                    })
                 }
             }
             continue
@@ -745,35 +885,6 @@ priv fn resolve_name_set_handles(
     out
 }
 
-/// Forward-only cursor matching `blood.rewrite.unshift_span_offset` in O(|edits| + |queries|) for
-/// non-decreasing `new_offset` queries.
-@derive(Copy)
-priv struct EditUnshiftCursor {
-    priv idx: u64 = 0
-    priv src_at: u64 = 0
-    priv out_at: u64 = 0
-}
-
-priv fn unshift_cursor_map(
-    mut cur: EditUnshiftCursor, edits: [blood.rewrite.SpanEdit], new_offset: u64,
-) -> u64 {
-    if new_offset < cur.out_at { cur.idx = 0; cur.src_at = 0; cur.out_at = 0 }
-    while cur.idx < edits.len() {
-        let e = edits[cur.idx]
-        let new_lo = cur.out_at + (e.lo - cur.src_at)
-        let new_hi = new_lo + e.after.len()
-        if new_hi <= new_offset {
-            cur.src_at = e.hi
-            cur.out_at = new_hi
-            cur.idx += 1
-            continue
-        }
-        if new_lo <= new_offset { return e.lo }
-        break
-    }
-    cur.src_at + (new_offset - cur.out_at)
-}
-
 /// Forward-only cursor matching `blood.drive_core.byte_to_line_col` (UTF-8 scalars, leading BOM,
 /// and CRLF) in O(|text| + |queries|) for non-decreasing `offset` queries.
 @derive(Copy)
@@ -827,14 +938,14 @@ priv fn push_bytes_to_vec_blockers(
         }
     } else { .None }
     let loc_text: str = match orig_owned { .Some(t) => t, .None => post_rename_text }
-    let post_cur = EditUnshiftCursor {}
-    let prior_cur = EditUnshiftCursor {}
+    let post_cur = blood.rewrite.SpanUnshiftCursor.new()
+    let prior_cur = blood.rewrite.SpanUnshiftCursor.new()
     let lc_cur = RewriteLineCursor {}
     for note in move notes {
         let (line, col, orig_at): (Option<u64>, Option<u64>, Option<u64>) = match note.at {
             .Some(off) => {
-                let mid = if post_edits.len() > 0 { unshift_cursor_map(mut post_cur, post_edits, off) } else { off }
-                let orig = if prior_edits.len() > 0 { unshift_cursor_map(mut prior_cur, prior_edits.view_of(), mid) } else { mid }
+                let mid = if post_edits.len() > 0 { post_cur.unshift(post_edits, off) } else { off }
+                let orig = if prior_edits.len() > 0 { prior_cur.unshift(prior_edits.view_of(), mid) } else { mid }
                 let lc = line_cursor_advance(mut lc_cur, loc_text, orig)
                 (.Some(lc.line), .Some(lc.col), .Some(orig))
             }
@@ -870,16 +981,145 @@ priv fn block_edits_in_unchecked_defs(
     }
 }
 
+priv fn def_fallback_location(sites: ImportSites, nm: blood_core.DefName) -> (str, Option<u64>, str) {
+    let disp = blood.declared_join(nm.ns, nm.label)
+    match sites.context(nm) {
+        .Some(sc) if sc.path != "" => (
+            sc.path,
+            match sc.anchor { .Some(a) => .Some(a.file_byte_lo.to_u64()), .None => .None },
+            disp,
+        )
+        _ => ("bytes-to-vec", .None, disp)
+    }
+}
+
+priv fn baseline_has_fault(
+    faults: Map<blood_core.DefName, Vec<(bool, Vec<u8>)>>,
+    name: blood_core.DefName,
+    issue: blood.query.QueryIssue,
+) -> bool {
+    let .Some(prev) = faults.get_view(name) else { return false }
+    for (blocked, bytes) in prev.view_of() {
+        if blocked == issue.blocked && bytes == issue.fault { return true }
+    }
+    false
+}
+
+/// Block any `baseline_bad` definition not already reported that depends (directly, transitively,
+/// or via an open dot call with a matching leaf/op name) on a selected definition whose `.Contract`
+/// changed, since type checking stops at the first error and can mask a newly broken boundary.
+priv fn block_affected_baseline_failures(
+    mut cand_read: Qv2Read,
+    id_by_name: Map<blood_core.DefName, blood_core.DefId>,
+    baseline_bad: Set<blood_core.DefName>,
+    guard: BaselineFailureGuard,
+    planned_at: Map<str, u64>,
+    mut reported_names: Set<blood_core.DefName>,
+    mut by_file: Map<str, Vec<blood.rewrite.Migration.Note>>,
+) needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let planned_names = Set.new<blood_core.DefName>()
+    for d in cand_read.decls {
+        if planned_at.contains(d.path) { let _ = planned_names.insert(d.name.clone()) }
+    }
+    let changed_ids = Set.new<blood_core.DefId>()
+    let changed_unknown = false
+    let ckeys = guard.selected_contracts.keys_view()
+    let cvals = guard.selected_contracts.values_view()
+    for i in 0..ckeys.len() {
+        let nm = ckeys[i]
+        let base_c = cvals[i]
+        match id_by_name.get_cloned(nm) {
+            .Some(cid) => {
+                let cand_c = read_contract_digests(mut cand_read.cs, cid)?
+                let missing_sig = base_c.sig is .None && planned_names.contains(nm) && !baseline_bad.contains(nm)
+                if cand_c != base_c || missing_sig {
+                    let _ = changed_ids.insert(cid)
+                    if guard.selected_impl_traits.get_view(nm) is .Some(tn) && id_by_name.get_cloned(tn) is .Some(tid) {
+                        let _ = changed_ids.insert(tid)
+                    }
+                }
+            }
+            .None => {
+                if guard.selected_impl_traits.get_view(nm) is .Some(tn) && id_by_name.get_cloned(tn) is .Some(tid) {
+                    let _ = changed_ids.insert(tid)
+                } else {
+                    changed_unknown = true
+                }
+            }
+        }
+    }
+    if changed_ids.is_empty() && !changed_unknown { return }
+    let affected = Set.new<blood_core.DefId>()
+    let affected_leaves = Set.new<str>()
+    if !changed_unknown {
+        let entry_at = Map.with_capacity<blood_core.DefId, u64>(cand_read.entries.len())
+        let dependents = Map.new<blood_core.DefId, Vec<blood_core.DefId>>()
+        let trait_or_service = Set.new<blood_core.DefId>()
+        for i in 0..cand_read.entries.len() {
+            let e = cand_read.entries[i]
+            entry_at.insert(e.id, i)
+            let .Some(input) = cand_read.cs.member_at(e.id)? else { continue }
+            for t in input.targets {
+                if t is .Follow { lineage } {
+                    dependents.push_entry<blood_core.DefId, blood_core.DefId>(blood.query.as_id(lineage), e.id)
+                }
+            }
+            if blood.ingest.form_template_tag(input.form.canon) is .Some(.Trait | .Service) {
+                let _ = trait_or_service.insert(e.id)
+            }
+        }
+        affected = compute_reverse_reachable(changed_ids, dependents)
+        let owner_ops = Map.new<blood_core.DefId, Vec<str>>()
+        affected_leaves = collect_reachable_dot_leaves(
+            mut cand_read.cs, affected, cand_read.entries.view_of(), entry_at, trait_or_service, mut owner_ops,
+        )?
+    }
+    for nm in baseline_bad.items_view() {
+        if reported_names.contains(nm) { continue }
+        let .Some(bid) = id_by_name.get_cloned(nm) else { continue }
+        let hit = changed_unknown || affected.contains(bid)
+        if !hit && !affected_leaves.is_empty() {
+            if cand_read.cs.member_at(bid)? is .Some(input) {
+                let draft_opt: Option<blood.Draft> = try {
+                    .Some(blood.ingest.hydrate_slot_draft_borrowed(input.form, input.targets)?)
+                } catch {
+                    blood.Unsupported => .None
+                    blood.drive_core.Corrupt => fail blood.query.QueryFault.Invalid
+                }
+                hit = match draft_opt {
+                    .None => true
+                    .Some(draft) => for o in draft.open {
+                        if o is .DotCall { member, .. } && affected_leaves.contains(member) { break true }
+                    } else { false }
+                }
+            } else {
+                hit = true
+            }
+        }
+        if hit {
+            let (p, off, disp) = def_fallback_location(cand_read.sites, nm)
+            by_file.push_entry<str, blood.rewrite.Migration.Note>(
+                p,
+                blood.rewrite.Migration.Note {
+                    at: off, symbol: disp,
+                    message: "definition failed baseline type checking and may depend on a rewritten contract; fix it before rewriting",
+                },
+            )
+            let _ = reported_names.insert(nm.clone())
+        }
+    }
+}
+
 /// Stage and type-check the complete proposed `bytes-to-vec` edits against the baseline before
-/// committing, rejecting newly duplicated impl keys, lost type-inference constraints, or any other
-/// newly introduced check failure.
+/// committing, rejecting newly duplicated impl keys, lost type-inference constraints, silent
+/// outside-`--in` flips, or new/masked failures in callers.
 priv fn verify_bytes_to_vec_candidate(
     mut disk: blood.drive_core.Disk, root: str, mut env: RewriteCheckEnv,
     move program: blood.drive_core.PkgProgram, stage_prog: blood.drive_core.PkgProgram,
     capture: QueryCapture, op_by_path: Map<str, u64>,
     base_overrides: [Qv2Override], planned: [(str, Vec<blood.rewrite.SpanEdit>)],
-    baseline_bad: Set<blood_core.DefName>, has_group_issue: bool,
-    outside_cli_defs: [(str, u64, blood_core.DefName, blood_core.ContentDigest)],
+    baseline_bad: Set<blood_core.DefName>, failure_guard: BaselineFailureGuard,
+    has_group_issue: bool, outside_guards: [OutsideGuard],
     max_bytes: u64, fmt: blood.diag.RenderFormat, mut rp: RewritePlan,
     mut all_blocked: Vec<RewriteBlockedJson>,
 ) -> Result<(), blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
@@ -955,11 +1195,23 @@ priv fn verify_bytes_to_vec_candidate(
                 return .Err(err)
             }
             let new_issues: Vec<(u64, Option<(blood_core.DefId, blood_core.DefName)>)> = []
+            let reported_names = Set.new<blood_core.DefName>()
             for ii in 0..cand_read.cs.result.issues.len() {
-                match classify_rewrite_issue(baseline_bad, mut cand_read.cs, cand_read.cs.result.issues[ii]) {
-                    .Baseline => ()
+                let issue = cand_read.cs.result.issues[ii]
+                match classify_rewrite_issue(baseline_bad, mut cand_read.cs, issue) {
+                    .Baseline => {
+                        if issue.member_id() is .Some(mid) && cand_read.cs.binding(mid) is .Some(name)
+                            && !baseline_has_fault(failure_guard.faults, name, issue)
+                        {
+                            let _ = reported_names.insert(name.clone())
+                            new_issues.push((ii, .Some((mid, name))))
+                        }
+                    }
                     .Unattributed => new_issues.push((ii, .None))
-                    .New { mid, name } => new_issues.push((ii, .Some((mid, name))))
+                    .New { mid, name } => {
+                        let _ = reported_names.insert(name.clone())
+                        new_issues.push((ii, .Some((mid, name))))
+                    }
                 }
             }
             if new_issues.len() > 0 {
@@ -968,17 +1220,7 @@ priv fn verify_bytes_to_vec_candidate(
                     let issue = cand_read.cs.result.issues[ii]
                     let ctx: Option<blood.diag.DiagSpanContext> = match who { .Some((mid, _)) => contexts.get_cloned(mid), .None => .None }
                     let (fb_path, fb_off, fb_sym): (str, Option<u64>, str) = match who {
-                        .Some((_, nm)) => {
-                            let disp = blood.declared_join(nm.ns, nm.label)
-                            match cand_read.sites.context(nm) {
-                                .Some(sc) if sc.path != "" => (
-                                    sc.path,
-                                    match sc.anchor { .Some(a) => .Some(a.file_byte_lo.to_u64()), .None => .None },
-                                    disp,
-                                )
-                                _ => ("bytes-to-vec", .None, disp)
-                            }
-                        }
+                        .Some((_, nm)) => def_fallback_location(cand_read.sites, nm)
                         .None => ("bytes-to-vec", .None, "bytes-to-vec")
                     }
                     let pushed = false
@@ -1009,23 +1251,32 @@ priv fn verify_bytes_to_vec_candidate(
                     }
                 }
             }
-            if outside_cli_defs.len() > 0 {
+            if outside_guards.len() > 0 || !baseline_bad.is_empty() {
                 let id_by_name = Map.with_capacity<blood_core.DefName, blood_core.DefId>(cand_read.entries.len())
                 for e in cand_read.entries { id_by_name.insert(e.name.clone(), e.id) }
-                for (path, off, nm, base_dig) in outside_cli_defs {
-                    let same = match id_by_name.get_cloned(nm) {
-                        .Some(cid) => match (try cand_read.cs.output_digest(blood.query.member_product(cid, .Check), .TypedCore)) {
+                if !baseline_bad.is_empty() {
+                    if (try block_affected_baseline_failures(
+                        mut cand_read, id_by_name, baseline_bad, failure_guard, planned_at,
+                        mut reported_names, mut by_file,
+                    )) is .Err(fault) {
+                        cand_read.cs.close()
+                        return .Err(rewrite_error("resolve_failed", qv2_b2b_qfault(fault, .Compact).text.trim(), fmt, 1, [], .Multi))
+                    }
+                }
+                for g in outside_guards {
+                    if reported_names.contains(g.name) { continue }
+                    let same = match (g.digest, id_by_name.get_cloned(g.name)) {
+                        (.Some(base_dig), .Some(cid)) => match (try cand_read.cs.output_digest(blood.query.member_product(cid, .Check), .TypedCore)) {
                             .Ok(.Some(d)) => d == base_dig
                             _ => false
                         }
-                        .None => false
+                        _ => false
                     }
                     if !same {
                         by_file.push_entry<str, blood.rewrite.Migration.Note>(
-                            path.clone(),
+                            g.path.clone(),
                             blood.rewrite.Migration.Note {
-                                at: .Some(off), symbol: "cli.Value",
-                                message: "definition outside `--in` uses `cli.Value` for `std.bytes.Bytes` and changed during rewrite; include it or migrate manually",
+                                at: .Some(g.offset), symbol: g.symbol.clone(), message: g.message.clone(),
                             },
                         )
                     }
@@ -1198,7 +1449,8 @@ priv fn apply_bytes_to_vec_plan(
             if verify_bytes_to_vec_candidate(
                 mut disk, root, mut env, move program, stage_prog, capture, op_by_path,
                 base_overrides.view_of(), planned.view_of(), check_facts.baseline_bad,
-                check_facts.has_group_issue, check_facts.outside_cli_defs.view_of(),
+                check_facts.failure_guard, check_facts.has_group_issue,
+                check_facts.outside_guards.view_of(),
                 opts.max_file_bytes, fmt, mut rp, mut all_blocked,
             ) is .Err(err) { return .Err(err) }
         }
