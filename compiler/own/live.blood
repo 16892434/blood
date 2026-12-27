@@ -139,7 +139,74 @@ priv fn live_operand_path(g: blood.cfg.Cfg, d: BodyDomains, operand: blood.cfg.O
         blood.cfg.Operand.Local { local } => flow_root(d, blood.cfg.Root.Local { local })
     }
 }
-priv fn live_term<S: LiveSink>(g: blood.cfg.Cfg, d: BodyDomains, flow: FlowResult, term: blood.cfg.Term, mut sink: S) {
+/// Whether a block terminator keeps `ScopeFrame` holders live for a non-exiting path.
+@derive(Copy, Eq)
+priv enum LiveFrameKeep {
+    /// Block cannot reach a function exit (covers `Trap`, `Unreachable`, and exitless cycles).
+    Keep
+    /// Block can reach a function exit, or the body has no `ScopeFrame`-bearing types.
+    Skip
+}
+
+@inline
+priv fn live_frame_keep_at(frame_can_exit: Vec<bool>, b: u64) -> LiveFrameKeep {
+    if b < frame_can_exit.len() && !frame_can_exit[b] { .Keep } else { .Skip }
+}
+
+/// Whether any parameter of `g` is `ScopeFrame`-bearing.
+priv fn live_has_scope_frame_param(g: blood.cfg.Cfg, d: BodyDomains) -> bool {
+    for i in 0..g.header.param_count.to_u64() {
+        if param_has_scope_frame(g, d, i) { break true }
+    } else { false }
+}
+
+/// Whether `d` contains any `ScopeFrame`-bearing type or parameter that must stay live across
+/// blocks unable to reach a function exit.
+priv fn live_has_scope_frames(g: blood.cfg.Cfg, d: BodyDomains) -> bool {
+    d.frame_slots.len() > 0 || d.type_scope_frame.any({ b => b }) || live_has_scope_frame_param(g, d)
+}
+
+/// Whether `sp`'s root type had any branch cut during `collect_view_paths_with` (including
+/// `.BehindView` recursive cuts omitted from `cut_slots` and `catch_all_roots`).
+priv fn live_root_sf_cut(g: blood.cfg.Cfg, d: BodyDomains, sp: OwnPathId) -> bool {
+    if d.sf_cut_types.len() == 0 { return false }
+    let .Some(rty) = flow_root_ty(g, d.tree.paths[blood.Ordinal.index(sp)].root) else { return true }
+    let rti = blood.Ordinal.index(rty)
+    rti >= d.sf_cut_types.len() || d.sf_cut_types[rti]
+}
+
+/// Marks every backing `ScopeFrame` holder (including cut or catch-all aggregates and cut frame
+/// handles, such as recursive `.BehindView` types in `d.sf_cut_types`) and `ScopeFrame`-bearing
+/// parameter live at a non-exiting block's terminator, so `Trap`, `Unreachable`, and exitless
+/// cycles keep unjoined task borrows active and their captured owners undropped. Uncut frame
+/// handles covered by a tracked `d.frame_slots` descendant are skipped because
+/// `flow_add_frame_bits` writes to every covered `d.frame_slots` descendant; non-cut read temps
+/// whose canonical path differs are skipped because `flow_deposit_frame_loans` deposits onto their
+/// backing path (cut `Root.Temp` frame handles stay live in case a deep projection lands on them).
+priv fn live_scope_frames<S: LiveSink>(g: blood.cfg.Cfg, d: BodyDomains, mut sink: S) {
+    for vi in 0..d.view_slots.len() {
+        let sp = d.view_slots[vi]
+        let is_frame_handle = flow_is_frame_handle(d, sp)
+        let cut_handle = is_frame_handle && (flow_path_folded(d, sp) || live_root_sf_cut(g, d, sp))
+        if !path_is_scope_frame(d, sp) {
+            if !path_has_scope_frame(d, sp) { continue }
+            let covered_handle = is_frame_handle && !cut_handle
+                && d.frame_slots.any({ v => own_path_covers(d.tree, sp, d.view_slots[blood.Ordinal.index(v)]) })
+            if covered_handle { continue }
+        }
+        if !cut_handle && d.tree.paths[blood.Ordinal.index(sp)].root is blood.cfg.Root.Temp && flow_canonical_path(g, d, sp) != sp { continue }
+        LiveSink.gen(mut sink, vi)
+    }
+    for i in 0..g.header.param_count.to_u64() {
+        if param_has_scope_frame(g, d, i) {
+            if flow_root(d, .Local { local: blood.Ordinal.of(i) }) is .Some(path) {
+                live_path(d, path, mut sink)
+            }
+        }
+    }
+}
+
+priv fn live_term<S: LiveSink>(g: blood.cfg.Cfg, d: BodyDomains, flow: FlowResult, term: blood.cfg.Term, mut sink: S, frame_keep: LiveFrameKeep) {
     let used: Option<blood.cfg.TempId> = match term {
         blood.cfg.Term.Return { value } | blood.cfg.Term.Raise { value } => Option.Some(value)
         blood.cfg.Term.Branch { cond } => Option.Some(cond)
@@ -157,6 +224,8 @@ priv fn live_term<S: LiveSink>(g: blood.cfg.Cfg, d: BodyDomains, flow: FlowResul
                 }
             }
         }
+    } else if frame_keep is .Keep {
+        live_scope_frames(g, d, mut sink)
     }
 }
 priv fn live_reverse_id<S: LiveSink>(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, id: blood.cfg.OpId, mut sink: S) {

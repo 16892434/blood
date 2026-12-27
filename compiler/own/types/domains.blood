@@ -229,6 +229,7 @@ priv struct ViewSlotTable {
     priv uncut_cl_own_slots: Vec<OwnPathId>
     priv cut_slots: Vec<OwnPathId>
     priv unslotted_cut_roots: Vec<OwnPathId>
+    priv sf_cut_types: Vec<bool>
 }
 
 /// Per-place linear/cell ancestor crossings (Probe D / Pain #136) and whether any use takes an indexed element.
@@ -406,6 +407,7 @@ priv fn register_view_slots(ctx: DomainCtx, flags: EnvOriginFlags, locals: Local
     let ty_root_cut: Vec<bool> = Vec.filled(nt, false)
     let ty_uncut_cl: Vec<Vec<Vec<blood.PathStep>>> = []
     let ty_cut_slots: Vec<Vec<Vec<blood.PathStep>>> = []
+    let sf_cut_types: Vec<bool> = []
     let probe_cl: Vec<u64> = []
     let first_skip = nt
     for ti in 0..nt {
@@ -427,6 +429,10 @@ priv fn register_view_slots(ctx: DomainCtx, flags: EnvOriginFlags, locals: Local
                 ty_cut_slots[ti] = vp.cut_slots
             }
             if vp.root_cut { ty_root_cut[ti] = true }
+            if flags.has_sf && vp.cut {
+                if sf_cut_types.len() == 0 { sf_cut_types = Vec.filled(nt, false) }
+                sf_cut_types[ti] = true
+            }
             (vp.paths, vp.cut)
         } else { (Vec.new<Vec<blood.PathStep>>(), false) }
         if flags.has_closure && may_hold && paths.len() < MAX_VIEW_PATHS && cut {
@@ -478,6 +484,7 @@ priv fn register_view_slots(ctx: DomainCtx, flags: EnvOriginFlags, locals: Local
         uncut_cl_own_slots: [],
         cut_slots: [],
         unslotted_cut_roots: [],
+        sf_cut_types,
     }
     for li in 0..ctx.g.locals.rows.len() {
         let ti = blood.Ordinal.index(ctx.g.locals.rows[li].ty)
@@ -783,6 +790,7 @@ priv fn build_body_domains_in(g: blood.cfg.Cfg, env: blood.Sigs, callee_sigs: Ve
         uncut_cl_own_slots: slots.uncut_cl_own_slots,
         cut_slots: slots.cut_slots,
         unslotted_cut_roots: slots.unslotted_cut_roots,
+        sf_cut_types: slots.sf_cut_types,
         body_has_str_param: locals.body_has_str_param,
         blocks_count: g.blocks.rows.len().to_u32(),
         ops_count: g.ops.rows.len().to_u32(),

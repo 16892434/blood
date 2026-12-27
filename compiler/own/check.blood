@@ -101,13 +101,19 @@ priv fn check_body_rules_with(root: blood.cfg.Cfg, g: blood.cfg.Cfg, self_row: O
         flow_load_cursor(mut cur, flow.slabs, sc.entry ?? g.entry)
         check_spliced_call(root, self_row, g, env, domains, oracle, flow, cur, sc, mut memo, mut out)
     }
+    let has_sf = live_has_scope_frames(g, domains)
+    let frame_can_exit: Vec<bool> = if has_sf { live_can_exit_blocks(g, mode) } else { [] }
+    let has_sf_param = has_sf && live_has_scope_frame_param(g, domains)
+    let frame_can_stop: Vec<bool> = if has_sf_param && frame_can_exit.any({ ok => !ok }) { live_can_reach_blocks(g, mode, .ExitOrTrap) } else { [] }
+    let sf_cycle_reported = false
     for bid in mode.rpo.order {
         flow_load_cursor(mut cur, flow.slabs, bid)
         let bi = blood.Ordinal.index(bid)
+        let frame_keep = live_frame_keep_at(frame_can_exit, bi)
         let blen = g.blocks.rows[bi].ops.len()
         let temp_cyclic = temp_ctx.has_any && bi < mode.cyclic.len() && mode.cyclic[bi]
         let temp_need_hp = temp_ctx.has_any && temp_ctx.hw > 0 && ((temp_cyclic && (blen > 0 || g.blocks.rows[bi].params.len() > 0)) || (!temp_cyclic && check_block_has_call(g, bi)))
-        let temp_has_hp = temp_need_hp && check_block_live_holders(g, domains, flow, live, bi, mut temp_ctx)
+        let temp_has_hp = temp_need_hp && check_block_live_holders(g, domains, flow, live, bi, mut temp_ctx, frame_keep)
         if temp_cyclic && g.blocks.rows[bi].params.len() > 0 {
             check_block_param_refills(ctx, mut temp_ctx, temp_has_hp, cur, bid, bi, mut out)
         }
@@ -149,7 +155,21 @@ priv fn check_body_rules_with(root: blood.cfg.Cfg, g: blood.cfg.Cfg, self_row: O
             for cd in cl_ex.diags { out.diags.push(cd.clone()) }
         }
         if temp_cyclic { check_fallible_error_refills(ctx, mut temp_ctx, cur, bid, bi, mut out) }
-        check_exit(g, domains, mode, flow, cur, bid, mut out)
+        // Run the non-exit `ScopeFrame` param escape check only on trapping terminators and
+        // terminal exitless cycles (unable to reach an exit or trap), not on acyclic predecessors
+        // or loops that still reach a `join` before trapping.
+        let term_traps = has_sf_param && blood.cfg.term_traps(g.blocks.rows[bi].term)
+        let is_cycle_keep = has_sf_param && frame_keep is .Keep && !term_traps
+            && bi < mode.cyclic.len() && mode.cyclic[bi]
+            && bi < frame_can_stop.len() && !frame_can_stop[bi]
+        let exit_keep: LiveFrameKeep = if frame_keep is .Keep && (term_traps || (is_cycle_keep && !sf_cycle_reported)) {
+            .Keep
+        } else {
+            .Skip
+        }
+        let exit_d0 = out.diags.len()
+        check_exit(g, domains, mode, flow, cur, bid, mut out, exit_keep)
+        if is_cycle_keep && out.diags.len() > exit_d0 { sf_cycle_reported = true }
     }
     memo = .None
     check_body_finalize(ctx, root, self_row, cap_contracts, mut out)?
