@@ -94,27 +94,31 @@ priv fn emit_multi_whole_fallback_lines(
     }
 }
 
-/// Whether the next rendered byte after `blk.subs[k]` in `chunk` is `NL`, looking through
-/// adjacent replacement expansions so `--crlf` strips a trailing CR only before an actual LF.
-priv fn multi_only_next_is_nl(
-    chunk: [u8], blk: MultiBlock, k: u64, caps: buf<regex.Captures>,
-    opts: Options, e: Engine, pcre_cur: PcreReplayCursor,
-) -> bool {
-    let pos: u64 = blk.subs[k].end
-    if opts.replace is Option.Some(tpl) {
-        let peek: std.bytes.Bytes = std.bytes.Bytes.new()
-        let cur: PcreReplayCursor = pcre_cur
-        let j: u64 = k + 1
-        while j < blk.subs.len() && blk.subs[j].start == pos {
-            let next_sm: Submatch = blk.subs[j]
-            peek.clear()
-            push_expanded_match_cur(mut peek, chunk, next_sm, j, caps, tpl, e, mut cur)
-            if peek.len() > 0 { return peek.view_of()[0] == NL }
-            pos = next_sm.end
-            j += 1
+/// Merges contiguous budgeted `MultiBlock`s (`next.start == prev.full_end`) so non-JSON `-o -r`
+/// expands them as one rendered stream, matching ripgrep across adjacent matched lines.
+priv fn coalesce_contiguous_blocks(blocks: [MultiBlock]) -> Vec<MultiBlock> {
+    let out: Vec<MultiBlock> = Vec.with_capacity(blocks.len)
+    for i in 0..blocks.len {
+        let b: MultiBlock = blocks[i]
+        if out.len() > 0 && out[out.len() - 1].full_end == b.start {
+            let last: u64 = out.len() - 1
+            let shift: u64 = b.start - out[last].start
+            for j in 0..b.subs.len() {
+                let sm: Submatch = b.subs[j]
+                out[last].subs.push(Submatch { start: sm.start + shift, end: sm.end + shift })
+            }
+            out[last].full_end = b.full_end
+            out[last].line_count += b.line_count
+        } else {
+            let subs: Vec<Submatch> = Vec.with_capacity(b.subs.len())
+            for j in 0..b.subs.len() { subs.push(b.subs[j]) }
+            out.push(MultiBlock {
+                start: b.start, full_end: b.full_end, first_line: b.first_line,
+                line_count: b.line_count, subs,
+            })
         }
     }
-    pos < chunk.len && chunk[pos] == NL
+    out
 }
 
 /// Emits `-o` output for a multiline block: each submatch (or replaced text) split on `\n` with
@@ -133,34 +137,33 @@ priv fn emit_multi_only_block(
         emit_multi_whole_fallback_lines(mut out, shown.view_of(), chunk, blk.start, blk.first_line, opts, fmt, e)
         return
     }
-    let caps: buf<regex.Captures> = match opts.replace {
-        Option.Some(tpl) => line_captures_for(chunk, tpl, e),
-        Option.None => std.buf.new<regex.Captures>(),
+    let rendered: std.bytes.Bytes = std.bytes.Bytes.new()
+    let rep_subs: Vec<Submatch> = Vec.new()
+    let has_rep: bool = false
+    if opts.replace is Option.Some(tpl) {
+        let caps: buf<regex.Captures> = line_captures_for(chunk, tpl, e)
+        let (r_buf, r_subs) = replace_line_with_spans(chunk, blk.subs.view_of(), caps, tpl, e)
+        rendered = r_buf
+        rep_subs = r_subs
+        has_rep = true
     }
-    let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+    let hay: [u8] = if has_rep { rendered.view_of() } else { chunk }
+    let subs: [Submatch] = if has_rep { rep_subs.view_of() } else { blk.subs.view_of() }
     let prev_off: u64 = 0
     let cur_ln: u64 = blk.first_line
-    let pcre_cur: PcreReplayCursor = PcreReplayCursor {}
-    for k in 0..blk.subs.len() {
-        let sm: Submatch = blk.subs[k]
+    for k in 0..subs.len {
+        let sm: Submatch = subs[k]
         if sm.start >= prev_off {
-            cur_ln += count_byte_avx2(chunk[prev_off..sm.start], NL)
+            cur_ln += count_byte_avx2(hay[prev_off..sm.start], NL)
         } else {
-            cur_ln = blk.first_line + count_byte_avx2(chunk[0..sm.start], NL)
+            cur_ln = blk.first_line + count_byte_avx2(hay[0..sm.start], NL)
         }
         prev_off = sm.start
         let base_ln: u64 = cur_ln
         // Intentional byte-exact ripgrep 16.0.0 parity (9e734ec6e9): only --vimgrep uses line_begin.
         let first_col_val: u64 = sm.start + 1
         let match_off: u64 = blk.start + sm.start
-        let span_bytes: [u8] = match opts.replace {
-            Option.Some(tpl) => {
-                tmp.clear()
-                push_expanded_match_cur(mut tmp, chunk, sm, k, caps, tpl, e, mut pcre_cur)
-                tmp.view_of()
-            },
-            Option.None => chunk[sm.start..sm.end],
-        }
+        let span_bytes: [u8] = hay[sm.start..sm.end]
         let mcol: bool = fmt.has_match_color()
         let at: u64 = 0
         let seg_idx: u64 = 0
@@ -168,7 +171,7 @@ priv fn emit_multi_only_block(
             let nl: u64 = std.bytes.find_byte(span_bytes, at, span_bytes.len, NL)
             let seg_end: u64 = nl
             if opts.crlf && seg_end > at && span_bytes[seg_end - 1] == 13u8
-                && (nl < span_bytes.len || multi_only_next_is_nl(chunk, blk, k, caps, opts, e, pcre_cur))
+                && sm.start + nl < hay.len && hay[sm.start + nl] == NL
             {
                 seg_end -= 1
             }
@@ -684,6 +687,9 @@ priv fn search_multiline_slice_with(
         return FileHit { matched, matched_lines, matches, searched, bytes_printed: 0, elapsed_ns }
     }
 
+    if !opts.json && opts.only_matching && (opts.replace is Option.Some(_)) && ms.blocks.len() > 1 {
+        ms.blocks = coalesce_contiguous_blocks(ms.blocks.view_of())
+    }
     let b0: u64 = if track_stats { sink.len() } else { 0 }
     if opts.passthru && (opts.mode is Mode.Lines || opts.json) {
         let started: bool = false
