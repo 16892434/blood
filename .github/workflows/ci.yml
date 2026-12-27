@@ -291,42 +291,40 @@ jobs:
           if match_scope "$CHANGED_FILE" -e '^editors/'; then OUT_PR_TESTS=true; fi
           # Route tools/ci-host-test-inputs.tsv, selector sources, and every Linux/any host input
           # declared in tools/ci-host-test-inputs.tsv to compiler-tests (pr). `scope` stays blobless
-          # (no Blood compiler), so this minimal fail-closed awk filter compiles manifest globs to EREs.
-          if match_scope "$CHANGED_FILE" -e '^(tools/ci-host-test-inputs\.tsv|apps/bdev/ci/(test_select|host_manifest)\.blood)$'; then
+          # (no Blood compiler), so we validate the manifest rows and pass column-3 patterns directly
+          # to Git's native `:(glob)` pathspec matcher (zero custom glob compiler in workflow YAML).
+          if match_scope "$CHANGED_FILE" -e '^(tools/ci-host-test-inputs\.tsv|apps/bdev/ci/|apps/bdev/kaizen/lex\.blood$|apps/bdev/gates/compat\.blood$|apps/bdev/kaizen\.blood$|apps/bdev/main\.blood$)'; then
             OUT_PR_TESTS=true
           elif [ "$OUT_PR_TESTS" != true ] && [ "$OUT_COMPILER" != true ]; then
             if ! LC_ALL=C awk -F '\t' '
-              function glob_to_ere(g,   n, i, c, re) {
-                n = length(g); i = 1; re = "^"
-                while (i <= n) {
-                  if (substr(g, i, 3) == "**/") { re = re "(.*/)?"; i += 3 }
-                  else if (substr(g, i, 2) == "**") { re = re ".*"; i += 2 }
-                  else {
-                    c = substr(g, i, 1)
-                    if (c == "*") re = re "[^/]*"
-                    else if (index(".+()[]{}^$|\\", c) > 0) re = re "\\" c
-                    else re = re c
-                    i++
-                  }
-                }
-                return re "$"
-              }
               /\r/ { exit 1 }
               /^[ \t]*($|#)/ { next }
               NF != 3 || ($2 != "any" && $2 != "linux" && $2 != "macos" && $2 != "windows") || $3 == "" { exit 1 }
-              $2 == "any" || $2 == "linux" {
+              $1 !~ /\.blood$/ || $1 ~ /[^A-Za-z0-9._\/-]/ || $1 ~ /(^|\/)\.\.?(\/|$)/ || $1 ~ /^\/|\/$|\/\// { exit 1 }
+              has_prev && $1 <= prev { exit 1 }
+              {
+                has_prev = 1; prev = $1
                 nr = split($3, roots, ",")
                 for (r = 1; r <= nr; r++) {
                   if (roots[r] == "" || roots[r] ~ /[^A-Za-z0-9._\/*-]/ || roots[r] ~ /(^|\/)\.\.?(\/|$)/ || roots[r] ~ /^\/|\/$|\/\//) exit 1
-                  re = glob_to_ere(roots[r])
-                  if (!(re in seen)) { seen[re] = 1; print re }
+                  if (($2 == "any" || $2 == "linux") && !(roots[r] in seen)) {
+                    seen[roots[r]] = 1
+                    printf ":(glob)%s\n", roots[r]
+                  }
                 }
               }
-            ' tools/ci-host-test-inputs.tsv > "$SCOPE_TMP/host-inputs.ere" 2>/dev/null; then
-              fail_closed "Unable to compile host input EREs from tools/ci-host-test-inputs.tsv"
+            ' tools/ci-host-test-inputs.tsv > "$SCOPE_TMP/host-specs.txt" 2>/dev/null; then
+              fail_closed "Unable to parse host input pathspecs from tools/ci-host-test-inputs.tsv"
             fi
-            if [ -s "$SCOPE_TMP/host-inputs.ere" ] && match_scope "$CHANGED_FILE" -f "$SCOPE_TMP/host-inputs.ere"; then
-              OUT_PR_TESTS=true
+            if [ -s "$SCOPE_TMP/host-specs.txt" ]; then
+              mapfile -t host_specs < "$SCOPE_TMP/host-specs.txt"
+              host_rc=0
+              GIT_NO_LAZY_FETCH=1 git diff --quiet --no-renames "$BASE_P" "$MERGE_SHA" -- "${host_specs[@]}" 2>/dev/null || host_rc=$?
+              if [ "$host_rc" -eq 1 ]; then
+                OUT_PR_TESTS=true
+              elif [ "$host_rc" -gt 1 ]; then
+                fail_closed "Host input pathspec diff failed with exit $host_rc"
+              fi
             fi
           fi
           # What compiler/drive/skill_drift_tests.blood reads: the taught docs, the CLI tables
@@ -978,11 +976,13 @@ jobs:
           [ "${#own_tests[@]}" -gt 0 ] || { echo "::error::no test files found under compiler/own/"; exit 2; }
           echo "compiler/own: running ${#own_tests[@]} test file(s)"
           blood --read-only-store test --all-reaching "${own_tests[@]}"
-      # Every test file under compiler/ and std/ the PR (or merge group) edits, plus the sibling
-      # test file of every source it edits, minus what the steps above and the other jobs already
-      # run. For pull_request, the checkout is the PR's merge commit (one commit deep): its first
-      # parent is the base it merged onto (event base.sha fallback). For merge_group, use
-      # github.event.merge_group.base_sha, fetch it explicitly, and fail closed if empty or missing.
+      # Every test file under compiler/, std/, and scoped pkg/ trees reached by the PR (or merge
+      # group) via the compiler's reverse-dependency graph plus tools/ci-host-test-inputs.tsv,
+      # minus what the steps above and other jobs already run. Also runs the selector's self-tests
+      # and live discoverability coverage ratchet. For pull_request, the checkout is the PR's merge
+      # commit (one commit deep): its first parent is the base it merged onto (event base.sha
+      # fallback). For merge_group, use github.event.merge_group.base_sha, fetch it explicitly, and
+      # fail closed if empty or missing.
       - name: PR-touched compiler and std tests
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         timeout-minutes: 15
@@ -1026,6 +1026,8 @@ jobs:
           git diff --name-only "$base" HEAD > "$RUNNER_TEMP/pr-all-changed.txt"
           blood --read-only-store build --dev bdev.main -o "$RUNNER_TEMP/bdev"
           chmod +x "$RUNNER_TEMP/bdev"
+          blood --read-only-store test apps/bdev/ci/test_select_tests.blood
+          "$RUNNER_TEMP/bdev" ci select-tests --blood "$RUNNER_TEMP/stage1/blood" --check-coverage
           sel_args=(--os linux --blood "$RUNNER_TEMP/stage1/blood" --max-files 150)
           if [ "$OWN_FULL" = "true" ]; then sel_args+=(--own-full-covered); fi
           "$RUNNER_TEMP/bdev" ci select-tests "${sel_args[@]}" "$base" HEAD > "$RUNNER_TEMP/pr-tests.txt"

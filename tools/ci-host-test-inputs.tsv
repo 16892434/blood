@@ -1,8 +1,11 @@
-# tools/ci-host-test-inputs.tsv - host-level input roots for tests that reach repo files outside
-# static reachability (for example, copying `std/` into a scratch workspace via `drive_copy_std` or `copy_std_sources`).
+# tools/ci-host-test-inputs.tsv - mandatory input roots for tests that either:
+#   1. reach repo files outside static reachability (for example copying `std/` via `drive_copy_std`
+#      or `copy_std_sources`, native C/editor assets, or cross-platform TLS-root siblings), or
+#   2. are deep differential/e2e suites that must stay selected even when `--max-files` trims
+#      distant transitive reverse-dependency tiers.
 #
 # Read by `blood-dev ci select-tests` and CI `scope`. Blank lines and `#` comments are ignored.
-# Keep rows sorted by `test` in LC_ALL=C order.
+# Keep rows strictly sorted by `test` in LC_ALL=C order.
 #
 # Columns (tab-separated):
 #   test         repo-relative `.blood` test path under the selector's scoped roots
@@ -12,6 +15,8 @@
 # test	required_os	input_roots
 compiler/drive/all_first_failure_e2e_tests.blood	linux	std/**
 compiler/drive/asan_cache_e2e_tests.blood	linux	std/**
+compiler/drive/build/incremental_diff_tests.blood	any	compiler/drive/build/product/**,compiler/drive/env_knobs.blood,compiler/drive/session/checkout/**,compiler/drive/test_run/graph.blood,compiler/drive/test_run/replay.blood,compiler/drive/test_run/verdicts.blood,compiler/emit/build.blood,compiler/emit/cc/objcache.blood,compiler/emit/cc_digest.blood,compiler/emit/direct/bucket/buf_facts.blood,compiler/emit/direct/bucket/cache.blood,compiler/emit/direct/leaves.blood,compiler/emit/direct/leaves/**,compiler/emit/direct/publish.blood,compiler/emit/direct/receipt.blood,compiler/emit/direct/receipt/**,compiler/emit/frozen_ctx.blood,compiler/emit/object_receipt.blood,compiler/emit/shard/**,compiler/emit/std_archive.blood,compiler/emit/std_archive/**,compiler/emit/unit_ir_cache.blood,compiler/emit/unit_ir_cache/**,compiler/query/close.blood,compiler/query/close/**,compiler/query/closed_bundle.blood
+compiler/drive/build/ref_swap_tests.blood	any	compiler/drive/build/product/**,compiler/drive/env_knobs.blood,compiler/drive/session/checkout/**,compiler/drive/test_run/graph.blood,compiler/drive/test_run/replay.blood,compiler/drive/test_run/verdicts.blood,compiler/emit/build.blood,compiler/emit/cc/objcache.blood,compiler/emit/cc_digest.blood,compiler/emit/direct/bucket/buf_facts.blood,compiler/emit/direct/bucket/cache.blood,compiler/emit/direct/leaves.blood,compiler/emit/direct/leaves/**,compiler/emit/direct/publish.blood,compiler/emit/direct/receipt.blood,compiler/emit/direct/receipt/**,compiler/emit/frozen_ctx.blood,compiler/emit/object_receipt.blood,compiler/emit/shard/**,compiler/emit/std_archive.blood,compiler/emit/std_archive/**,compiler/emit/unit_ir_cache.blood,compiler/emit/unit_ir_cache/**,compiler/query/close.blood,compiler/query/close/**,compiler/query/closed_bundle.blood
 compiler/drive/build/targets_tests.blood	any	std/**
 compiler/drive/build_tests.blood	linux	std/**
 compiler/drive/chan_unwind_tests.blood	linux	std/**
@@ -24,8 +29,9 @@ compiler/drive/rt_step_edge_tests.blood	linux	std/**
 compiler/drive/stack_env_closure_tests.blood	linux	std/**
 compiler/drive/std_derive_vm_parity_tests.blood	linux	std/**
 compiler/drive/test_run/verdict_env_drift_tests.blood	any	compiler/**/*.blood,std/**/*.blood
-compiler/drive/vm_chars_const_e2e_tests.blood	linux	std/**
+compiler/drive/vm_chars_const_e2e_tests.blood	linux	std/**,compiler/eval/**
 compiler/drive/with_timeout_e2e_tests.blood	linux	std/**
+compiler/emit/cache_key_prop_tests.blood	any	compiler/bir/symbol_id.blood,compiler/emit/cc/ir.blood,compiler/emit/cc/objcache.blood,compiler/emit/cc_digest.blood,compiler/emit/dev/projection.blood,compiler/emit/direct/bucket/buf_facts.blood,compiler/emit/direct/bucket/cache.blood,compiler/emit/direct/bucket/global_buf.blood,compiler/emit/direct/leaves.blood,compiler/emit/direct/leaves/**,compiler/emit/frozen_ctx.blood,compiler/emit/glue.blood,compiler/emit/object_receipt.blood,compiler/emit/shard/**,compiler/emit/std_archive.blood,compiler/emit/std_archive/filter.blood,compiler/emit/types.blood,compiler/emit/unit_ir_cache.blood,compiler/emit/unit_ir_cache/**,compiler/query/closed_bundle.blood
 compiler/lint/cfg_facts_tests.blood	any	compiler/lint/**/*.blood
 compiler/lint/fake_test_tests.blood	any	compiler/lint/rules/landmines.blood,pkg/verify/**/*.blood
 compiler/syntax/editor_drift_tests.blood	any	compiler/syntax/parse/token/kinds.blood,editors/**,site/vendor/landing-base/src/highlight.ts
@@ -33,5 +39,8 @@ pkg/ui/terminal/kitty_transfer_tests.blood	any	pkg/ui/terminal/kitty_transfer.c
 std/crypto/secret_tests.blood	linux	std/**
 std/rt/sync_tests.blood	linux	std/**
 std/sync/shared_tests.blood	linux	std/**
+std/sys/darwin_tls_roots_tests.blood	any	std/sys/**/*tls_roots*.blood
+std/sys/pal/win/tls_roots_tests.blood	any	std/sys/**/*tls_roots*.blood
+std/sys/tls_roots_tests.blood	any	std/sys/**/*tls_roots*.blood
 std/tape_tests.blood	linux	std/**
 std/tasks_tests.blood	linux	std/**

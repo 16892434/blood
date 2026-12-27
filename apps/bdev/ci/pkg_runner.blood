@@ -42,12 +42,12 @@ pub struct CiPkgRow {
 }
 
 /// One listed test choice parsed from `blood --json test --list`, carrying its source `path`
-/// (empty on older compilers that omit `path`) and reverse-dependency `depth`.
+/// (empty when omitted by the receipt) and reverse-dependency `depth`.
 @derive(std.Eq, std.Show)
 priv struct CiListedChoice {
-    name: str,
-    path: str,
-    depth: u64,
+    priv name: str,
+    priv path: str,
+    priv depth: u64,
 }
 
 /// Parsed summary of a `blood --json test` receipt.

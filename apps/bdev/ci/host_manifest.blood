@@ -4,7 +4,7 @@
 /// Note: `apps/bdev/package.blood` stays within CI's minimal staged workspace (`std`, `pkg/binfmt`,
 /// `pkg/tar`, `apps/bdev`) and cannot import `pkg/regex` or `pkg/walk`, so glob matching uses a
 /// compact two-buffer DP matcher over compiled `CiGlobOp`s.
-namespace bdev;
+namespace bdev
 
 /// Target host OS selector for `tools/ci-host-test-inputs.tsv` filtering.
 @derive(std.Eq, std.Show, Copy)
@@ -49,8 +49,9 @@ priv fn ci_host_glob_byte_ok(b: u8) -> bool {
     ci_pkg_byte_safe(b) || b == '*'
 }
 
-/// Validates one comma-separated glob pattern from `input_roots`, reusing `ci_pkg_path_no_traversal`
-/// plus `[A-Za-z0-9._/*-]` character allowlisting.
+/// Validates one comma-separated glob pattern from `input_roots`, reusing
+/// `ci_pkg_path_no_traversal` plus `[A-Za-z0-9._/*-]` character allowlisting (rejecting `?`,
+/// `[`, `]`, `!`, `:`, and `\` so patterns match Git's `:(glob)` semantics identically).
 priv fn ci_host_root_valid(root: str) -> bool {
     if !ci_pkg_path_no_traversal(root) { return false }
     for i in 0u64..root.len() {
@@ -67,11 +68,13 @@ priv fn ci_host_is_blank_or_comment(line: str) -> bool {
 }
 
 /// Parses and validates `tools/ci-host-test-inputs.tsv` (`test<TAB>required_os<TAB>input_roots`).
-/// Rejects CR bytes, malformed column counts, unsafe/non-`.blood` test paths, duplicate test rows,
-/// invalid OS names, and invalid glob roots.
+/// Rejects CR bytes, malformed column counts, unsafe/non-`.blood` test paths, duplicate or
+/// out-of-order (non-`LC_ALL=C`) test rows, invalid OS names, and invalid glob roots.
 priv fn ci_host_parse_manifest(text: str, label: str) -> Result<Vec<CiHostRule>, str> {
     let out: Vec<CiHostRule> = []
     let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let prev_test: str = ""
+    let has_prev: bool = false
     let line_no: u64 = 0u64
     let n: u64 = text.len()
     let pos: u64 = 0u64
@@ -108,6 +111,11 @@ priv fn ci_host_parse_manifest(text: str, label: str) -> Result<Vec<CiHostRule>,
         if !seen.insert(test_path.clone()) {
             return .Err("${label}:${line_no}: duplicate test entry: ${test_path}")
         }
+        if has_prev && std.text.cmp(test_path, prev_test) is .Less {
+            return .Err("${label}:${line_no}: test rows must be sorted in LC_ALL=C order ('${test_path}' after '${prev_test}')")
+        }
+        has_prev = true
+        prev_test = test_path.clone()
         let required_os: CiHostOs = match ci_host_os_parse(os_raw) {
             .Ok(v) => v,
             .Err(e) => return .Err("${label}:${line_no}: ${e}"),
