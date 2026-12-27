@@ -102,7 +102,12 @@ pub fn br_host_init(work: str) -> BrHost needs { std.sys.Env, std.sys.Process } 
     users.push(std.sys.Env.var("LOGNAME") ?? "")
     users.push(std.sys.Env.var("SUDO_USER") ?? "")
     users.push(br_cmd_out(["id", "-un"]) ?? "")
-    let hostname: str = (try std.sys.Env.hostname()).ok() ?? ""
+    // `Env.hostname()` rejects non-UTF-8 POSIX nodenames with `IoKind.Invalid`; fall back to
+    // `uname -n` so lossy capture still preserves a valid short hostname for redaction.
+    let hostname: str = match (try std.sys.Env.hostname()) {
+        .Ok(h) => h,
+        .Err(_) => if std.os.windows() { "" } else { br_cmd_out(["uname", "-n"]) ?? "" },
+    }
     BrHost { work: work.clone(), home: std.sys.Env.var("HOME") ?? "", users, hostname }
 }
 
