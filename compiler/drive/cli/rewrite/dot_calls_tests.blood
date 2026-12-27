@@ -1,0 +1,354 @@
+/// End-to-end tests for lazy single-snapshot `CheckCore` `.Rename` receiver dot-call rewriting.
+namespace blood.drive
+
+priv fn run_rename_file(
+    mut disk: blood.drive_core.Disk,
+    ws: str,
+    db: str,
+    rules_path: str,
+    apply: Apply = .DryRun,
+    in_dirs: Vec<str> = [],
+) -> blood.diag.Rendered needs { std.os.Libc } {
+    run_rewrite_with(mut disk, .Compact, RewriteOptions {
+        target: .File { path: rules_path.clone(), from: .None },
+        apply,
+        dirty: .AllowDirty,
+        in_dirs: in_dirs.clone(),
+        root_override: .Some(ws.clone()),
+        db: db.clone(), db_explicit: true, db_from_flag: true,
+    })
+}
+
+test "rewrite .Rename rewrites typed method calls on inferred receivers and skips other targets" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-rewrite-dot-ok")?
+        defer { let _ = try tmp.close() }
+        let ws = "${tmp.path}/ws"
+        let db = "${tmp.path}/db"
+        b2b_put(ws, "workspace.blood", "Workspace {\n    members: [\"app\", \"other\"]\n}\n")
+        b2b_put(ws, "app/package.blood", "Package { name: \"app\" }\n")
+        b2b_put(ws, "app/lib.blood", """
+            namespace app
+            @derive(Copy)
+            pub struct Box { pub n: u64 }
+            pub fn make_box(n: u64) -> Box { Box { n } }
+            pub fn Box.cap(b: Box) -> u64 {
+                if b.n == 0u64 { 0u64 } else { Box { n: b.n - 1u64 }.cap() + 1u64 }
+            }
+            pub fn Box.pick<T>(b: Box, x: T) -> T { let _ = b; x }
+            pub fn Box.step(b: Box) -> Box { Box { n: b.n + 1u64 } }
+            pub fn Box.apply(b: Box, f: u64 -> u64) -> u64 { f(b.n) }
+            pub fn Box.left(b: Box) -> u64 { b.n }
+            pub fn Box.right(b: Box) -> u64 { b.n + 10u64 }
+
+            @derive(Copy)
+            pub struct Bag { pub n: u64 }
+            pub fn Bag.cap(g: Bag) -> u64 { g.n }
+
+            pub trait Sized { fn cap(x: Self) -> u64 }
+            @derive(Copy)
+            pub struct Jar { pub n: u64 }
+            impl Sized for Jar { fn cap(x: Jar) -> u64 { x.n } }
+
+            pub fn use_all(g: Bag, j: Jar) -> u64 {
+                let b = make_box(2u64)
+                let a = b
+                    // keep
+                    .cap(
+                        // arg
+                    )
+                let c = make_box(1u64).step().step().cap()
+                let d = b.pick<u64>(5u64)
+                let e = b.apply { v => v + 1u64 }
+                let s = b.left() + b.right()
+                a + c + d + e + s + g.cap() + j.cap()
+            }
+            """)
+        b2b_put(ws, "other/package.blood", "Package { name: \"other\", deps: [Dep { name: \"app\" }] }\n")
+        b2b_put(ws, "other/mod.blood", "namespace other\npub fn bag_only(g: app.Bag) -> u64 { g.cap() }\n")
+
+        let rules = "${tmp.path}/rules.blood"
+        b2b_put(tmp.path, "rules.blood", """
+            Migration {
+                rules: [
+                    .Rename { from: "app.Box.cap", to: "app.Box.capacity" }
+                    .Rename { from: "app.Box.pick", to: "app.Box.choose" }
+                    .Rename { from: "app.Box.step", to: "app.Box.next_box" }
+                    .Rename { from: "app.Box.apply", to: "app.Box.run_with" }
+                    .Rename { from: "app.Box.left", to: "app.Box.right" }
+                    .Rename { from: "app.Box.right", to: "app.Box.left" }
+                ]
+            }
+            """)
+        let disk = blood.drive_core.system_disk()
+        // `--in app` succeeds when `other/mod.blood` only calls `Bag.cap()` (not `Box.cap()`).
+        let res = run_rename_file(mut disk, ws, db, rules, .Commit, ["app"])
+        assert res.code == 0
+        assert !(std.sys.Fs.exists(db)?)
+        let out = b2b_read(ws, "app/lib.blood")
+        assert out.contains("pub fn Box.capacity(b: Box)")
+        assert out.contains("Box { n: b.n - 1u64 }.capacity() + 1u64")
+        assert out.contains("// keep\n        .capacity(\n            // arg\n        )")
+        assert out.contains("make_box(1u64).next_box().next_box().capacity()")
+        assert out.contains("b.choose<u64>(5u64)")
+        assert out.contains("b.run_with { v => v + 1u64 }")
+        assert out.contains("let s = b.right() + b.left()")
+        assert out.contains("g.cap() + j.cap()")
+        assert b2b_read(ws, "other/mod.blood").contains("g.cap()")
+
+        // `--in app` blocks when `other/mod.blood` actually calls the renamed local method.
+        b2b_put(ws, "other/mod.blood", "namespace other\npub fn box_use() -> u64 { app.make_box(1u64).capacity() }\n")
+        b2b_put(tmp.path, "rules2.blood", "Migration { rules: [.Rename { from: \"app.Box.capacity\", to: \"app.Box.size\" }] }\n")
+        let blocked = run_rename_file(mut disk, ws, db, "${tmp.path}/rules2.blood", .DryRun, ["app"])
+        assert blocked.code == 1
+        assert blocked.text.contains("outside `--in`")
+    }
+}
+
+test "rewrite .Rename supports paired owner moves and simultaneous same-leaf renames" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-rewrite-dot-pair")?
+        defer { let _ = try tmp.close() }
+        let ws = "${tmp.path}/ws"
+        let db = "${tmp.path}/db"
+        b2b_put(ws, "package.blood", "Package { name: \"app\" }\n")
+        b2b_put(ws, "src/lib.blood", """
+            namespace app
+            @derive(Copy)
+            pub struct Box { pub n: u64 }
+            pub fn Box.cap(b: Box) -> u64 { b.n }
+            pub fn Box.keep(b: Box) -> u64 { b.n }
+            @derive(Copy)
+            pub struct Bag { pub n: u64 }
+            pub fn Bag.cap(g: Bag) -> u64 { g.n }
+            pub fn both(b: Box, g: Bag) -> u64 { b.cap() + g.cap() + b.keep() }
+            """)
+        let disk = blood.drive_core.system_disk()
+
+        // Paired owner + renamed member + kept member + second type renamed to the same leaf.
+        b2b_put(tmp.path, "pair.blood", """
+            Migration {
+                rules: [
+                    .Rename { from: "app.Box", to: "app.Crate" }
+                    .Rename { from: "app.Box.cap", to: "app.Crate.capacity" }
+                    .Rename { from: "app.Box.keep", to: "app.Crate.keep" }
+                    .Rename { from: "app.Bag.cap", to: "app.Bag.capacity" }
+                ]
+            }
+            """)
+        let res = run_rename_file(mut disk, ws, db, "${tmp.path}/pair.blood", .Commit)
+        assert res.code == 0
+        let out = b2b_read(ws, "src/lib.blood")
+        assert out.contains("pub struct Crate")
+        assert out.contains("pub fn Crate.capacity(b: Crate)")
+        assert out.contains("pub fn Bag.capacity(g: Bag)")
+        assert out.contains("b.capacity() + g.capacity() + b.keep()")
+
+        // Renaming an owner while stranding its companion still blocks on a real call to it,
+        // and does not block when only another type's same-named method is called.
+        b2b_put(tmp.path, "strand.blood", "Migration { rules: [.Rename { from: \"app.Crate\", to: \"app.Chest\" }] }\n")
+        let s_blk = run_rename_file(mut disk, ws, db, "${tmp.path}/strand.blood", .DryRun)
+        assert s_blk.code == 1
+        assert s_blk.text.contains("may rely on companion")
+    }
+}
+
+test "rewrite .Rename fails closed on unchecked, cross-owner, trait, and shadowed dot calls" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-rewrite-dot-guard")?
+        defer { let _ = try tmp.close() }
+        let ws = "${tmp.path}/ws"
+        let db = "${tmp.path}/db"
+        b2b_put(ws, "package.blood", "Package { name: \"app\" }\n")
+        b2b_put(ws, "src/lib.blood", """
+            namespace app
+            @derive(Copy)
+            pub struct Box { pub n: u64 }
+            pub fn Box.old(b: Box) -> u64 { b.n }
+            priv fn Box.hidden(b: Box) -> u64 { b.n }
+            pub fn use_ok(b: Box) -> u64 { b.old() }
+            pub fn use_priv(b: Box) -> u64 { b.hidden() }
+            """)
+        let disk = blood.drive_core.system_disk()
+
+        // Reserved built-in member (`clone`) shadows companion.
+        b2b_put(tmp.path, "r_clone.blood", "Migration { rules: [.Rename { from: \"app.Box.old\", to: \"app.Box.clone\" }] }\n")
+        let rc = run_rename_file(mut disk, ws, db, "${tmp.path}/r_clone.blood")
+        assert rc.code == 1
+        assert rc.text.contains("reserved built-in receiver member")
+
+        // Existing `priv` companion at destination blocks as shadowed.
+        b2b_put(tmp.path, "r_priv.blood", "Migration { rules: [.Rename { from: \"app.Box.old\", to: \"app.Box.hidden\" }] }\n")
+        let rp = run_rename_file(mut disk, ws, db, "${tmp.path}/r_priv.blood")
+        assert rp.code == 1
+        assert rp.text.contains("shadowed")
+
+        // Unpaired cross-owner rename blocks on `Box.old()`.
+        b2b_put(tmp.path, "r_cross.blood", "Migration { rules: [.Rename { from: \"app.Box.old\", to: \"app.free_old\" }] }\n")
+        let rx = run_rename_file(mut disk, ws, db, "${tmp.path}/r_cross.blood")
+        assert rx.code == 1
+        assert rx.text.contains("changes owner without a paired owner move")
+
+        // Unchecked enclosing definition blocks.
+        b2b_put(ws, "src/bad.blood", "namespace app\npub fn broken(b: Box) -> u64 { let _: str = 1u64; b.old() }\n")
+        b2b_put(tmp.path, "r_ok.blood", "Migration { rules: [.Rename { from: \"app.Box.old\", to: \"app.Box.fresh\" }] }\n")
+        let ru = run_rename_file(mut disk, ws, db, "${tmp.path}/r_ok.blood")
+        assert ru.code == 1
+        assert ru.text.contains("did not type-check")
+        std.sys.Fs.remove("$ws/src/bad.blood")?
+
+        // Trait-namespace helper rename blocks when another `.fresh` member exists.
+        b2b_put(ws, "src/tr.blood", """
+            namespace app
+            pub trait Probe { fn tag(x: Self) -> u64 }
+            pub fn Probe.peek<T: Probe>(x: T) -> u64 { x.tag() }
+            impl Probe for Box { fn tag(x: Box) -> u64 { x.n } }
+            pub fn Box.fresh(b: Box) -> u64 { b.n }
+            pub fn call_peek<T: Probe>(b: T) -> u64 { b.peek() }
+            """)
+        b2b_put(tmp.path, "r_tr.blood", "Migration { rules: [.Rename { from: \"app.Probe.peek\", to: \"app.Probe.fresh\" }] }\n")
+        let rt = run_rename_file(mut disk, ws, db, "${tmp.path}/r_tr.blood")
+        assert rt.code == 1
+        assert rt.text.contains("trait helper rename")
+
+        // Trait-namespace helper rename succeeds when no other `.unique_peek` member exists.
+        b2b_put(tmp.path, "r_tr_ok.blood", "Migration { rules: [.Rename { from: \"app.Probe.peek\", to: \"app.Probe.unique_peek\" }] }\n")
+        let rto = run_rename_file(mut disk, ws, db, "${tmp.path}/r_tr_ok.blood")
+        assert rto.code == 0
+        assert rto.text.contains("b.unique_peek()")
+
+        // Renaming a trait without its helper companion keeps the stranded-companion blocker.
+        b2b_put(tmp.path, "r_tr_name.blood", "Migration { rules: [.Rename { from: \"app.Probe\", to: \"app.NewProbe\" }] }\n")
+        let rtn = run_rename_file(mut disk, ws, db, "${tmp.path}/r_tr_name.blood")
+        assert rtn.code == 1
+        assert rtn.text.contains("may rely on companion `app.Probe.peek`")
+    }
+}
+
+test "rewrite --to holds toolchain pin on retained .Rename dot-call notes and bumps when clean" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-rewrite-dot-pin")?
+        defer { let _ = try tmp.close() }
+        let ws = "${tmp.path}/ws"
+        let db = "${tmp.path}/db"
+        let migs = "${tmp.path}/migs"
+        b2b_put(ws, "package.blood", "Package {\n    name: \"app\"\n    toolchain: \"0.0.24\"\n}\n")
+        // `.Merge` into existing `Box.fresh` is non-blocking (emits a note when skipped).
+        b2b_put(ws, "src/lib.blood", """
+            namespace app
+            @derive(Copy)
+            pub struct Box { pub n: u64 }
+            pub fn Box.old(b: Box) -> u64 { b.n }
+            pub fn Box.fresh(b: Box) -> u64 { b.n }
+            pub fn ok_call(b: Box) -> u64 { b.old() }
+            pub fn bad_call(b: Box) -> u64 { let _: str = 1u64; b.old() }
+            """)
+        b2b_put(migs, "to-0.0.25.blood", "Migration { to: \"0.0.25\", rules: [.Rename { from: \"app.Box.old\", to: \"app.Box.fresh\" }] }\n")
+        let disk = blood.drive_core.system_disk()
+
+        let held = run_rewrite_with(mut disk, .Compact, RewriteOptions {
+            target: .To { version: "0.0.25", from: .None },
+            apply: .DryRun, dirty: .AllowDirty, in_dirs: [],
+            root_override: .Some(ws.clone()), migrations_dir_override: .Some(migs.clone()),
+            current_version: "0.0.25", db: db.clone(), db_explicit: true, db_from_flag: true,
+        })
+        assert held.code == 0
+        assert held.text.contains("b.fresh()")
+        assert held.text.contains("toolchain pin left at 0.0.24")
+        assert held.text.contains("unresolved or skipped receiver dot call")
+
+        // Once the unchecked caller is fixed, all dot calls rewrite and the pin bumps.
+        b2b_put(ws, "src/lib.blood", """
+            namespace app
+            @derive(Copy)
+            pub struct Box { pub n: u64 }
+            pub fn Box.old(b: Box) -> u64 { b.n }
+            pub fn Box.fresh(b: Box) -> u64 { b.n }
+            pub fn ok_call(b: Box) -> u64 { b.old() }
+            """)
+        let bumped = run_rewrite_with(mut disk, .Compact, RewriteOptions {
+            target: .To { version: "0.0.25", from: .None },
+            apply: .DryRun, dirty: .AllowDirty, in_dirs: [],
+            root_override: .Some(ws.clone()), migrations_dir_override: .Some(migs.clone()),
+            current_version: "0.0.25", db: db.clone(), db_explicit: true, db_from_flag: true,
+        })
+        assert bumped.code == 0
+        assert bumped.text.contains("b.fresh()")
+        assert bumped.text.contains("+    toolchain: \"0.0.25\"")
+        assert !bumped.text.contains("toolchain pin left at")
+    }
+}
+
+test "dot-call classifier fails closed on quote, ambiguous, retired, distinct-id, and slice/bytes" {
+    let names = blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: blood.resolve.std_prelude() }
+    let syms = ["app.Box", "app.Box.old", "std.slice.old", "std.bytes.old"]
+    for i in 0..syms.len() {
+        blood.Names.bind(mut names, syms[i], blood.Hash { a: i + 1, b: 0x444f54u64, c: 0, d: 0 })
+    }
+    let mig = blood.rewrite.Migration.parse("Migration { rules: [.Rename { from: \"app.Box.old\", to: \"app.Box.fresh\" }] }")?
+    let plan = blood.rewrite.Migration.Plan.new(mig) { full =>
+        match names.bindings.get_cloned(full) {
+            .Some(target) => .Some(blood.rewrite.Migration.Symbol { target, origin: .Workspace, scope: .Local })
+            .None => .None
+        }
+    }?
+    let src = "namespace app\npub fn f(b: Box) { let _ = b.old() }\n"
+    let unit = blood.rewrite.Migration.Unit { path: "src/a.blood", batch: "", trust: .Some(.User), scope: .Selected }
+    let sess = blood.rewrite.Migration.Session {}
+    let fp = plan.scan_file(src, unit, mut sess) { surf => (names.clone(), Vec.filled(surf.items.len(), .None)) }?
+    assert fp.dot_calls.len() == 1
+    let dc = fp.dot_calls[0].clone()
+    let key = CallSiteKey { path: "src/a.blood", lo: dc.call_lo, hi: dc.call_hi, member: "old" }
+
+    let pub_id = blood_core.DefId { hi: 1u64, lo: 1u64 }
+    let priv_id = blood_core.DefId { hi: 1u64, lo: 2u64 }
+    let other_id = blood_core.DefId { hi: 1u64, lo: 3u64 }
+    let pub_targets = Map.new<str, Vec<blood_core.DefId>>()
+    let any_targets = Set.new<str>()
+    let owner_kinds = Map.new<str, OwnerKind>()
+    owner_kinds.insert("app.Box", .Nominal)
+    let leaf_entries = Map.new<str, Vec<str>>()
+    leaf_entries.push_entry("fresh", "std.bytes.fresh")
+    let rule_dest_by_leaf = Map.new<str, Vec<str>>()
+    rule_dest_by_leaf.push_entry("trim", "std.slice.trim")
+    let index = MemberIndex {
+        entry_at: Map.new(), pub_targets, any_targets, dest_rows: Map.new(), owner_kinds,
+        leaf_entries, trait_op_leaves: Set.new(), local_move_from: Set.new(), rule_dest_by_leaf,
+    }
+
+    // Absent (retired-overlay) target stays `.Keep` even if `CheckCore` picked a fallback trait op.
+    let outcomes: std.BTreeMap<CallSiteKey, SiteOutcome> = std.BTreeMap.new()
+    outcomes.insert(key.clone(), .Resolved { symbol: "app.Tr.old", is_trait_op: true, target_id: other_id })
+    assert classify_call(index, outcomes, "src/a.blood", dc) == .Keep { reason: .None }
+
+    // Once live, `InQuote`, `Ambiguous`, `Unresolved`, and distinct `target_id` all fail closed.
+    index.pub_targets.push_entry("app.Box.old", pub_id)
+    let _ = index.any_targets.insert("app.Box.old")
+    outcomes.insert(key.clone(), .InQuote)
+    assert classify_call(index, outcomes, "src/a.blood", dc) is .Keep { reason: .Some(r) } && r.contains("inside a `quote` expression")
+    outcomes.insert(key.clone(), .Ambiguous)
+    assert classify_call(index, outcomes, "src/a.blood", dc) is .Keep { reason: .Some(r) } && r.contains("ambiguous")
+    outcomes.insert(key.clone(), .Unresolved)
+    assert classify_call(index, outcomes, "src/a.blood", dc) == .Keep { reason: .None }
+    outcomes.insert(key.clone(), .Resolved { symbol: "app.Box.old", is_trait_op: false, target_id: priv_id })
+    assert classify_call(index, outcomes, "src/a.blood", dc) is .Keep { reason: .Some(r) } && r.contains("non-public or distinct")
+    outcomes.insert(key.clone(), .Resolved { symbol: "app.Box.old", is_trait_op: true, target_id: pub_id })
+    assert classify_call(index, outcomes, "src/a.blood", dc) is .Keep { reason: .Some(r) } && r.contains("trait operation")
+    outcomes.insert(key.clone(), .Resolved { symbol: "app.Box.old", is_trait_op: false, target_id: pub_id })
+    assert classify_call(index, outcomes, "src/a.blood", dc) == .Rewrite
+
+    // `merge_site_outcome` collapses conflicting resolutions to `.Ambiguous` and keeps `.InQuote`.
+    merge_site_outcome(mut outcomes, key.clone(), .Resolved { symbol: "app.Bag.old", is_trait_op: false, target_id: other_id })
+    assert outcomes.get_cloned(key) == .Some(.Ambiguous)
+    merge_site_outcome(mut outcomes, key.clone(), .InQuote)
+    assert outcomes.get_cloned(key) == .Some(.InQuote)
+
+    // `std.slice` vs `std.bytes` precedence conflicts are rejected for both live and planned names.
+    assert check_dest_shadow(index, "std.slice.old", "std.slice.fresh", .Move) is .Some(s) && s.contains("std.bytes.fresh")
+    assert check_dest_shadow(index, "std.bytes.old", "std.bytes.trim", .Move) is .Some(s) && s.contains("std.slice.trim")
+    assert check_dest_shadow(index, "std.slice.old", "std.slice.unique_name", .Move) is .None
+}
