@@ -1,97 +1,135 @@
 /// Merge-base freeze ratchet for namespace-equals-path hygiene across production `.blood` files
-/// under `std/`, `pkg/`, `compiler/`, and `apps/`:
-///   - `namespace-path/multi-ns`: blocks new multi-namespace production files (and new namespaces
-///     added to existing multi-namespace files).
-///   - `namespace-path/mixed-dir`: blocks new mixed-namespace production directories (and new
+/// under `std/`, `pkg/`, `compiler/`, and `apps/` (`blood-dev ci ratchet-diff --ratchet
+/// namespace-path`; workflow wiring in `.github/workflows/ratchet-diff.yml` is a separate PR):
+///   - `namespace-path/multi-ns`: detects new multi-namespace production files (and new namespaces
+///     added to or swapped into existing multi-namespace files).
+///   - `namespace-path/mixed-dir`: detects new mixed-namespace production directories (and new
 ///     namespaces introduced into existing mixed directories).
 ///
-/// Uses a single-pass Blood-aware scanner (nested `/* ... */` comments, `//`, ordinary/triple/
-/// raw/byte/C/char literals with `${...}` and `$$` handling, and `{}`/`()`/`[]` depth tracking)
-/// and compares touched files/directories through `ratchet_diff_findings` with no static `.tsv`.
+/// Reuses `kz_lex_scan_bytes(..., KzLexMode.Blood, ...)` from `apps/bdev/kaizen/lex.blood` so this
+/// gate carries no separate literal/comment lexer (upstream-gap #8757 tracks enabling whole-repo
+/// `blood lint` across `pkg/` and `apps/` and exposing standalone `compiler/syntax/` lexing to the
+/// 5-member `build-bdev` workspace).
 namespace bdev;
 
 priv const NAMESPACE_PATH_RATCHET_RULE: str = "namespace-path"
 priv const NAMESPACE_PATH_MULTI_NS_RULE: str = "namespace-path/multi-ns"
 priv const NAMESPACE_PATH_MIXED_DIR_RULE: str = "namespace-path/mixed-dir"
+priv const NAMESPACE_PATH_ROOT_LABEL: str = "<root>"
 
-/// One top-level `namespace <dotted>` declaration found in a production `.blood` file.
+/// One distinct top-level namespace active in a production `.blood` file.
 @derive(std.Eq)
-priv struct NpDecl {
+priv struct NamespaceDecl {
     priv ns: str,
     priv line: u64,
 }
 
-/// Distinct top-level namespaces declared in one production `.blood` file.
-priv struct NpFileNamespaces {
+/// Distinct top-level namespaces collected for one production `.blood` file.
+priv struct FileNamespaces {
     priv path: str,
-    priv decls: Vec<NpDecl>,
+    priv decls: Vec<NamespaceDecl>,
 }
 
 @derive(Copy, std.Eq)
-priv enum NpStrKind {
-    Str,
-    Triple,
-    Plain,
-    PlainTriple,
+priv enum NamespaceHeaderState {
+    Idle,
+    ExpectFirst { kw_line: u64 },
+    AfterSegment { saw_newline: bool },
+    ExpectNext,
 }
 
-@derive(Copy)
-priv struct NpStrFrame {
-    priv kind: NpStrKind,
-    /// `-1` inside string text; `>= 0` inside `${...}` with that many nested `{` braces open.
-    priv depth: i64,
+/// Returns `true` when `path` contains a dot-segment (e.g. `.hidden/a.blood` or `pkg/.tmp.blood`),
+/// matching `manifest.blood` and `DiffScope.is_lint_path`.
+priv fn namespace_path_has_dot_segment(path: str) -> bool {
+    path.starts_with(".") || path.contains("/.")
 }
 
-/// Returns `true` when `path` is a production `.blood` source file governed by `namespace-path`
-/// (reusing `sh_is_counted_blood` while also excluding `*_spec.blood` and `*/workspace.blood`).
-priv fn np_is_prod_blood(path: str) -> bool {
+/// Returns `true` when `path` is a production `.blood` file governed by `namespace-path`
+/// (reusing `sh_is_counted_blood`, excluding `*_spec.blood` and dot-segment paths, while keeping
+/// nested `*/workspace.blood` eligible unless its contents open with `Workspace {`).
+priv fn namespace_path_is_prod_blood(path: str) -> bool {
     if !sh_is_counted_blood(path) { return false }
-    if path.ends_with("_spec.blood") || path.ends_with("/workspace.blood") {
+    if path.ends_with("_spec.blood") || namespace_path_has_dot_segment(path) {
         return false
     }
     true
 }
 
-/// Skips horizontal whitespace and single-line nested `/* ... */` comments on the current line.
-/// Returns `(next_pos, crossed_newline)`: when a block comment crosses a newline (or is unclosed),
-/// returns `(comment_start, true)` so callers can treat it as a newline terminator while the outer
-/// scanner still tracks exact line numbers through the comment body.
-priv fn np_skip_inline_ws(b: [u8], start: u64) -> (u64, bool) {
+/// Returns `true` when `c` is horizontal Blood trivia skipped by `compiler/syntax/parse/lex.blood`
+/// (`' '`, `'\t'`, VT `0x0B`, FF `0x0C`).
+priv fn namespace_path_is_hspace(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == 0x0bu8 || c == 0x0cu8
+}
+
+/// Skips an optional byte-0 UTF-8 BOM and byte-0 `#!` shebang line, matching `lex_script_start`
+/// in `compiler/syntax/parse/lex.blood`, returning `(byte_offset, 1-based line)`.
+priv fn namespace_path_script_start(b: [u8]) -> (u64, u64) {
+    let n: u64 = b.len()
+    let pos: u64 = 0u64
+    let line: u64 = 1u64
+    if n >= 3u64 && b[0u64] == 0xefu8 && b[1u64] == 0xbbu8 && b[2u64] == 0xbfu8 {
+        pos = 3u64
+    }
+    if pos + 1u64 < n && b[pos] == '#' && b[pos + 1u64] == '!' {
+        pos += 2u64
+        while pos < n && b[pos] != '\n' && b[pos] != '\r' { pos += 1u64 }
+        if pos < n {
+            if b[pos] == '\r' && pos + 1u64 < n && b[pos + 1u64] == '\n' {
+                pos += 2u64
+            } else {
+                pos += 1u64
+            }
+            line += 1u64
+        }
+    }
+    (pos, line)
+}
+
+priv fn namespace_path_skip_manifest_trivia(b: [u8], start: u64) -> u64 {
     let n: u64 = b.len()
     let i: u64 = start
     while i < n {
         let c: u8 = b[i]
-        if c == ' ' || c == '\t' || c == '\r' {
+        if namespace_path_is_hspace(c) || c == '\n' || c == '\r' {
             i += 1u64
             continue
         }
-        if c == '/' && i + 1u64 < n && b[i + 1u64] == '*' {
-            let comment_start: u64 = i
-            let depth: u64 = 1u64
+        if c == '/' && i + 1u64 < n && b[i + 1u64] == '/' {
             i += 2u64
-            while i < n && depth > 0u64 {
-                if b[i] == '\n' { return (comment_start, true) }
-                if b[i] == '/' && i + 1u64 < n && b[i + 1u64] == '*' {
-                    depth += 1u64
-                    i += 2u64
-                } else if b[i] == '*' && i + 1u64 < n && b[i + 1u64] == '/' {
-                    depth -= 1u64
-                    i += 2u64
-                } else {
-                    i += 1u64
-                }
-            }
-            if depth > 0u64 { return (comment_start, true) }
+            while i < n && b[i] != '\n' && b[i] != '\r' { i += 1u64 }
             continue
         }
         break
     }
-    (i, false)
+    i
 }
 
-/// Parses one namespace segment (`ident` or raw `r#ident`), stripping `r#` so `std.r#test` and
-/// `std.test` normalize to the same namespace name (matching `compiler/syntax/parse.blood`).
-priv fn np_parse_segment(b: [u8], start: u64) -> Option<(str, u64)> {
+/// Matches `is_workspace_manifest_text` (`compiler/syntax/parse/lex.blood`): returns `true` when
+/// `source` begins with `Workspace {` or `.Workspace {` after optional BOM/shebang and trivia.
+priv fn namespace_path_is_workspace_manifest(source: str) -> bool {
+    let b: [u8] = source
+    let n: u64 = b.len()
+    let start: (u64, u64) = namespace_path_script_start(b)
+    let i: u64 = namespace_path_skip_manifest_trivia(b, start.0)
+    if i < n && b[i] == '.' {
+        i = namespace_path_skip_manifest_trivia(b, i + 1u64)
+    }
+    if i + 9u64 > n || !kz_has_at(b, i, "Workspace") { return false }
+    let after: u64 = i + 9u64
+    if after < n && kz_isword(b[after]) { return false }
+    let brace: u64 = namespace_path_skip_manifest_trivia(b, after)
+    brace < n && b[brace] == '{'
+}
+
+/// Inherited lexical namespace for items preceding any explicit `namespace` declaration, matching
+/// `unit_default_ns` (`compiler/resolve/names.blood`).
+priv fn namespace_path_default_ns(path: str) -> str {
+    if path.starts_with("std/") { "std" } else { NAMESPACE_PATH_ROOT_LABEL }
+}
+
+/// Parses one identifier segment (`ident` or `r#ident`), stripping `r#` so `std.r#test` and
+/// `std.test` normalize identically (matching `compiler/syntax/parse.blood`).
+priv fn namespace_path_parse_segment(b: [u8], start: u64) -> Option<(str, u64)> {
     let n: u64 = b.len()
     if start >= n { return .None }
     let seg_start: u64 = start
@@ -101,230 +139,132 @@ priv fn np_parse_segment(b: [u8], start: u64) -> Option<(str, u64)> {
         return .None
     }
     let j: u64 = seg_start + 1u64
-    while j < n && kz_isword(b[j]) {
-        j += 1u64
-    }
+    while j < n && kz_isword(b[j]) { j += 1u64 }
     let seg: str = std.text.from_utf8_lossy(b[seg_start..j])
     .Some((seg, j))
 }
 
-/// Parses `<seg>(.<seg>)*` after the `namespace` keyword on one line, requiring a valid Blood
-/// namespace terminator (`;`, `//`, `\n`, or EOF) matching `compiler/syntax/parse.blood:249`.
-priv fn np_parse_decl_name(b: [u8], after_kw: u64) -> Option<(str, u64)> {
-    let ws0: (u64, bool) = np_skip_inline_ws(b, after_kw)
-    if ws0.1 { return .None }
-    let .Some(first) = np_parse_segment(b, ws0.0) else { return .None }
-    let out: str = first.0
-    let i: u64 = first.1
-    let saw_nl: bool = false
-    loop {
-        let ws1: (u64, bool) = np_skip_inline_ws(b, i)
-        if ws1.1 {
-            i = ws1.0
-            saw_nl = true
-            break
-        }
-        if ws1.0 >= b.len() || b[ws1.0] != '.' {
-            i = ws1.0
-            break
-        }
-        let ws2: (u64, bool) = np_skip_inline_ws(b, ws1.0 + 1u64)
-        if ws2.1 { return .None }
-        let .Some(seg) = np_parse_segment(b, ws2.0) else { return .None }
-        out.push(".")
-        out.push(seg.0)
-        i = seg.1
+priv fn namespace_path_record_ns(
+    ns: str,
+    line: u64,
+    mut seen: std.BTreeSet<str>,
+    mut out: Vec<NamespaceDecl>,
+) {
+    if !seen.contains(ns) {
+        let _ = seen.insert(ns.clone())
+        out.push(NamespaceDecl { ns: ns.clone(), line })
     }
-    if saw_nl || i >= b.len() || b[i] == '\n' {
-        return .Some((out, i))
-    }
-    if b[i] == ';' {
-        return .Some((out, i + 1u64))
-    }
-    if b[i] == '/' && i + 1u64 < b.len() && b[i + 1u64] == '/' {
-        return .Some((out, i))
-    }
-    .None
 }
 
-/// Extracts distinct top-level `namespace <dotted>` declarations from Blood `source` in
-/// first-seen order (preserving the 1-based line of each namespace's first declaration).
-priv fn np_scan_file_namespaces(source: str) -> Vec<NpDecl> {
-    let b: [u8] = source
-    let n: u64 = b.len()
-    let out: Vec<NpDecl> = []
-    let seen: Set<str> = Set.new<str>()
+/// Extracts distinct top-level namespaces active in production Blood file `path` using
+/// `kz_lex_scan_bytes(..., KzLexMode.Blood, ...)`:
+/// - Skips nested `*/workspace.blood` files whose contents are genuine `Workspace {` manifests.
+/// - Handles byte-0 BOM, `#!` shebang, `\r\n`/`\n`/bare `\r` line breaks, VT/FF trivia, and
+///   multiline `namespace` headers (`namespace foo\n.bar;`, `namespace foo.\nbar;`, etc.).
+/// - Records the inherited default namespace (`"std"` under `std/`, `"<root>"` elsewhere) when
+///   top-level code precedes any explicit `namespace` declaration.
+/// - Fails closed (`.Err`) if EOF is reached inside an unterminated string literal.
+priv fn namespace_path_scan_file(path: str, source: str) -> Result<Vec<NamespaceDecl>, str> {
+    if path.ends_with("/workspace.blood") && namespace_path_is_workspace_manifest(source) {
+        return .Ok([])
+    }
+    let raw: [u8] = source
+    let n: u64 = raw.len()
+    let start_pos: (u64, u64) = namespace_path_script_start(raw)
+    let pos: u64 = start_pos.0
+    let line: u64 = start_pos.1
 
-    let line: u64 = 1u64
-    let block_depth: u64 = 0u64
-    let in_line_comment: bool = false
-    let in_raw: bool = false
-    let raw_hashes: u64 = 0u64
-    let raw_quotes: u64 = 1u64
-    let frames: Vec<NpStrFrame> = []
+    let lex: KzLexState = kz_lex_state()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let out: Vec<NamespaceDecl> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let default_ns: str = namespace_path_default_ns(path)
 
     let bdepth: u64 = 0u64
     let pdepth: u64 = 0u64
     let sdepth: u64 = 0u64
     let stmt_start: bool = true
     let after_dot: bool = false
+    let saw_explicit_ns: bool = false
+    let header: NamespaceHeaderState = .Idle
+    let cur_ns: str = ""
+    let cur_line: u64 = 0u64
 
-    let i: u64 = 0u64
-    while i < n {
-        let c: u8 = b[i]
-        let d: u8 = if i + 1u64 < n { b[i + 1u64] } else { 0u8 }
-
-        if in_line_comment {
-            if c == '\n' {
-                in_line_comment = false
-                line += 1u64
-                if frames.len() == 0u64 && bdepth == 0u64 && pdepth == 0u64 && sdepth == 0u64 && !after_dot {
-                    stmt_start = true
-                }
-            }
-            i += 1u64
-            continue
-        }
-
-        if block_depth > 0u64 {
-            if c == '\n' {
-                line += 1u64
-                i += 1u64
-            } else if c == '/' && d == '*' {
-                block_depth += 1u64
-                i += 2u64
-            } else if c == '*' && d == '/' {
-                block_depth -= 1u64
-                i += 2u64
-            } else {
-                i += 1u64
-            }
-            continue
-        }
-
-        if in_raw {
-            if c == '\n' {
-                line += 1u64
-                i += 1u64
-                continue
-            }
-            if c == '"' {
-                if raw_quotes >= 3u64 {
-                    let q: u64 = i
-                    while q < n && b[q] == '"' { q += 1u64 }
-                    if q - i == raw_quotes { in_raw = false }
-                    i = q
-                    continue
-                }
-                let k: u64 = 0u64
-                while k < raw_hashes && i + 1u64 + k < n && b[i + 1u64 + k] == '#' {
-                    k += 1u64
-                }
-                if k == raw_hashes {
-                    in_raw = false
-                    i = i + 1u64 + k
-                    continue
-                }
-            }
-            i += 1u64
-            continue
-        }
-
-        let top: u64 = frames.len()
-        if top > 0u64 && frames[top - 1u64].depth < 0i64 {
-            let kind: NpStrKind = frames[top - 1u64].kind
-            let can_interp: bool = kind is .Str || kind is .Triple
-            let is_triple: bool = kind is .Triple || kind is .PlainTriple
-            if c == '\n' {
-                line += 1u64
-                i += 1u64
-            } else if c == '\\' && i + 1u64 < n {
-                if d == '\n' { line += 1u64 }
-                i += 2u64
-            } else if can_interp && c == '$' && d == '$' {
-                i += 2u64
-            } else if can_interp && c == '$' && d == '{' {
-                frames[top - 1u64].depth = 0i64
-                i += 2u64
-            } else if is_triple && kz_has_at(b, i, "\"\"\"") {
-                frames.truncate(top - 1u64)
-                i += 3u64
-            } else if !is_triple && c == '"' {
-                frames.truncate(top - 1u64)
-                i += 1u64
-            } else {
-                i += 1u64
-            }
-            continue
-        }
-
-        if c == '\n' {
-            line += 1u64
-            if top == 0u64 && bdepth == 0u64 && pdepth == 0u64 && sdepth == 0u64 && !after_dot {
-                stmt_start = true
-            }
-            i += 1u64
-            continue
-        }
-        if c == ' ' || c == '\t' || c == '\r' {
-            i += 1u64
-            continue
-        }
-        if c == '/' && d == '/' {
-            in_line_comment = true
-            i += 2u64
-            continue
-        }
-        if c == '/' && d == '*' {
-            block_depth = 1u64
-            i += 2u64
-            continue
-        }
-        if c == '"' {
-            stmt_start = false
-            after_dot = false
-            if kz_has_at(b, i, "\"\"\"") {
-                frames.push(NpStrFrame { kind: .Triple, depth: -1i64 })
-                i += 3u64
-            } else {
-                frames.push(NpStrFrame { kind: .Str, depth: -1i64 })
-                i += 1u64
-            }
-            continue
-        }
-        if c == '\'' {
-            stmt_start = false
-            after_dot = false
-            i += 1u64
-            while i < n && b[i] != '\n' {
-                if b[i] == '\\' && i + 1u64 < n {
-                    if b[i + 1u64] == '\n' { break }
-                    i += 2u64
-                    continue
-                }
-                let ch: u8 = b[i]
-                i += 1u64
-                if ch == '\'' { break }
-            }
-            continue
-        }
-        if top > 0u64 {
-            if c == '{' {
-                frames[top - 1u64].depth = frames[top - 1u64].depth + 1i64
-                i += 1u64
-                continue
-            }
-            if c == '}' {
-                let fd: i64 = frames[top - 1u64].depth
-                frames[top - 1u64].depth = if fd == 0i64 { -1i64 } else { fd - 1i64 }
-                i += 1u64
-                continue
-            }
+    while pos < n {
+        let end: u64 = pos
+        while end < n && raw[end] != '\n' && raw[end] != '\r' { end += 1u64 }
+        let next_pos: u64 = if end < n {
+            if raw[end] == '\r' && end + 1u64 < n && raw[end + 1u64] == '\n' { end + 2u64 } else { end + 1u64 }
         } else {
-            if c == '{' {
-                bdepth += 1u64
-                stmt_start = false
+            n
+        }
+        buf.clear()
+        kz_lex_scan_bytes(mut lex, raw[pos..end], KzLexMode.Blood, mut buf)
+        let code: [u8] = buf.view_of()
+        let m: u64 = code.len()
+        let i: u64 = 0u64
+        while i < m {
+            let c: u8 = code[i]
+            if namespace_path_is_hspace(c) {
+                i += 1u64
+                continue
+            }
+            match header {
+                .ExpectFirst { kw_line } => {
+                    if namespace_path_parse_segment(code, i) is .Some(seg) {
+                        cur_ns = seg.0
+                        cur_line = kw_line
+                        header = .AfterSegment { saw_newline: false }
+                        i = seg.1
+                        continue
+                    }
+                    header = .Idle
+                    stmt_start = false
+                },
+                .AfterSegment { saw_newline } => {
+                    if c == '.' {
+                        header = .ExpectNext
+                        i += 1u64
+                        continue
+                    }
+                    if c == ';' {
+                        namespace_path_record_ns(cur_ns, cur_line, mut seen, mut out)
+                        saw_explicit_ns = true
+                        header = .Idle
+                        stmt_start = true
+                        after_dot = false
+                        i += 1u64
+                        continue
+                    }
+                    if saw_newline {
+                        namespace_path_record_ns(cur_ns, cur_line, mut seen, mut out)
+                        saw_explicit_ns = true
+                        header = .Idle
+                        stmt_start = true
+                        after_dot = false
+                        continue
+                    }
+                    header = .Idle
+                    stmt_start = false
+                },
+                .ExpectNext => {
+                    if namespace_path_parse_segment(code, i) is .Some(seg) {
+                        cur_ns.push(".")
+                        cur_ns.push(seg.0)
+                        header = .AfterSegment { saw_newline: false }
+                        i = seg.1
+                        continue
+                    }
+                    header = .Idle
+                    stmt_start = false
+                },
+                .Idle => (),
+            }
+
+            let at_top: bool = bdepth == 0u64 && pdepth == 0u64 && sdepth == 0u64
+            if c == ';' {
                 after_dot = false
+                stmt_start = at_top
                 i += 1u64
                 continue
             }
@@ -335,149 +275,76 @@ priv fn np_scan_file_namespaces(source: str) -> Vec<NpDecl> {
                 i += 1u64
                 continue
             }
-            if c == '(' {
-                pdepth += 1u64
+            if c == ')' || c == ']' {
+                if c == ')' && pdepth > 0u64 { pdepth -= 1u64 }
+                if c == ']' && sdepth > 0u64 { sdepth -= 1u64 }
                 stmt_start = false
                 after_dot = false
                 i += 1u64
                 continue
             }
-            if c == ')' {
-                if pdepth > 0u64 { pdepth -= 1u64 }
-                stmt_start = false
-                after_dot = false
-                i += 1u64
-                continue
-            }
-            if c == '[' {
-                sdepth += 1u64
-                stmt_start = false
-                after_dot = false
-                i += 1u64
-                continue
-            }
-            if c == ']' {
-                if sdepth > 0u64 { sdepth -= 1u64 }
-                stmt_start = false
-                after_dot = false
-                i += 1u64
-                continue
-            }
-            if c == ';' {
-                after_dot = false
-                stmt_start = bdepth == 0u64 && pdepth == 0u64 && sdepth == 0u64
-                i += 1u64
-                continue
-            }
-            if c == '.' {
-                stmt_start = false
-                after_dot = true
-                i += 1u64
-                continue
-            }
-        }
-
-        if kz_is_ident_start(c) {
-            // Raw strings (`r#"..."#`, `r"""..."""`, `br#"..."#`) and byte/C strings (`b"..."`, `c"..."`).
-            if (c == 'b' || c == 'c') && d == '"' {
-                stmt_start = false
-                after_dot = false
-                if kz_has_at(b, i + 1u64, "\"\"\"") {
-                    frames.push(NpStrFrame { kind: .PlainTriple, depth: -1i64 })
-                    i += 4u64
-                } else {
-                    frames.push(NpStrFrame { kind: .Plain, depth: -1i64 })
-                    i += 2u64
-                }
-                continue
-            }
-            if c == 'r' || (c == 'b' && d == 'r') {
-                let rpos: u64 = if c == 'b' { i + 2u64 } else { i + 1u64 }
-                let k: u64 = rpos
-                while k < n && b[k] == '#' { k += 1u64 }
-                if k < n && b[k] == '"' {
-                    stmt_start = false
-                    after_dot = false
-                    let nh: u64 = k - rpos
-                    if nh == 0u64 {
-                        let q: u64 = k
-                        while q < n && b[q] == '"' { q += 1u64 }
-                        if q - k == 2u64 {
-                            i = q
-                            continue
-                        }
-                        if q - k >= 3u64 {
-                            in_raw = true
-                            raw_hashes = 0u64
-                            raw_quotes = q - k
-                            i = q
-                            continue
-                        }
-                    }
-                    in_raw = true
-                    raw_hashes = nh
-                    raw_quotes = 1u64
-                    i = k + 1u64
+            if kz_is_ident_start(c) {
+                let is_raw: bool = c == 'r' && i + 2u64 < m && code[i + 1u64] == '#' && kz_is_ident_start(code[i + 2u64])
+                let j: u64 = if is_raw { i + 3u64 } else { i + 1u64 }
+                while j < m && kz_isword(code[j]) { j += 1u64 }
+                if at_top && !is_raw && !after_dot && stmt_start
+                    && j - i == 9u64 && kz_has_at(code, i, "namespace")
+                {
+                    header = .ExpectFirst { kw_line: line }
+                    i = j
                     continue
                 }
+                if at_top && !saw_explicit_ns { namespace_path_record_ns(default_ns, line, mut seen, mut out) }
+                stmt_start = false
+                after_dot = false
+                i = j
+                continue
             }
-            let is_raw_ident: bool = c == 'r' && i + 2u64 < n && d == '#' && kz_is_ident_start(b[i + 2u64])
-            let j: u64 = if is_raw_ident { i + 3u64 } else { i + 1u64 }
-            while j < n && kz_isword(b[j]) { j += 1u64 }
-            if top == 0u64 && !is_raw_ident && !after_dot && stmt_start
-                && bdepth == 0u64 && pdepth == 0u64 && sdepth == 0u64
-                && j - i == 9u64 && kz_has_at(b, i, "namespace")
-            {
-                if np_parse_decl_name(b, j) is .Some(parsed) {
-                    if !seen.contains(parsed.0) {
-                        let _ = seen.insert(parsed.0.clone())
-                        out.push(NpDecl { ns: parsed.0, line })
-                    }
-                    i = parsed.1
-                    stmt_start = true
-                    after_dot = false
-                    continue
-                }
+            if at_top && !saw_explicit_ns && c != '.' {
+                namespace_path_record_ns(default_ns, line, mut seen, mut out)
             }
+            if c == '{' { bdepth += 1u64 }
+            else if c == '(' { pdepth += 1u64 }
+            else if c == '[' { sdepth += 1u64 }
+            after_dot = c == '.'
             stmt_start = false
-            after_dot = false
-            i = j
-            continue
+            i += 1u64
         }
 
-        stmt_start = false
-        after_dot = false
-        i += 1u64
+        if end < n {
+            if header is .AfterSegment { .. } {
+                header = .AfterSegment { saw_newline: true }
+            } else if !kz_lex_unterminated(lex) && header is .Idle && bdepth == 0u64 && pdepth == 0u64 && sdepth == 0u64 && !after_dot {
+                stmt_start = true
+            }
+        }
+        pos = next_pos
+        line += 1u64
     }
-    out
-}
 
-priv fn np_join_names(names: [str]) -> str {
-    let out: str = ""
-    let i: u64 = 0u64
-    while i < names.len() {
-        if i > 0u64 { out.push(", ") }
-        out.push(names[i])
-        i += 1u64
+    if kz_lex_unterminated(lex) {
+        return .Err("${path}: unterminated string literal")
     }
-    out
+    if header is .AfterSegment { .. } {
+        namespace_path_record_ns(cur_ns, cur_line, mut seen, mut out)
+    }
+    .Ok(out)
 }
 
 /// Converts scanned file namespaces into `namespace-path/multi-ns` and `namespace-path/mixed-dir`
 /// ratchet findings (one finding per distinct namespace inside a violating file or directory) so
-/// `ratchet_diff_findings` blocks both brand-new violations and newly introduced namespaces in
-/// already-violating files/directories while allowing reductions and clean renames.
-priv fn np_build_findings(entries: [NpFileNamespaces]) -> Vec<RatchetFinding> {
+/// `ratchet_diff_findings` catches brand-new violations and newly introduced or swapped namespaces
+/// while allowing edits, reductions, file renames, and pure directory renames.
+priv fn namespace_path_build_findings(entries: [FileNamespaces]) -> Vec<RatchetFinding> {
     let findings: Vec<RatchetFinding> = []
-    let dir_names: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
-    let dirs: Vec<str> = []
+    let dir_pairs: Vec<str> = []
 
     for entry in entries {
         if entry.decls.len() > 1u64 {
             let ns_list: Vec<str> = Vec.with_capacity(entry.decls.len())
             for d in entry.decls.view_of() { ns_list.push(d.ns.clone()) }
             ci_sort_dedup(mut ns_list)
-            let summary: str = np_join_names(ns_list.view_of())
+            let summary: str = std.text.join(ns_list, ", ")
             let msg: str = "file declares ${entry.decls.len()} namespaces (${summary})"
             for d in entry.decls.view_of() {
                 findings.push(RatchetFinding {
@@ -491,49 +358,134 @@ priv fn np_build_findings(entries: [NpFileNamespaces]) -> Vec<RatchetFinding> {
         }
         let dir: str = std.path.parent(entry.path) ?? ""
         if dir.len() > 0u64 && entry.decls.len() > 0u64 {
-            let bucket: Vec<str> = match dir_names.get_cloned(dir) {
-                .Some(existing) => existing,
-                .None => {
-                    dirs.push(dir.clone())
-                    []
-                },
+            for d in entry.decls.view_of() {
+                dir_pairs.push("${dir}\t${d.ns}")
             }
-            for d in entry.decls.view_of() { bucket.push(d.ns.clone()) }
-            dir_names.insert_str_view(dir, bucket)
         }
     }
 
-    ci_sort_dedup(mut dirs)
-    for dir in dirs {
-        let .Some(raw_ns) = dir_names.get_cloned(dir) else { continue }
-        ci_sort_dedup(mut raw_ns)
-        if raw_ns.len() <= 1u64 { continue }
-        let summary: str = np_join_names(raw_ns.view_of())
-        let msg: str = "directory mixes ${raw_ns.len()} namespaces (${summary})"
-        for ns in raw_ns {
-            findings.push(RatchetFinding {
-                rule: NAMESPACE_PATH_MIXED_DIR_RULE,
-                file: dir.clone(),
-                definition: ns.clone(),
-                line: 0u64,
-                message: msg.clone(),
-            })
+    ci_sort_dedup(mut dir_pairs)
+    let i: u64 = 0u64
+    let total: u64 = dir_pairs.len()
+    while i < total {
+        let .Some(first) = (try std.text.split_once(dir_pairs[i], "\t")).ok() else {
+            i += 1u64
+            continue
         }
+        let dir: str = first.before
+        let ns_list: Vec<str> = [first.after]
+        let j: u64 = i + 1u64
+        while j < total {
+            let .Some(next) = (try std.text.split_once(dir_pairs[j], "\t")).ok() else { break }
+            if next.before != dir { break }
+            ns_list.push(next.after)
+            j += 1u64
+        }
+        if ns_list.len() > 1u64 {
+            let summary: str = std.text.join(ns_list, ", ")
+            let msg: str = "directory mixes ${ns_list.len()} namespaces (${summary})"
+            for ns in ns_list {
+                findings.push(RatchetFinding {
+                    rule: NAMESPACE_PATH_MIXED_DIR_RULE,
+                    file: dir.clone(),
+                    definition: ns.clone(),
+                    line: 0u64,
+                    message: msg.clone(),
+                })
+            }
+        }
+        i = j
     }
     findings
 }
 
 /// Filters `files` to production `.blood` files whose immediate parent directory is in
-/// `touched_dirs`, keeping `ratchet-diff --ratchet namespace-path` proportional to the PR diff.
-priv fn np_filter_touched_dir_files(files: [str], touched_dirs: Set<str>) -> Vec<str> {
+/// `touched_dirs`, validating each kept sibling path against control/traversal bytes.
+priv fn namespace_path_filter_touched_dir_files(
+    files: [str],
+    touched_dirs: std.BTreeSet<str>,
+) -> Result<Vec<str>, str> {
     let out: Vec<str> = []
     for f in files {
-        if !np_is_prod_blood(f) { continue }
+        if !namespace_path_is_prod_blood(f) { continue }
         let dir: str = std.path.parent(f) ?? ""
         if dir.len() > 0u64 && touched_dirs.contains(dir) {
+            if !ci_pkg_path_no_traversal(f) {
+                return .Err("invalid path in tree: ${std.text.fmt_quoted(f)}")
+            }
             out.push(f.clone())
         }
     }
     ci_sort_dedup(mut out)
+    .Ok(out)
+}
+
+/// Derives injective pure directory renames (`old_dir -> new_dir`) from file-level `renames` so a
+/// clean `git mv pkg/old pkg/new` of an already-mixed directory preserves its baseline credit for
+/// `namespace-path/mixed-dir` without granting credit to merges or partial splits.
+priv fn namespace_path_dir_renames(
+    base_scope: [str],
+    head_scope: [str],
+    renames: [PathRewrite],
+) -> Vec<PathRewrite> {
+    if renames.len() == 0u64 { return [] }
+    let file_to_dest_dir: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+    for r in renames {
+        let dest_dir: str = std.path.parent(r.to) ?? ""
+        if dest_dir.len() > 0u64 {
+            file_to_dest_dir.insert(r.from.clone(), dest_dir)
+        }
+    }
+    let base_dirs: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let head_dirs: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    for f in base_scope {
+        let dir: str = std.path.parent(f) ?? ""
+        if dir.len() > 0u64 { let _ = base_dirs.insert(dir) }
+    }
+    for f in head_scope {
+        let dir: str = std.path.parent(f) ?? ""
+        if dir.len() > 0u64 { let _ = head_dirs.insert(dir) }
+    }
+
+    let dir_target: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+    let candidates: Vec<str> = []
+    for f in base_scope {
+        let old_dir: str = std.path.parent(f) ?? ""
+        if old_dir.len() == 0u64 { continue }
+        let dest_dir: str = match file_to_dest_dir.get_cloned(f) {
+            .Some(d) => if d != old_dir { d } else { "" },
+            .None => "",
+        }
+        match dir_target.get_cloned(old_dir) {
+            .None => {
+                candidates.push(old_dir.clone())
+                dir_target.insert(old_dir, dest_dir)
+            },
+            .Some(prev) => {
+                if prev.len() > 0u64 && prev != dest_dir {
+                    dir_target.insert(old_dir, "")
+                }
+            },
+        }
+    }
+    ci_sort_dedup(mut candidates)
+
+    let dest_counts: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+    let valid_pairs: Vec<PathRewrite> = []
+    for old_dir in candidates {
+        if head_dirs.contains(old_dir) { continue }
+        let .Some(new_dir) = dir_target.get_cloned(old_dir) else { continue }
+        if new_dir.len() == 0u64 || base_dirs.contains(new_dir) { continue }
+        let prev_count: u64 = dest_counts.get_cloned(new_dir) ?? 0u64
+        dest_counts.insert(new_dir.clone(), prev_count + 1u64)
+        valid_pairs.push(PathRewrite { from: old_dir.clone(), to: new_dir })
+    }
+
+    let out: Vec<PathRewrite> = []
+    for pair in valid_pairs {
+        if (dest_counts.get_cloned(pair.to) ?? 0u64) == 1u64 {
+            out.push(PathRewrite { from: pair.from.clone(), to: pair.to.clone() })
+        }
+    }
     out
 }

@@ -1,120 +1,169 @@
 /// Unit and Git integration tests for `bdev ci ratchet-diff --ratchet namespace-path`.
 namespace bdev;
 
-priv fn npt_entry(path: str, src: str) -> NpFileNamespaces {
-    NpFileNamespaces { path: path.clone(), decls: np_scan_file_namespaces(src) }
+priv struct NamespacePathTestRepo {
+    priv root: str,
 }
 
-priv fn npt_git(root: str, args: [str]) needs { std.sys.Process } {
-    let run: CiRun = ci_git_exec(args, root, .None)
+priv fn NamespacePathTestRepo.git_out(repo: NamespacePathTestRepo, args: [str]) -> str needs { std.sys.Process, std.sys.ProcSys } {
+    let env: Vec<str> = ci_test_git_env()
+    let run: CiRun = ci_git_exec(args, repo.root, .Some(env.view_of()))
     assert run.spawned && run.code == 0u64
+    run.stdout
 }
 
-priv fn npt_write(root: str, rel: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let full: str = "${root}/${rel}"
+priv fn NamespacePathTestRepo.git(repo: NamespacePathTestRepo, args: [str]) needs { std.sys.Process, std.sys.ProcSys } {
+    let _ = repo.git_out(args)
+}
+
+priv fn NamespacePathTestRepo.write(
+    repo: NamespacePathTestRepo,
+    rel: str,
+    content: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full: str = "${repo.root}/${rel}"
     let dir: str = std.path.parent(full) ?? ""
     if dir.len() > 0u64 { std.sys.Fs.make_dir_all(dir)? }
     std.sys.Fs.write(full, std.bytes.of_str(content))?
 }
 
-priv fn npt_commit(root: str, msg: str) needs { std.sys.Process } {
-    npt_git(root, [
-        "-c", "user.name=Test", "-c", "user.email=test@example.com",
+priv fn NamespacePathTestRepo.commit(repo: NamespacePathTestRepo, msg: str) needs { std.sys.Process, std.sys.ProcSys } {
+    repo.git([
+        "-c", "user.name=Test",
+        "-c", "user.email=test@example.com",
+        "-c", "commit.gpgsign=false",
+        "-c", "core.hooksPath=/dev/null",
         "commit", "-q", "-m", msg.clone(),
     ])
 }
 
-test "np_scan_file_namespaces extracts top-level declarations, normalizes r#, and ignores comments/strings/bodies" {
-    let src: str = """
-        /// Doc comment:
-        /// namespace fake.doc;
-        /* block comment
-           /* nested comment: namespace fake.nested; */
-           namespace fake.block;
-        */
-        namespace std.r#test;
+priv fn namespace_path_test_entry(path: str, src: str) -> FileNamespaces {
+    let decls: Vec<NamespaceDecl> = match namespace_path_scan_file(path, src) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            []
+        },
+    }
+    FileNamespaces { path: path.clone(), decls }
+}
 
-        pub struct Pkg {
-            pub namespace: str,
-        }
+test "namespace_path_scan_file handles top-level Blood literals, multiline headers, BOM, shebang, bare CR, and r#" {
+    // Top-level Blood const literals (including unbalanced `}`, `${...}`, `$$`, `br"x\""` tagged string).
+    let top_lits: str = r##"
+/// Doc comment: namespace fake.doc;
+namespace std.r#test;
 
-        pub fn demo() -> str {
-            let namespace: str = "namespace fake.str;\n"
-            let raw: str = r#"
-        namespace fake.raw;
-        "#
-            let blk: str = \"""
-        namespace fake.triple;
-        \"""
-            let q = quote {
-                namespace fake.quote;
-            }
-            let x = Pkg { namespace: raw }
-            x.namespace
-        }
+pub const S1: str = "}\nnamespace fake.str;\n"
+pub const S2: str = r#"
+}
+namespace fake.raw;
+"#
+pub const S3: str = """
+}
+namespace fake.triple;
+$${namespace fake.dollar;}
+${ { 1u64 } }
+"""
+pub const S4: [u8] = b"namespace fake.bytes;\n"
+pub const S5: str = br"x\""
+pub const S6: u8 = '}'
 
-        // Mid-file switch without semicolon (newline-terminated)
-        namespace std.rt
-        pub fn helper() -> u64 { 1u64 }
-
-        // Duplicate normalized namespace (std.test == std.r#test) is deduplicated
-        namespace std.test;
-    """
-    let decls: Vec<NpDecl> = np_scan_file_namespaces(src)
+// Mid-file switch terminated by newline, plus duplicate normalized std.test == std.r#test.
+namespace std.rt
+pub fn helper() -> u64 { 1u64 }
+namespace std.test;
+"##
+    let .Ok(decls) = namespace_path_scan_file("std/demo.blood", top_lits) else { assert false; return }
     assert decls.len() == 2u64
     assert decls[0u64].ns == "std.test"
     assert decls[1u64].ns == "std.rt"
     assert decls[1u64].line > decls[0u64].line
 
-    // Same-line declarations, multiline block comment terminator, byte triple strings, and raw ident.
-    let extra: str = "namespace one.a; namespace one.b /* multi\nline */\npub const B: [u8] = b\"\"\"\nnamespace fake.bytes;\n\"\"\"\npub const R: u64 = r#namespace\n"
-    let extra_decls: Vec<NpDecl> = np_scan_file_namespaces(extra)
-    assert extra_decls.len() == 2u64
-    assert extra_decls[0u64].ns == "one.a" && extra_decls[0u64].line == 1u64
-    assert extra_decls[1u64].ns == "one.b" && extra_decls[1u64].line == 1u64
+    // Multiline and comment-split headers plus VT/FF whitespace match compiler/syntax/parse.blood.
+    let .Ok(ml1) = namespace_path_scan_file("pkg/a/x.blood", "namespace foo\n.bar;\npub fn g() -> u64 { 1u64 }\n") else { assert false; return }
+    assert ml1.len() == 1u64 && ml1[0u64].ns == "foo.bar"
 
-    // Non-declaration uses at top level are ignored.
-    let non_decl: str = "pub const X: u64 = 1u64\nnamespace: u64\nnamespace = 2u64\n"
-    assert np_scan_file_namespaces(non_decl).len() == 0u64
+    let .Ok(ml2) = namespace_path_scan_file("pkg/a/x.blood", "namespace foo // mid\n.bar;\n") else { assert false; return }
+    assert ml2.len() == 1u64 && ml2[0u64].ns == "foo.bar"
+
+    let .Ok(ml3) = namespace_path_scan_file("pkg/a/x.blood", "namespace foo.\nbar;\n") else { assert false; return }
+    assert ml3.len() == 1u64 && ml3[0u64].ns == "foo.bar"
+
+    let .Ok(ml4) = namespace_path_scan_file("pkg/a/x.blood", "namespace // c\nstray;\n") else { assert false; return }
+    assert ml4.len() == 1u64 && ml4[0u64].ns == "stray"
+
+    let .Ok(ml5) = namespace_path_scan_file("pkg/a/x.blood", "\x0bnamespace\x0cstray;\n") else { assert false; return }
+    assert ml5.len() == 1u64 && ml5[0u64].ns == "stray"
+
+    // Byte-0 UTF-8 BOM, byte-0 #! shebang with quote/brace, and bare \r line breaks.
+    let .Ok(bom) = namespace_path_scan_file("pkg/a/x.blood", "\u{FEFF}namespace stray;\n") else { assert false; return }
+    assert bom.len() == 1u64 && bom[0u64].ns == "stray"
+
+    let .Ok(shebang) = namespace_path_scan_file("pkg/a/x.blood", "#!/usr/bin/env -S blood \"{\nnamespace stray;\n") else { assert false; return }
+    assert shebang.len() == 1u64 && shebang[0u64].ns == "stray" && shebang[0u64].line == 2u64
+
+    let .Ok(cr) = namespace_path_scan_file("pkg/a/x.blood", "namespace a;\n// note\rnamespace b\rpub fn f() -> u64 { 1u64 }\n") else { assert false; return }
+    assert cr.len() == 2u64 && cr[0u64].ns == "a" && cr[1u64].ns == "b"
+
+    // Inherited default namespace for headerless files and pre-header items (std vs root).
+    let .Ok(std_hdrless) = namespace_path_scan_file("std/path/extra.blood", "pub fn extra() -> u64 { 1u64 }\n") else { assert false; return }
+    assert std_hdrless.len() == 1u64 && std_hdrless[0u64].ns == "std"
+
+    let .Ok(std_pre) = namespace_path_scan_file("std/path/mix.blood", "pub fn a() -> u64 { 1u64 }\nnamespace std.path;\npub fn b() -> u64 { 2u64 }\n") else { assert false; return }
+    assert std_pre.len() == 2u64 && std_pre[0u64].ns == "std" && std_pre[1u64].ns == "std.path"
+
+    let .Ok(pkg_hdrless) = namespace_path_scan_file("pkg/clean/extra.blood", "pub fn x() -> u64 { 1u64 }\n") else { assert false; return }
+    assert pkg_hdrless.len() == 1u64 && pkg_hdrless[0u64].ns == NAMESPACE_PATH_ROOT_LABEL
+
+    // Nested workspace.blood: skipped only when genuine `Workspace {` manifest, scanned as module otherwise.
+    let .Ok(ws_man) = namespace_path_scan_file("pkg/foo/workspace.blood", "// manifest\nWorkspace { members: [] }\n") else { assert false; return }
+    assert ws_man.len() == 0u64
+
+    let .Ok(ws_mod) = namespace_path_scan_file("pkg/foo/workspace.blood", "namespace stray;\npub fn f() -> u64 { 1u64 }\n") else { assert false; return }
+    assert ws_mod.len() == 1u64 && ws_mod[0u64].ns == "stray"
+
+    // Unterminated string literal fails closed.
+    assert namespace_path_scan_file("pkg/a/bad.blood", "namespace a;\npub const S: str = \"unclosed\n") is .Err(_)
 }
 
-test "np_is_prod_blood scopes to std/pkg/compiler/apps non-test production files" {
-    assert np_is_prod_blood("std/vec.blood")
-    assert np_is_prod_blood("pkg/http/server.blood")
-    assert np_is_prod_blood("compiler/check/sig.blood")
-    assert np_is_prod_blood("apps/bdev/main.blood")
-    assert !np_is_prod_blood("std/vec_tests.blood")
-    assert !np_is_prod_blood("compiler/drive/cli_verdict_test.blood")
-    assert !np_is_prod_blood("compiler/bind_spec.blood")
-    assert !np_is_prod_blood("std/package.blood")
-    assert !np_is_prod_blood("pkg/foo/workspace.blood")
-    assert !np_is_prod_blood("pkg/foo/tests.blood")
-    assert !np_is_prod_blood("compiler/codec/tests/a.blood")
-    assert !np_is_prod_blood("compiler/std_tests/a.blood")
-    assert !np_is_prod_blood("pkg/ui/examples/demo.blood")
-    assert !np_is_prod_blood("tools/foo/main.blood")
+test "namespace_path_is_prod_blood scopes to std/pkg/compiler/apps non-test production files" {
+    assert namespace_path_is_prod_blood("std/vec.blood")
+    assert namespace_path_is_prod_blood("pkg/http/server.blood")
+    assert namespace_path_is_prod_blood("pkg/foo/workspace.blood")
+    assert namespace_path_is_prod_blood("compiler/check/sig.blood")
+    assert namespace_path_is_prod_blood("apps/bdev/main.blood")
+    assert !namespace_path_is_prod_blood("std/vec_tests.blood")
+    assert !namespace_path_is_prod_blood("compiler/drive/cli_verdict_test.blood")
+    assert !namespace_path_is_prod_blood("compiler/bind_spec.blood")
+    assert !namespace_path_is_prod_blood("std/package.blood")
+    assert !namespace_path_is_prod_blood("pkg/foo/.hidden.blood")
+    assert !namespace_path_is_prod_blood("pkg/.tmp/a.blood")
+    assert !namespace_path_is_prod_blood("pkg/foo/tests.blood")
+    assert !namespace_path_is_prod_blood("compiler/codec/tests/a.blood")
+    assert !namespace_path_is_prod_blood("compiler/std_tests/a.blood")
+    assert !namespace_path_is_prod_blood("pkg/ui/examples/demo.blood")
+    assert !namespace_path_is_prod_blood("tools/foo/main.blood")
 }
 
-test "np_build_findings + ratchet_diff_findings blocks new multi-ns files, swaps, and mixed dirs while allowing renames and cleanup" {
-    // 1. Clean file -> multi-ns file fails; existing multi-ns unchanged passes; swap fails; cleanup resolves.
-    let base_multi: Vec<RatchetFinding> = np_build_findings([
-        npt_entry("std/a.blood", "namespace std;\n"),
-        npt_entry("std/legacy.blood", "namespace std;\nnamespace std.rt;\n"),
+test "namespace_path_build_findings + ratchet_diff_findings catches new multi-ns, swaps, and mixed dirs while allowing renames and cleanup" {
+    let base_multi: Vec<RatchetFinding> = namespace_path_build_findings([
+        namespace_path_test_entry("std/a.blood", "namespace std;\n"),
+        namespace_path_test_entry("std/legacy.blood", "namespace std;\nnamespace std.rt;\n"),
     ])
-    let head_same: Vec<RatchetFinding> = np_build_findings([
-        npt_entry("std/a.blood", "namespace std;\n"),
-        npt_entry("std/legacy.blood", "namespace std;\nnamespace std.rt;\n"),
+    let head_same: Vec<RatchetFinding> = namespace_path_build_findings([
+        namespace_path_test_entry("std/a.blood", "namespace std;\n"),
+        namespace_path_test_entry("std/legacy.blood", "namespace std;\nnamespace std.rt;\n"),
     ])
     let r_same: RatchetDiffReport = ratchet_diff_findings(base_multi.view_of(), head_same.view_of(), [], [])
     assert r_same.added == 0u64 && r_same.resolved == 0u64
 
-    let head_new_multi: Vec<RatchetFinding> = np_build_findings([
-        npt_entry("std/a.blood", "namespace std;\nnamespace std.extra;\n"),
-        npt_entry("std/legacy.blood", "namespace std;\nnamespace std.rt;\n"),
+    let head_new_multi: Vec<RatchetFinding> = namespace_path_build_findings([
+        namespace_path_test_entry("std/a.blood", "namespace std;\nnamespace std.extra;\n"),
+        namespace_path_test_entry("std/legacy.blood", "namespace std;\nnamespace std.rt;\n"),
     ])
     let r_new_multi: RatchetDiffReport = ratchet_diff_findings(base_multi.view_of(), head_new_multi.view_of(), [], [])
     assert r_new_multi.added == 3u64
-    // Both multi-ns findings on std/a.blood and the new std.extra in mixed dir std are reported.
     let saw_multi: bool = false
     let saw_mixed: bool = false
     for reg in r_new_multi.regressions {
@@ -123,18 +172,18 @@ test "np_build_findings + ratchet_diff_findings blocks new multi-ns files, swaps
     }
     assert saw_multi && saw_mixed
 
-    // Swapping std.rt -> std.other inside legacy.blood (same count 2) is still caught!
-    let head_swap: Vec<RatchetFinding> = np_build_findings([
-        npt_entry("std/a.blood", "namespace std;\n"),
-        npt_entry("std/legacy.blood", "namespace std;\nnamespace std.other;\n"),
+    // Swapping std.rt -> std.other inside legacy.blood (same count 2) is caught.
+    let head_swap: Vec<RatchetFinding> = namespace_path_build_findings([
+        namespace_path_test_entry("std/a.blood", "namespace std;\n"),
+        namespace_path_test_entry("std/legacy.blood", "namespace std;\nnamespace std.other;\n"),
     ])
     let r_swap: RatchetDiffReport = ratchet_diff_findings(base_multi.view_of(), head_swap.view_of(), [], [])
     assert r_swap.added == 2u64 && r_swap.resolved == 2u64
 
     // Renaming legacy.blood -> legacy_moved.blood in the same dir preserves baseline credit.
-    let head_ren: Vec<RatchetFinding> = np_build_findings([
-        npt_entry("std/a.blood", "namespace std;\n"),
-        npt_entry("std/legacy_moved.blood", "namespace std;\nnamespace std.rt;\n"),
+    let head_ren: Vec<RatchetFinding> = namespace_path_build_findings([
+        namespace_path_test_entry("std/a.blood", "namespace std;\n"),
+        namespace_path_test_entry("std/legacy_moved.blood", "namespace std;\nnamespace std.rt;\n"),
     ])
     let r_ren: RatchetDiffReport = ratchet_diff_findings(
         base_multi.view_of(),
@@ -145,70 +194,70 @@ test "np_build_findings + ratchet_diff_findings blocks new multi-ns files, swaps
     assert r_ren.added == 0u64 && r_ren.resolved == 0u64
 
     // Cleaning legacy.blood to single namespace resolves both multi-ns and mixed-dir debt.
-    let head_clean: Vec<RatchetFinding> = np_build_findings([
-        npt_entry("std/a.blood", "namespace std;\n"),
-        npt_entry("std/legacy.blood", "namespace std;\n"),
+    let head_clean: Vec<RatchetFinding> = namespace_path_build_findings([
+        namespace_path_test_entry("std/a.blood", "namespace std;\n"),
+        namespace_path_test_entry("std/legacy.blood", "namespace std;\n"),
     ])
     let r_clean: RatchetDiffReport = ratchet_diff_findings(base_multi.view_of(), head_clean.view_of(), [], [])
     assert r_clean.added == 0u64 && r_clean.resolved == 4u64
 }
 
-test "run_ci_ratchet_diff --ratchet namespace-path: worktree, commit, shadow, cleanup, and flag validation" {
+test "run_ci_ratchet_diff --ratchet namespace-path: worktree, commit, dir rename, symlink fail-closed, shadow, cleanup" {
     provide {
-        std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess,
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.ProcSys,
         std.sys.Stdio.Capture, std.sys.Clock.Live,
     } {
         let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bdevnp")?
         defer std.r#test.TempDir.close_quiet(move d)
         let root: str = std.r#test.TempDir.path(d)
-        let repo_root: str = "${root}/repo"
-        std.sys.Fs.make_dir_all(repo_root)?
-        npt_git(repo_root, ["init", "-q", "--object-format=sha1", "--template="])
+        let repo: NamespacePathTestRepo = NamespacePathTestRepo { root: "${root}/repo" }
+        std.sys.Fs.make_dir_all(repo.root)?
+        repo.git(["init", "-q", "--object-format=sha1", "--template="])
 
-        // Base repo: pkg/clean is single-namespace (clean); pkg/legacy is already mixed (a, b).
-        npt_write(repo_root, "pkg/clean/one.blood", "namespace clean;\npub fn one() -> u64 { 1u64 }\n")?
-        npt_write(repo_root, "pkg/legacy/a.blood", "namespace leg.a;\n")?
-        npt_write(repo_root, "pkg/legacy/b.blood", "namespace leg.b;\n")?
-        npt_git(repo_root, ["add", "."])
-        npt_commit(repo_root, "base")
-        npt_git(repo_root, ["branch", "-f", "base"])
+        // Base repo: pkg/clean is single-namespace (clean); pkg/legacy is already mixed (leg.a, leg.b).
+        repo.write("pkg/clean/one.blood", "namespace clean;\npub fn one() -> u64 { 1u64 }\n")?
+        repo.write("pkg/legacy/a.blood", "namespace leg.a;\n")?
+        repo.write("pkg/legacy/b.blood", "namespace leg.b;\n")?
+        repo.git(["add", "."])
+        repo.commit("base")
+        repo.git(["branch", "-f", "base"])
 
         // 0. Lint-only flags rejected with --ratchet namespace-path (exit 2).
         std.sys.Stdio.Capture.clear_stderr()
         assert run_ci_ratchet_diff([
             "--ratchet", "namespace-path", "--base", "base", "--scope", "pkg",
-            "--root", repo_root.clone(),
+            "--root", repo.root.clone(),
         ]) == 2u8
         assert (std.sys.Stdio.Capture.stderr_text()?).contains("lint options require --ratchet lint")
 
         // 1. No prod changes -> fast-path pass (0 -> 0).
-        npt_write(repo_root, "README.md", "docs only\n")?
+        repo.write("README.md", "docs only\n")?
         std.sys.Stdio.Capture.clear_stdout()
         assert run_ci_ratchet_diff([
             "--ratchet", "namespace-path", "--base", "base",
-            "--root", repo_root.clone(), "--json",
+            "--root", repo.root.clone(), "--json",
         ]) == 0u8
         let out_fast: str = std.sys.Stdio.Capture.stdout_text()?
         assert out_fast.contains("\"rule\": \"namespace-path\"")
         assert out_fast.contains("\"changed_files\": 0")
 
         // 2. Editing an existing file inside already-mixed pkg/legacy without adding a new ns passes.
-        npt_write(repo_root, "pkg/legacy/a.blood", "namespace leg.a;\npub fn keep() -> u64 { 2u64 }\n")?
+        repo.write("pkg/legacy/a.blood", "namespace leg.a;\npub fn keep() -> u64 { 2u64 }\n")?
         std.sys.Stdio.Capture.clear_stdout()
         assert run_ci_ratchet_diff([
             "--ratchet", "namespace-path", "--base", "base",
-            "--root", repo_root.clone(), "--json",
+            "--root", repo.root.clone(), "--json",
         ]) == 0u8
         let out_leg_ok: str = std.sys.Stdio.Capture.stdout_text()?
         assert out_leg_ok.contains("\"status\": \"pass\"")
         assert out_leg_ok.contains("\"added\": 0")
 
         // 3. Adding an untracked file with a conflicting namespace to pkg/clean fails (mixed-dir).
-        npt_write(repo_root, "pkg/clean/stray.blood", "namespace stray;\n")?
+        repo.write("pkg/clean/stray.blood", "namespace stray;\n")?
         std.sys.Stdio.Capture.clear_stdout()
         assert run_ci_ratchet_diff([
             "--ratchet", "namespace-path", "--base", "base",
-            "--root", repo_root.clone(), "--json",
+            "--root", repo.root.clone(), "--json",
         ]) == 1u8
         let out_mix: str = std.sys.Stdio.Capture.stdout_text()?
         assert out_mix.contains("\"namespace-path/mixed-dir\"")
@@ -219,42 +268,82 @@ test "run_ci_ratchet_diff --ratchet namespace-path: worktree, commit, shadow, cl
         std.sys.Stdio.Capture.clear_stdout()
         assert run_ci_ratchet_diff([
             "--ratchet", "namespace-path", "--base", "base",
-            "--root", repo_root.clone(), "--shadow", "--json",
+            "--root", repo.root.clone(), "--shadow", "--json",
         ]) == 0u8
         assert (std.sys.Stdio.Capture.stdout_text()?).contains("\"status\": \"shadow-fail\"")
 
         // 4. Fixing stray.blood to namespace clean; passes.
-        npt_write(repo_root, "pkg/clean/stray.blood", "namespace clean;\n")?
+        repo.write("pkg/clean/stray.blood", "namespace clean;\n")?
         std.sys.Stdio.Capture.clear_stdout()
         assert run_ci_ratchet_diff([
             "--ratchet", "namespace-path", "--base", "base",
-            "--root", repo_root.clone(), "--json",
+            "--root", repo.root.clone(), "--json",
         ]) == 0u8
         assert (std.sys.Stdio.Capture.stdout_text()?).contains("\"status\": \"pass\"")
 
-        // 5. Adding a 2nd namespace inside pkg/clean/one.blood fails both multi-ns and mixed-dir
-        //    in commit mode (--head), even if cleaned in the worktree afterward.
-        npt_write(repo_root, "pkg/clean/one.blood", "namespace clean;\nnamespace clean.extra;\n")?
-        npt_git(repo_root, ["add", "pkg/clean/one.blood", "pkg/clean/stray.blood"])
-        npt_commit(repo_root, "bad-multi")
-        npt_git(repo_root, ["branch", "-f", "bad_head"])
-        npt_write(repo_root, "pkg/clean/one.blood", "namespace clean;\n")?
+        // 5. Pure directory rename of an already-mixed directory preserves baseline credit, while
+        //    introducing a 3rd namespace during the rename is still caught.
+        repo.git(["checkout", "-q", "-f", "-b", "dir_rename", "base"])
+        repo.git(["clean", "-fdq"])
+        repo.git(["mv", "pkg/legacy", "pkg/settings"])
+        repo.commit("rename mixed dir")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_ci_ratchet_diff([
+            "--ratchet", "namespace-path", "--base", "base", "--head", "dir_rename",
+            "--root", repo.root.clone(), "--json",
+        ]) == 0u8
+        let out_dir_ren: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out_dir_ren.contains("\"status\": \"pass\"")
+        assert out_dir_ren.contains("\"added\": 0")
+
+        repo.write("pkg/settings/c.blood", "namespace leg.c;\n")?
+        repo.git(["add", "pkg/settings/c.blood"])
+        repo.commit("rename plus new ns")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_ci_ratchet_diff([
+            "--ratchet", "namespace-path", "--base", "base", "--head", "HEAD",
+            "--root", repo.root.clone(), "--json",
+        ]) == 1u8
+        let out_dir_add: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out_dir_add.contains("\"added\": 1")
+        assert out_dir_add.contains("\"leg.c\"")
+
+        // 6. Commit mode fails on multi-ns + mixed-dir even after worktree is cleaned; symlinks in
+        //    HEAD fail closed with exit 2 in commit mode.
+        repo.git(["checkout", "-q", "-f", "-b", "bad_head", "base"])
+        repo.write("pkg/clean/one.blood", "namespace clean;\nnamespace clean.extra;\n")?
+        repo.git(["add", "pkg/clean/one.blood"])
+        repo.commit("bad-multi")
+        repo.write("pkg/clean/one.blood", "namespace clean;\n")?
         std.sys.Stdio.Capture.clear_stdout()
         assert run_ci_ratchet_diff([
             "--ratchet", "namespace-path", "--base", "base", "--head", "bad_head",
-            "--root", repo_root.clone(), "--json",
+            "--root", repo.root.clone(), "--json",
         ]) == 1u8
         let out_commit: str = std.sys.Stdio.Capture.stdout_text()?
         assert out_commit.contains("\"namespace-path/multi-ns\"")
         assert out_commit.contains("\"namespace-path/mixed-dir\"")
         assert out_commit.contains("\"clean.extra\"")
 
-        // 6. Cleaning pkg/legacy/b.blood to namespace leg.a resolves the legacy mixed-dir debt.
-        npt_write(repo_root, "pkg/legacy/b.blood", "namespace leg.a;\n")?
+        // Committed symlink at HEAD fails closed (exit 2).
+        repo.git(["checkout", "-q", "-f", "-b", "sym_head", "base"])
+        let blob_oid: str = kz_trim_nl(repo.git_out(["rev-parse", "base:pkg/clean/one.blood"]))
+        repo.git(["update-index", "--add", "--cacheinfo", "120000", blob_oid, "pkg/clean/link.blood"])
+        repo.commit("symlink head")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_ci_ratchet_diff([
+            "--ratchet", "namespace-path", "--base", "base", "--head", "sym_head",
+            "--root", repo.root.clone(), "--json",
+        ]) == 2u8
+        assert (std.sys.Stdio.Capture.stderr_text()?).contains("expected a regular file")
+
+        // 7. Cleaning pkg/legacy/b.blood to namespace leg.a resolves the legacy mixed-dir debt.
+        repo.git(["checkout", "-q", "-f", "base"])
+        repo.write("pkg/legacy/b.blood", "namespace leg.a;\n")?
         std.sys.Stdio.Capture.clear_stdout()
         assert run_ci_ratchet_diff([
             "--ratchet", "namespace-path", "--base", "base",
-            "--root", repo_root.clone(), "--json",
+            "--root", repo.root.clone(), "--json",
         ]) == 0u8
         let out_res: str = std.sys.Stdio.Capture.stdout_text()?
         assert out_res.contains("\"status\": \"pass\"")

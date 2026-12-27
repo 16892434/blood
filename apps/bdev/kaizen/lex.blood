@@ -28,6 +28,10 @@ priv enum KzLexMode {
     /// ending `//` at `\r` (emitting `' '` at top level), and handling `$$` plus triple-string
     /// `${...}` (check #16).
     Inline,
+    /// Exact Blood lexical blanking: strip `//` comments (no `/* ... */`), blank `"..."`,
+    /// `"""..."""` (with `${...}` and `$$`), `b"..."`/`c"..."`, `r#*"..."#*` (no `br"`),
+    /// and `'...'` char literals to `' '`, while preserving `r#ident` and top-level code.
+    Blood,
 }
 
 /// Per-file lexer state carried across lines for `kz_lex_strip_line` and `kz_lex_scan_bytes`.
@@ -89,6 +93,7 @@ priv fn kz_lex_has_special(b: [u8]) -> bool {
 priv fn kz_lex_scan_bytes(mut st: KzLexState, b: [u8], mode: KzLexMode, mut out: std.bytes.Bytes) {
     let keep: bool = mode is .Keep
     let inline: bool = mode is .Inline
+    let blood: bool = mode is .Blood
     let n: u64 = b.len()
     let i: u64 = 0u64
     while i < n {
@@ -119,8 +124,10 @@ priv fn kz_lex_scan_bytes(mut st: KzLexState, b: [u8], mode: KzLexMode, mut out:
                     let end: u64 = i + 1u64 + rh
                     if keep {
                         kz_lex_push_slice(mut out, b, i, end)
-                    } else if emit && rh > 0u64 {
+                    } else if inline && emit && rh > 0u64 {
                         out.push_byte('#')
+                    } else if blood && emit {
+                        out.push_byte(' ')
                     }
                     i = end
                     st.raw_hashes = .None
@@ -131,14 +138,14 @@ priv fn kz_lex_scan_bytes(mut st: KzLexState, b: [u8], mode: KzLexMode, mut out:
             i += 1u64
         } else if top > 0u64 && st.frames[top - 1u64].depth < 0i64 {
             let kind: KzStrKind = st.frames[top - 1u64].kind
-            let can_interp: bool = (kind is .Str) || (inline && (kind is .Triple))
+            let can_interp: bool = (kind is .Str) || ((inline || blood) && (kind is .Triple))
             if ch == '\\' && i + 1u64 < n {
                 if keep {
                     out.push_byte(ch)
                     out.push_byte(nxt)
                 }
                 i += 2u64
-            } else if inline && can_interp && ch == '$' && nxt == '$' {
+            } else if (inline || blood) && can_interp && ch == '$' && nxt == '$' {
                 i += 2u64
             } else if can_interp && ch == '$' && nxt == '{' {
                 st.frames[top - 1u64].depth = 0i64
@@ -178,19 +185,22 @@ priv fn kz_lex_scan_bytes(mut st: KzLexState, b: [u8], mode: KzLexMode, mut out:
             st.block_depth = 1u64
             out.push_byte(' ')
             i += 2u64
-        } else if inline && ch == 'r' && nxt == '#' && i + 2u64 < n
+        } else if (inline || blood) && ch == 'r' && nxt == '#' && i + 2u64 < n
             && kz_is_ident_start(b[i + 2u64])
             && (i == 0u64 || !kz_isword(b[i - 1u64]))
         {
+            let start: u64 = i
             i += 3u64
             while i < n && kz_isword(b[i]) { i += 1u64 }
-            if emit { out.push_byte('\'') }
-        } else if (ch == 'r' || (inline && (ch == 'b' || ch == 'c')))
-            && (i == 0u64 || (!kz_isword(b[i - 1u64]) && (!inline || b[i - 1u64] != '#')))
+            if emit {
+                if inline { out.push_byte('\'') } else { kz_lex_push_slice(mut out, b, start, i) }
+            }
+        } else if (ch == 'r' || ((inline || blood) && (ch == 'b' || ch == 'c')))
+            && (i == 0u64 || (!kz_isword(b[i - 1u64]) && (keep || b[i - 1u64] != '#')))
         {
-            if inline && (ch == 'b' || ch == 'c') && nxt == '"' {
+            if (inline || blood) && (ch == 'b' || ch == 'c') && nxt == '"' {
                 st.frames.push(KzStrFrame { kind: KzStrKind.Plain, depth: -1i64 })
-                if emit { out.push_byte('\'') }
+                if emit { out.push_byte(if inline { '\'' } else { ' ' }) }
                 i += 2u64
             } else if ch == 'r' {
                 let k: u64 = i + 1u64
@@ -200,7 +210,7 @@ priv fn kz_lex_scan_bytes(mut st: KzLexState, b: [u8], mode: KzLexMode, mut out:
                     if keep {
                         kz_lex_push_slice(mut out, b, i, k + 1u64)
                     } else if emit {
-                        out.push_byte('"')
+                        out.push_byte(if inline { '"' } else { ' ' })
                     }
                     i = k + 1u64
                 } else {
@@ -228,7 +238,7 @@ priv fn kz_lex_scan_bytes(mut st: KzLexState, b: [u8], mode: KzLexMode, mut out:
                 i += 1u64
                 if c2 == '\'' { break }
             }
-            if inline && emit { out.push_byte('\'') }
+            if !keep && emit { out.push_byte(if inline { '\'' } else { ' ' }) }
         } else if ch == '"' {
             let triple: bool = kz_has_at(b, i, "\"\"\"")
             let step: u64 = if triple { 3u64 } else { 1u64 }
@@ -239,7 +249,7 @@ priv fn kz_lex_scan_bytes(mut st: KzLexState, b: [u8], mode: KzLexMode, mut out:
             if keep {
                 kz_lex_push_slice(mut out, b, i, i + step)
             } else if emit {
-                out.push_byte('"')
+                out.push_byte(if inline { '"' } else { ' ' })
             }
             i += step
         } else if top > 0u64 && ch == '{' {

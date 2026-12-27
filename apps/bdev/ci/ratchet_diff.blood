@@ -1,5 +1,6 @@
 /// Git merge-base diff ratchet replacing static shrinking `.tsv` baselines
 /// (supports `std-silent-clone`, `folder-shape`, `namespace-path`, and `lint` over `blood lint --json`).
+/// `namespace-path` scopes `base_total` and `head_total` to production directories touched by the diff.
 ///
 /// Findings are compared as multisets keyed by `(rule, bucket_file, definition)` with deterministic
 /// 1-based `occurrence` ordinals:
@@ -401,40 +402,14 @@ priv fn RatchetHead.read_worktree(
     path: str,
 ) -> Result<str, str> needs { std.sys.Fs } {
     let full: str = "${root}/${path}"
-    if !kz_is_regular_file(full) {
-        return .Err("${path}: expected a regular file (refusing symlink or special file)")
-    }
-    let bytes: Vec<u8> = try { std.sys.Fs.read(full)? } catch {
-        std.sys.IoError { kind, .. } => return .Err("${path}: read failed (${kind})"),
-    }
-    RatchetHead.decode_source(bytes.view_of(), path)
-}
-
-/// Reads a regular worktree file, skipping symlinks or missing entries to match
-/// `RatchetHead.read_regular_blob` on committed trees while failing closed on stat/read errors
-/// or non-regular special files (such as directories or FIFOs).
-priv fn RatchetHead.read_worktree_opt(
-    root: str,
-    path: str,
-) -> Result<Option<str>, str> needs { std.sys.Fs } {
-    let full: str = "${root}/${path}"
-    match kz_lstat(full) {
-        .Ok(.Some(st)) => match st.kind {
-            .File => {
-                let bytes: Vec<u8> = try { std.sys.Fs.read(full)? } catch {
-                    std.sys.IoError { kind, .. } => return .Err("${path}: read failed (${kind})"),
-                }
-                match RatchetHead.decode_source(bytes.view_of(), path) {
-                    .Ok(s) => .Ok(.Some(s)),
-                    .Err(e) => .Err(e),
-                }
-            },
-            .Symlink => .Ok(.None),
-            .Dir | .Other => .Err("${path}: expected a regular file (refusing directory or special file)"),
+    let raw: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(full, LINT_JSON_MAX_BYTES)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return .Err("${path}: cannot read regular file (${kind})")
         },
-        .Ok(.None) => .Ok(.None),
-        .Err(kind) => .Err("${path}: stat failed (${kind})"),
     }
+    RatchetHead.decode_source(raw.view_of(), path)
 }
 
 priv fn RatchetHead.short_sha(sha: str) -> str {
@@ -565,10 +540,11 @@ priv fn DiffScope.matches(scope: DiffScope, path: str) -> Result<bool, str> {
         .StdSilentClone => .Ok(cl_is_std_path(path)),
         .FolderShape => .Ok(sh_is_counted_blood(path)),
         .NamespacePath => {
+            if !namespace_path_is_prod_blood(path) { return .Ok(false) }
             if !ci_pkg_path_no_traversal(path) {
                 return .Err("invalid path in diff: ${std.text.fmt_quoted(path)}")
             }
-            .Ok(np_is_prod_blood(path))
+            .Ok(true)
         },
         .Lint { scopes } => DiffScope.is_lint_path(path, scopes.view_of()),
     }
@@ -884,17 +860,32 @@ priv fn ResolvedDiff.changed_file_count(resolved: ResolvedDiff) -> u64 {
     all_files.len()
 }
 
-priv fn ResolvedDiff.finish(
+priv fn ResolvedDiff.empty_report(resolved: ResolvedDiff, rule: str) -> RatchetDiffReport {
+    RatchetDiffReport {
+        rule: rule.clone(),
+        base_sha: resolved.base_sha.clone(),
+        head_label: resolved.head_label.clone(),
+        changed_files: 0u64,
+        base_total: 0u64,
+        head_total: 0u64,
+        added: 0u64,
+        resolved: 0u64,
+        regressions: [],
+    }
+}
+
+priv fn ResolvedDiff.finish_with_renames(
     resolved: ResolvedDiff,
     rule: str,
     base_findings: [RatchetFinding],
     head_findings: [RatchetFinding],
+    renames: [PathRewrite],
 ) -> RatchetDiffReport {
     let changed_files: u64 = resolved.changed_file_count()
     let report: RatchetDiffReport = ratchet_diff_findings(
         base_findings,
         head_findings,
-        resolved.plan.renames.view_of(),
+        renames,
         resolved.splits.view_of(),
     )
     report.rule = rule.clone()
@@ -902,6 +893,15 @@ priv fn ResolvedDiff.finish(
     report.head_label = resolved.head_label.clone()
     report.changed_files = changed_files
     report
+}
+
+priv fn ResolvedDiff.finish(
+    resolved: ResolvedDiff,
+    rule: str,
+    base_findings: [RatchetFinding],
+    head_findings: [RatchetFinding],
+) -> RatchetDiffReport {
+    resolved.finish_with_renames(rule, base_findings, head_findings, resolved.plan.renames.view_of())
 }
 
 /// Evaluates `std-silent-clone` regressions between the merge base of `req.base_ref` and `req.head`
@@ -1073,6 +1073,27 @@ priv fn folder_shape_list_worktree(root: str) -> Result<Vec<str>, str> needs { s
 /// without mutating the working tree or consulting `tools/folder-shape-ratchet.tsv`. When no
 /// counted `.blood` file under `SH_COUNTED_ROOTS` changed (`changed_files == 0`), fast-paths to
 /// a clean `0 -> 0` report without enumerating trees.
+priv fn ratchet_diff_list_trees(
+    root: str,
+    resolved: ResolvedDiff,
+) -> Result<(Vec<str>, Vec<str>), str> needs { std.sys.Process } {
+    let base_files: Vec<str> = match folder_shape_list_commit(root, resolved.base_sha) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let head_files: Vec<str> = match resolved.head {
+        .Worktree => match folder_shape_list_worktree(root) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        },
+        .Commit { rev } => match folder_shape_list_commit(root, rev) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        },
+    }
+    .Ok((base_files, head_files))
+}
+
 priv fn ratchet_diff_folder_shape(
     req: RatchetDiffRequest,
 ) -> Result<RatchetDiffReport, str> needs { std.sys.Fs, std.sys.Process } {
@@ -1082,35 +1103,15 @@ priv fn ratchet_diff_folder_shape(
     }
     let changed_files: u64 = resolved.changed_file_count()
     if changed_files == 0u64 {
-        return .Ok(RatchetDiffReport {
-            rule: FOLDER_SHAPE_RATCHET_RULE,
-            base_sha: resolved.base_sha,
-            head_label: resolved.head_label,
-            changed_files: 0u64,
-            base_total: 0u64,
-            head_total: 0u64,
-            added: 0u64,
-            resolved: 0u64,
-            regressions: [],
-        })
+        return .Ok(resolved.empty_report(FOLDER_SHAPE_RATCHET_RULE))
     }
-    let base_files: Vec<str> = match folder_shape_list_commit(req.root, resolved.base_sha) {
+    let trees: (Vec<str>, Vec<str>) = match ratchet_diff_list_trees(req.root, resolved) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
-    let head_files: Vec<str> = match resolved.head {
-        .Worktree => match folder_shape_list_worktree(req.root) {
-            .Ok(v) => v,
-            .Err(e) => return .Err(e),
-        },
-        .Commit { rev } => match folder_shape_list_commit(req.root, rev) {
-            .Ok(v) => v,
-            .Err(e) => return .Err(e),
-        },
-    }
     let report: RatchetDiffReport = ratchet_diff_folder_shape_scans(
-        kaizen_scan_shape(base_files.view_of()),
-        kaizen_scan_shape(head_files.view_of()),
+        kaizen_scan_shape(trees.0.view_of()),
+        kaizen_scan_shape(trees.1.view_of()),
     )
     report.base_sha = resolved.base_sha
     report.head_label = resolved.head_label
@@ -1120,7 +1121,7 @@ priv fn ratchet_diff_folder_shape(
 
 /// Evaluates `namespace-path` regressions (new multi-namespace production files and new
 /// mixed-namespace production directories) between the merge base of `req.base_ref` and
-/// `req.head`, scanning only directories touched by the diff.
+/// `req.head`, scanning only directories touched by the diff and reusing unchanged sibling scans.
 priv fn ratchet_diff_namespace_path(
     req: RatchetDiffRequest,
 ) -> Result<RatchetDiffReport, str> needs { std.sys.Fs, std.sys.Process } {
@@ -1128,85 +1129,105 @@ priv fn ratchet_diff_namespace_path(
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
-    let changed_files: u64 = resolved.changed_file_count()
-    if changed_files == 0u64 {
-        return .Ok(RatchetDiffReport {
-            rule: NAMESPACE_PATH_RATCHET_RULE,
-            base_sha: resolved.base_sha,
-            head_label: resolved.head_label,
-            changed_files: 0u64,
-            base_total: 0u64,
-            head_total: 0u64,
-            added: 0u64,
-            resolved: 0u64,
-            regressions: [],
-        })
+    if resolved.changed_file_count() == 0u64 {
+        return .Ok(resolved.empty_report(NAMESPACE_PATH_RATCHET_RULE))
     }
 
-    let touched_dirs: Set<str> = Set.new<str>()
+    let changed_set: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let touched_dirs: std.BTreeSet<str> = std.BTreeSet.new<str>()
     for f in resolved.plan.head_files {
+        let _ = changed_set.insert(f.clone())
         let dir: str = std.path.parent(f) ?? ""
         if dir.len() > 0u64 { let _ = touched_dirs.insert(dir) }
     }
     for f in resolved.plan.base_files {
+        let _ = changed_set.insert(f.clone())
         let dir: str = std.path.parent(f) ?? ""
         if dir.len() > 0u64 { let _ = touched_dirs.insert(dir) }
     }
 
-    let base_tree_files: Vec<str> = match folder_shape_list_commit(req.root, resolved.base_sha) {
+    let trees: (Vec<str>, Vec<str>) = match ratchet_diff_list_trees(req.root, resolved) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
-    let head_tree_files: Vec<str> = match resolved.head {
-        .Worktree => match folder_shape_list_worktree(req.root) {
-            .Ok(v) => v,
-            .Err(e) => return .Err(e),
-        },
-        .Commit { rev } => match folder_shape_list_commit(req.root, rev) {
-            .Ok(v) => v,
-            .Err(e) => return .Err(e),
-        },
+    let base_scope: Vec<str> = match namespace_path_filter_touched_dir_files(trees.0.view_of(), touched_dirs) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let head_scope: Vec<str> = match namespace_path_filter_touched_dir_files(trees.1.view_of(), touched_dirs) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
     }
 
-    let base_scope: Vec<str> = np_filter_touched_dir_files(base_tree_files.view_of(), touched_dirs)
-    let head_scope: Vec<str> = np_filter_touched_dir_files(head_tree_files.view_of(), touched_dirs)
+    let base_set: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    for f in base_scope { let _ = base_set.insert(f.clone()) }
+    let reused_base: std.BTreeSet<str> = std.BTreeSet.new<str>()
 
-    let base_entries: Vec<NpFileNamespaces> = Vec.with_capacity(base_scope.len())
+    let base_entries: Vec<FileNamespaces> = Vec.with_capacity(base_scope.len())
+    let head_entries: Vec<FileNamespaces> = Vec.with_capacity(head_scope.len())
+
+    for f in head_scope {
+        let text: str = match resolved.head {
+            .Worktree => match RatchetHead.read_worktree(req.root, f) {
+                .Ok(s) => s,
+                .Err(e) => return .Err(e),
+            },
+            .Commit { rev } => match RatchetHead.read_regular_blob(req.root, rev, f) {
+                .Ok(.Some(s)) => s,
+                .Ok(.None) => {
+                    return .Err("${f}: expected a regular file in ${rev} (refusing symlink or gitlink)")
+                },
+                .Err(e) => return .Err(e),
+            },
+        }
+        let decls: Vec<NamespaceDecl> = match namespace_path_scan_file(f, text) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        if base_set.contains(f) && !changed_set.contains(f) {
+            let _ = reused_base.insert(f.clone())
+            let base_decls: Vec<NamespaceDecl> = Vec.with_capacity(decls.len())
+            for d in decls.view_of() {
+                base_decls.push(NamespaceDecl { ns: d.ns.clone(), line: d.line })
+            }
+            base_entries.push(FileNamespaces { path: f.clone(), decls: base_decls })
+        }
+        head_entries.push(FileNamespaces { path: f.clone(), decls })
+    }
+
     for f in base_scope {
+        if reused_base.contains(f) { continue }
         let text: str = match RatchetHead.read_regular_blob(req.root, resolved.base_sha, f) {
             .Ok(.Some(s)) => s,
             .Ok(.None) => continue,
             .Err(e) => return .Err(e),
         }
-        base_entries.push(NpFileNamespaces {
-            path: f.clone(),
-            decls: np_scan_file_namespaces(text),
-        })
-    }
-
-    let head_entries: Vec<NpFileNamespaces> = Vec.with_capacity(head_scope.len())
-    for f in head_scope {
-        let text: str = match resolved.head {
-            .Worktree => match RatchetHead.read_worktree_opt(req.root, f) {
-                .Ok(.Some(s)) => s,
-                .Ok(.None) => continue,
-                .Err(e) => return .Err(e),
-            },
-            .Commit { rev } => match RatchetHead.read_regular_blob(req.root, rev, f) {
-                .Ok(.Some(s)) => s,
-                .Ok(.None) => continue,
-                .Err(e) => return .Err(e),
-            },
+        let decls: Vec<NamespaceDecl> = match namespace_path_scan_file(f, text) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
         }
-        head_entries.push(NpFileNamespaces {
-            path: f.clone(),
-            decls: np_scan_file_namespaces(text),
-        })
+        base_entries.push(FileNamespaces { path: f.clone(), decls })
     }
 
-    let base_findings: Vec<RatchetFinding> = np_build_findings(base_entries.view_of())
-    let head_findings: Vec<RatchetFinding> = np_build_findings(head_entries.view_of())
-    .Ok(resolved.finish(NAMESPACE_PATH_RATCHET_RULE, base_findings.view_of(), head_findings.view_of()))
+    let base_findings: Vec<RatchetFinding> = namespace_path_build_findings(base_entries.view_of())
+    let head_findings: Vec<RatchetFinding> = namespace_path_build_findings(head_entries.view_of())
+    let all_renames: Vec<PathRewrite> = Vec.with_capacity(resolved.plan.renames.len())
+    for r in resolved.plan.renames {
+        all_renames.push(PathRewrite { from: r.from.clone(), to: r.to.clone() })
+    }
+    for dr in namespace_path_dir_renames(
+        base_scope.view_of(),
+        head_scope.view_of(),
+        resolved.plan.renames.view_of(),
+    ) {
+        all_renames.push(PathRewrite { from: dr.from.clone(), to: dr.to.clone() })
+    }
+    .Ok(resolved.finish_with_renames(
+        NAMESPACE_PATH_RATCHET_RULE,
+        base_findings.view_of(),
+        head_findings.view_of(),
+        all_renames.view_of(),
+    ))
 }
 
 priv fn ParsedLintReport.req_str(
