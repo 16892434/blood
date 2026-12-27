@@ -1,4 +1,4 @@
-/// Regression tests for Windows `AT_FDCWD` byte-slice stat budget and literal-path validation.
+/// Regression tests for Windows `AT_FDCWD` stat budget, literal paths, and wide-path byte encoding.
 namespace std
 
 /// Calls `std.rt.win_fstatat` at `AT_FDCWD` (no-follow) with zero heap allocations.
