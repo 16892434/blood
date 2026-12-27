@@ -1,4 +1,4 @@
-/// Forked-child trap tests for `@overflow(wrap)` `requires` preconditions in `std/hash.blood`.
+/// Forked-child trap tests for `requires` preconditions in `std/hash.blood`.
 /// Kept separate from `std/hash_tests.blood` so that file does not add `TrapChild` forked-child
 /// host-effect tests alongside the main hash suite (and can be targeted directly with native/release).
 namespace std.hash;
@@ -82,6 +82,72 @@ test "blake3 @overflow(wrap) helpers reject wrapping offsets with requires_viola
             merge_gstack_top(IV, mut gs, std.u64.black_box(max), 0u32)
         })
     }
+}
+
+test "Blake3.finish and finish_into trap after push_subtree_cv without a trailing byte" {
+    let buf: Vec<u8> = Vec.with_capacity(3 * CHUNK_LEN + 1)
+    for i in 0..3 * CHUNK_LEN {
+        buf.push((i % 251).to_u8())
+    }
+    buf.push('x')
+    let view = buf.view_of()
+    let cv0 = std.hash.blake3_subtree_cv(view[0..CHUNK_LEN], 0)
+    let cv1 = std.hash.blake3_subtree_cv(view[CHUNK_LEN..2 * CHUNK_LEN], 1)
+    let cv2 = std.hash.blake3_subtree_cv(view[2 * CHUNK_LEN..3 * CHUNK_LEN], 2)
+
+    provide { std.os.Libc, std.test.TrapChild } {
+        expect_hash_requires_trap("std.hash.Blake3.finish", { =>
+            let h = std.hash.Blake3.new()
+            h.push_subtree_cv(cv0, 0)
+            let _ = h.finish()
+        })
+        expect_hash_requires_trap("std.hash.Blake3.finish_into", { =>
+            let h = std.hash.Blake3.new()
+            h.push_subtree_cv(cv0, 0)
+            let out: [u8; 32] = [0; 32]
+            h.finish_into(mut out)
+        })
+        expect_hash_requires_trap("std.hash.Blake3.finish", { =>
+            let h = std.hash.Blake3.new()
+            h.push_subtree_cv(cv0, 0)
+            h.update(b"")
+            let _ = h.finish()
+        })
+        expect_hash_requires_trap("std.hash.Blake3.finish", { =>
+            let h = std.hash.Blake3.new()
+            h.push_subtree_cv(cv0, 0)
+            h.push_subtree_cv(cv1, 0)
+            assert h.depth == 1
+            let _ = h.finish()
+        })
+        expect_hash_requires_trap("std.hash.Blake3.finish", { =>
+            let h = std.hash.Blake3.new()
+            h.push_subtree_cv(cv0, 0)
+            h.push_subtree_cv(cv1, 0)
+            h.push_subtree_cv(cv2, 0)
+            assert h.depth == 2
+            let _ = h.finish()
+        })
+    }
+
+    let empty = std.hash.blake3(b"")
+    assert std.hash.Blake3.new().finish() == empty
+
+    let h_tail = std.hash.Blake3.new()
+    h_tail.push_subtree_cv(cv0, 0)
+    h_tail.push_subtree_cv(cv1, 0)
+    h_tail.push_subtree_cv(cv2, 0)
+    h_tail.update(b"x")
+    let want = std.hash.blake3(view)
+    assert h_tail.finish() == want
+    let out: [u8; 32] = [0; 32]
+    h_tail.finish_into(mut out)
+    assert out == want
+
+    let h_reset = std.hash.Blake3.new()
+    h_reset.push_subtree_cv(cv0, 0)
+    h_reset.reset()
+    assert h_reset.finish() == empty
 }
 
 priv const SCALAR_PARITY_DK_0: [u32; 8] = derive_key_cv_short("")

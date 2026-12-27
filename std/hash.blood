@@ -1275,9 +1275,10 @@ priv fn push_subtree_cv(mut h: std.hash.Blake3, cv_in: [u32; 8], shift: u64) {
 
 /// Pushes the non-root chaining value `cv` of a complete `2^shift`-chunk subtree onto `h`.
 /// `h` must be aligned to a `2^shift`-chunk boundary with no buffered partial block or chunk,
-/// and at least one trailing byte must follow via [[std.hash.Blake3.update]] before
-/// [[std.hash.Blake3.finish]] so the final chunk carries `ROOT` rather than hashing an extra
-/// trailing empty chunk.
+/// and at least one trailing byte must follow via [[std.hash.Blake3.update]] (or
+/// [[std.hash.Blake3.reset]]) before [[std.hash.Blake3.finish]] or
+/// [[std.hash.Blake3.finish_into]] so the final chunk carries `ROOT`; otherwise both trap with
+/// `requires_violation`.
 pub fn std.hash.Blake3.push_subtree_cv(mut h: std.hash.Blake3, cv: [u32; 8], shift: u64)
     requires h.blocks == 0 && h.block_len == 0 && shift < 54
         && (h.chunks & ((1u64 << shift) - 1u64)) == 0
@@ -1664,15 +1665,22 @@ priv fn root_into(h: std.hash.Blake3, mut o: Blake3Output) {
     }
 }
 
-pub fn std.hash.Blake3.finish(h: std.hash.Blake3) -> [u8; 32] {
+/// Final 32-byte digest of everything added so far. After [[std.hash.Blake3.push_subtree_cv]],
+/// at least one trailing byte must follow via [[std.hash.Blake3.update]] (or
+/// [[std.hash.Blake3.reset]]) first.
+pub fn std.hash.Blake3.finish(h: std.hash.Blake3) -> [u8; 32]
+    requires h.chunks == 0 || h.blocks > 0 || h.block_len > 0 {
     let o: Blake3Output = empty_output()
     defer blake3_wipe_output(mut o)
     root_into(h, mut o)
     words_to_bytes32(compress_cv(o.cv, o.block, 0, o.block_len, o.flags | ROOT))
 }
 
-/// Extended output: fills all of `out`, whose first 32 bytes are `finish`'s.
-pub fn std.hash.Blake3.finish_into(h: std.hash.Blake3, mut out: [u8]) {
+/// Extended output: fills all of `out`, whose first 32 bytes are `finish`'s. After
+/// [[std.hash.Blake3.push_subtree_cv]], at least one trailing byte must follow via
+/// [[std.hash.Blake3.update]] (or [[std.hash.Blake3.reset]]) first.
+pub fn std.hash.Blake3.finish_into(h: std.hash.Blake3, mut out: [u8])
+    requires h.chunks == 0 || h.blocks > 0 || h.block_len > 0 {
     let o: Blake3Output = empty_output()
     defer blake3_wipe_output(mut o)
     root_into(h, mut o)
