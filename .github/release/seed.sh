@@ -38,7 +38,8 @@ else
   if [ "${GITHUB_REPOSITORY:-}" != anomalyco/blood ]; then repos+=(anomalyco/blood); fi
 fi
 
-mkdir -p "$dir"
+mkdir -p -m 0755 "$dir"
+chmod go-w "$dir"
 cd "$dir"
 rm -f "$archive"
 from=
