@@ -23,23 +23,12 @@ priv fn plan_unused_reads(g: blood.cfg.Cfg, p: blood.cfg.Plan, mut env: blood.cf
         let release = p.release.rows[si]
         if g.places.rows[spi].steps.len() != 0 {
             // A call reserves an earlier argument with an unused Read, then passes the place
-            // itself. Loading even a dead snapshot of a shared lock would race its writers, and a
-            // dead reservation load of a projected buffer before `BufTake` or a windowed refill
-            // would read a buffer while a `BufGet { take: true }` hole is open.
+            // itself. Loading even a dead snapshot of a shared lock would race its writers.
             if !(release is blood.Release.Read) { continue }
             let ty = env.types[blood.Ordinal.index(g.temps.rows[dti])]
-            let is_cell = blood.prove.own_inline_cell(env.module, mut memo, ty)
-            let is_buf = !is_cell && ty.to_u64() < env.module.types.len() && env.module.types[ty.to_u64()] is compiler.BirTypeNode.Buf
-            if !is_cell && !is_buf { continue }
+            if !blood.prove.own_inline_cell(env.module, mut memo, ty) { continue }
             if consumers.len() == 0 { consumers = g.use_consumers() }
-            let consumer = consumers[si]
-            if consumer == g.uses.rows[si].op { continue }
-            if !is_cell {
-                let ci = blood.Ordinal.index(consumer)
-                let is_take = g.ops.rows[ci] is blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.BufTake, .. }
-                let is_refill = ci < env.ops.len() && env.ops[ci].buf_refill is Option.Some
-                if !(is_take || is_refill) || g.places.rows[spi].steps.any(|st| st is blood.cfg.Step.Element) { continue }
-            }
+            if consumers[si] == g.uses.rows[si].op { continue }
         }
         if release is blood.Release.Read {
             plan_ensure_op(mut env, i)
