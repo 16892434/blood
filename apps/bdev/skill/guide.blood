@@ -778,6 +778,47 @@ priv fn guide_parse_glob_term(term: str, wild: u64) -> Option<GuideGlobTerm> {
     .Some(GuideGlobTerm { stem_len, sub_pat, keep_dot, prefix })
 }
 
+/// Where a fenced code block stands while lines stream past.
+@derive(Copy)
+priv struct GuideFence {
+    priv open: bool,
+    priv ch: u8,
+    priv len: u64,
+}
+
+/// Opens or closes a backtick or tilde code fence, answering whether `line` did.
+priv fn guide_fence(mut f: GuideFence, line: [u8]) -> bool {
+    let s: u64 = 0u64
+    while s < 3u64 && s < line.len() && line[s] == ' ' { s += 1u64 }
+    if s >= line.len() { return false }
+    let ch: u8 = line[s]
+    if ch != '`' && ch != '~' { return false }
+    let n: u64 = 0u64
+    while s + n < line.len() && line[s + n] == ch { n += 1u64 }
+    if n < 3u64 { return false }
+    let rest: u64 = s + n
+    if !f.open {
+        if ch == '`' {
+            for i in rest..line.len() {
+                if line[i] == '`' { return false }
+            }
+        }
+        f.open = true
+        f.ch = ch
+        f.len = n
+        return true
+    }
+    let tail: u64 = rest
+    while tail < line.len() && (line[tail] == ' ' || line[tail] == 9u8) { tail += 1u64 }
+    if ch == f.ch && n >= f.len && tail == line.len() {
+        f.open = false
+        f.ch = 0u8
+        f.len = 0u64
+        return true
+    }
+    false
+}
+
 /// Whether lowercased `lower` contains literal `term` on word boundaries, a verbatim `*`/`?` glob
 /// matched per prose/code region via strict token boundaries in `guide_has_verbatim_glob`
 /// (rejecting trailing single `~`, `.ext` suffixes after non-`*` stems, `/?...` URL query
@@ -785,7 +826,7 @@ priv fn guide_parse_glob_term(term: str, wild: u64) -> Option<GuideGlobTerm> {
 /// via `sig_glob_match` (a directory glob whose bare stem contains `/` drops its trailing `/`
 /// so bare prose mentions of multi-segment paths match, while a single-segment stem keeps it).
 /// Lines are walked once with
-/// `bench_fence`: opening fence info strings and fenced lines are scanned whole with
+/// `guide_fence`: opening fence info strings and fenced lines are scanned whole with
 /// `guide_glob_code_region_matches` (verbatim matches with `in_code` true), prose lines split at
 /// closed backtick/quoted spans so `(`, `)`, `[`, `]`, and `!` stay inside
 /// fenced/backtick/quoted/info-string tokens while `~` follows `guide_is_tilde_delim` (`~~` and
@@ -806,10 +847,10 @@ priv fn guide_has_path_term(lower: str, term: str) -> bool {
     if wild is .Some(w) {
         let Option.Some(gt) = guide_parse_glob_term(term, w) else { return false }
         if w > 0u64 && find_from(lower, gt.prefix, 0u64) is .None { return false }
-        let fence: BenchFence = BenchFence { open: false, ch: 0u8, len: 0u64 }
+        let fence: GuideFence = GuideFence { open: false, ch: 0u8, len: 0u64 }
         for raw in lower.split("\n") {
             let lb: [u8] = raw
-            if bench_fence(mut fence, lb) {
+            if guide_fence(mut fence, lb) {
                 if fence.open {
                     let info: u64 = 0u64
                     while info < lb.len() && lb[info] == ' ' {
@@ -842,13 +883,13 @@ priv fn guide_has_path_term(lower: str, term: str) -> bool {
 /// paths to `guide_check_link`'s on-disk `is_dir` check.
 priv fn guide_mask_rel_links(lower: str) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(lower.len())
-    let fence: BenchFence = BenchFence { open: false, ch: 0u8, len: 0u64 }
+    let fence: GuideFence = GuideFence { open: false, ch: 0u8, len: 0u64 }
     let first: bool = true
     for raw in lower.split("\n") {
         if !first { out.push_byte('\n') }
         first = false
         let lb: [u8] = raw
-        if bench_fence(mut fence, lb) || fence.open {
+        if guide_fence(mut fence, lb) || fence.open {
             out.push_str(raw)
             continue
         }
@@ -1434,6 +1475,19 @@ priv fn guide_scan_bracketed(rest: str, start: u64, n: u64, close: u8) -> (u64, 
     (i, false)
 }
 
+/// Value-taking global flags mirroring `compiler/drive/cli_parse.blood`'s `GLOBAL_FLAGS`;
+/// `bdev` does not depend on `compiler`.
+priv const GUIDE_VALUE_GLOBAL_FLAGS: [str; 6] = [
+    "--db", "--slot", "--store-branch", "--color", "--format", "--self-profile-trace",
+]
+
+priv fn guide_is_value_global_flag(tok: str) -> bool {
+    for flag in GUIDE_VALUE_GLOBAL_FLAGS {
+        if tok == flag { return true }
+    }
+    false
+}
+
 /// The topic token after `blood guide` in an inline code span, skipping flags and placeholders.
 priv fn guide_extract_inline_topic(rest: str) -> Option<str> {
     let n: u64 = rest.len()
@@ -1491,7 +1545,7 @@ priv fn guide_extract_inline_topic(rest: str) -> Option<str> {
                 after_dd = true
                 continue
             }
-            if tok == "--db" || tok == "--store-branch" || tok == "--color" || tok == "--format" || tok == "--self-profile-trace" {
+            if guide_is_value_global_flag(tok) {
                 skip_next = true
                 continue
             }
@@ -1561,10 +1615,10 @@ priv fn guide_validate_line_topic_refs(id: str, rows: [GuideRow], line: str, mut
 /// Validate one resolved card in a single fence walk: links and inline topic refs, rejecting an
 /// unclosed code fence at end of file.
 priv fn guide_scan_doc(root: str, id: str, rows: [GuideRow], excluded: [GuideExclude], mut reported: Vec<str>, text: str, mut errs: Vec<str>) needs { std.sys.Fs } {
-    let fence: BenchFence = BenchFence { open: false, ch: 0u8, len: 0u64 }
+    let fence: GuideFence = GuideFence { open: false, ch: 0u8, len: 0u64 }
     for raw in text.split("\n") {
         let lb: [u8] = raw
-        if bench_fence(mut fence, lb) || fence.open { continue }
+        if guide_fence(mut fence, lb) || fence.open { continue }
         guide_scan_line_links(root, id, raw, excluded, mut reported, mut errs)
         guide_validate_line_topic_refs(id, rows, raw, mut errs)
     }
@@ -1801,27 +1855,47 @@ pub fn gen_guide_render(root: str) -> Result<str, Vec<str>> needs { std.sys.Fs }
     .Ok(out)
 }
 
-/// Shell-quoted `bdev gen-guide` command that regenerates `out_path` from `root`.
-priv fn guide_drift_cmd(root: str, out_path: str) -> str {
+/// Shell-quoted `cmd_prefix` command that regenerates `out_path` from `root`.
+priv fn gen_drift_cmd(spec: GenSpec, root: str, out_path: str) -> str {
     let norm_out: str = if root == "." && out_path.starts_with("./") && out_path.len() > 2u64 && out_path.byte(2u64) != '/' {
         out_path[2u64..].clone()
     } else {
         out_path.clone()
     }
-    let q_out: str = cli_sh_quote(norm_out)
+    let q_out: str = std.os.shell_quote(norm_out)
     if root == "." {
-        return "bdev gen-guide --out ${q_out}"
+        return "${spec.cmd_prefix} ${spec.out_flag} ${q_out}"
     }
-    let q_root: str = cli_sh_quote(root)
-    "bdev gen-guide --root ${q_root} --out ${q_out}"
+    let q_root: str = std.os.shell_quote(root)
+    "${spec.cmd_prefix} --root ${q_root} ${spec.out_flag} ${q_out}"
 }
 
-/// Render `root`'s guide cards and compare byte-for-byte with `out_path`.
-pub fn gen_guide_check(root: str, out_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let expected: str = match gen_guide_render(root) {
+/// Validates an optional `--root` flag for a `gen-*` subcommand, defaulting to `"."`.
+priv fn gen_resolve_root(label: str, root_opt: Option<str>) -> Option<str> needs { std.sys.Stdio } {
+    if root_opt is .Some(r) {
+        if r.len() == 0u64 {
+            std.sys.Stdio.eprintln("${label}: root must not be empty")
+            return .None
+        }
+        return .Some(r.clone())
+    }
+    .Some(".")
+}
+
+/// Diagnostic label and regeneration command prefix for a `gen-*` subcommand.
+priv struct GenSpec {
+    priv label: str,
+    priv cmd_prefix: str,
+    priv out_flag: str = "--out",
+}
+
+/// Compares a rendered generator output byte-for-byte with `out_path` (`0` clean, `1` render error
+/// or drift, `2` `out_path` I/O or UTF-8 error).
+priv fn gen_check_rendered(spec: GenSpec, root: str, out_path: str, rendered: Result<str, Vec<str>>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let expected: str = match rendered {
         .Ok(text) => text,
         .Err(errs) => {
-            for e in errs { std.sys.Stdio.eprintln(e) }
+            for e in errs { std.sys.Stdio.eprintln(bdev_escape_diag(e)) }
             return 1u8
         },
     }
@@ -1829,51 +1903,56 @@ pub fn gen_guide_check(root: str, out_path: str) -> u8 needs { std.sys.Fs, std.s
         std.sys.Fs.read_text(out_path)?
     } catch {
         std.sys.IoError { kind, .. } => {
-            std.sys.Stdio.eprintln("gen-guide: ${out_path}: ${kind}")
+            std.sys.Stdio.eprintln(bdev_escape_diag("${spec.label}: ${out_path}: ${kind}"))
             return 2u8
         },
         std.Malformed { .. } => {
-            std.sys.Stdio.eprintln("gen-guide: ${out_path}: not UTF-8")
+            std.sys.Stdio.eprintln(bdev_escape_diag("${spec.label}: ${out_path}: not UTF-8"))
             return 2u8
         },
     }
     if actual == expected { return 0u8 }
-    let cmd: str = guide_drift_cmd(root, out_path)
-    std.sys.Stdio.eprintln("gen-guide: ${out_path} is out of date; regenerate with `${cmd}`")
+    let cmd: str = gen_drift_cmd(spec, root, out_path)
+    std.sys.Stdio.eprintln(bdev_escape_diag("${spec.label}: ${out_path} is out of date; regenerate with `${cmd}`"))
     1u8
 }
 
-/// Runs `bdev gen-guide [--root DIR] [--check] [--out PATH]`; answers the exit code.
-pub fn run_gen_guide(root_opt: Option<str>, check: bool, out_opt: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    if root_opt is .Some(r) {
-        if r.len() == 0u64 {
-            std.sys.Stdio.eprintln("gen-guide: root must not be empty")
-            return 1u8
-        }
-    }
-    let root: str = root_opt ?? "."
-    if check {
-        return gen_guide_check(root, out_opt ?? "${root}/${GUIDE_OUT_REL}")
-    }
-    let rendered: str = match gen_guide_render(root) {
-        .Ok(text) => text,
+/// Writes a rendered generator output atomically to `out_opt`, or to stdout when `.None`.
+priv fn gen_write_rendered(label: str, out_opt: Option<str>, rendered: Result<str, Vec<str>>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let text: str = match rendered {
+        .Ok(t) => t,
         .Err(errs) => {
-            for e in errs { std.sys.Stdio.eprintln(e) }
+            for e in errs { std.sys.Stdio.eprintln(bdev_escape_diag(e)) }
             return 1u8
         },
     }
     match out_opt {
         .Some(path) => {
             try {
-                std.sys.Fs.write_atomic(path, rendered)?
+                std.sys.Fs.write_atomic(path, text)?
             } catch {
                 std.sys.IoError { kind, .. } => {
-                    std.sys.Stdio.eprintln("gen-guide: ${path}: ${kind}")
+                    std.sys.Stdio.eprintln(bdev_escape_diag("${label}: ${path}: ${kind}"))
                     return 2u8
                 },
             }
             0u8
         },
-        .None => sig_write_out(rendered) ?? 0u8,
+        .None => sig_write_out(text) ?? 0u8,
     }
+}
+
+/// Render `root`'s guide cards and compare byte-for-byte with `out_path`.
+pub fn gen_guide_check(root: str, out_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let spec: GenSpec = GenSpec { label: "gen-guide", cmd_prefix: "bdev gen-guide" }
+    gen_check_rendered(spec, root, out_path, gen_guide_render(root))
+}
+
+/// Runs `bdev gen-guide [--root DIR] [--check] [--out PATH]`; answers the exit code.
+pub fn run_gen_guide(root_opt: Option<str>, check: bool, out_opt: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(root) = gen_resolve_root("gen-guide", root_opt) else { return 1u8 }
+    if check {
+        return gen_guide_check(root, out_opt ?? "${root}/${GUIDE_OUT_REL}")
+    }
+    gen_write_rendered("gen-guide", out_opt, gen_guide_render(root))
 }
