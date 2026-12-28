@@ -238,6 +238,8 @@ priv fn validate_enqueue_children(
 /// duplicate/non-array/empty `allOf`/`oneOf`/`anyOf`, duplicate/non-string/unresolvable `$$ref`,
 /// non-schema `$$ref` target (neither object nor boolean), or JSON parse failure inside a
 /// reachable object.
+/// Replaces and populates `b.ptr_index` for `root_cur` without restoring it; nested callers must
+/// enter via `enter_schema_root` to save and restore an outer root's index.
 priv fn validate_schema_tree(root_cur: std.json.Cursor, mut b: Builder) -> bool {
     b.ptr_index = new_json_pointer_index()
     let raw_opt: Option<[u8]> = try { .Some(root_cur.raw()?) } catch { std.json.Bad { .. } => .None };

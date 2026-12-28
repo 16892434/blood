@@ -187,7 +187,7 @@ priv struct ObjectSpanIndex {
     priv state: ObjectIndexState,
     priv pos: u64,
     priv end: u64,
-    priv entries: Map<str, (u64, u64)>,
+    priv entries: std.BTreeMap<str, (u64, u64)>,
 }
 
 /// Per-schema-root JSON Pointer lookup index. Allocates nothing until the first `$$ref` lookup;
@@ -195,18 +195,18 @@ priv struct ObjectSpanIndex {
 priv struct JsonPointerIndex {
     priv defs: ObjectSpanIndex,
     priv definitions: ObjectSpanIndex,
-    priv other: Map<str, (u64, u64)>,
+    priv other: std.BTreeMap<str, (u64, u64)>,
 }
 
 priv fn new_object_span_index() -> ObjectSpanIndex {
-    ObjectSpanIndex { state: .Unscanned, pos: 0, end: 0, entries: Map.new() }
+    ObjectSpanIndex { state: .Unscanned, pos: 0, end: 0, entries: std.BTreeMap.new() }
 }
 
 priv fn new_json_pointer_index() -> JsonPointerIndex {
     JsonPointerIndex {
         defs: new_object_span_index(),
         definitions: new_object_span_index(),
-        other: Map.new(),
+        other: std.BTreeMap.new(),
     }
 }
 
@@ -296,7 +296,7 @@ priv fn ObjectSpanIndex.lookup(
         .NonObject => return .Fallback,
         .Unscanned | .Active => (),
     }
-    if idx.entries.get_view_str(key) is .Some(sp) { return .Hit(sp.0, sp.1) }
+    if idx.entries.get_view(key) is .Some(sp) { return .Hit(sp.0, sp.1) }
     while idx.pos < idx.end && doc[idx.pos] != '}' {
         let .Some((ks, ke, vs, ve, next_pos)) = scan_object_member(doc, idx.pos, idx.end) else {
             // Stop at the first rejected key so later members stay unreachable, matching a scan.
@@ -308,7 +308,7 @@ priv fn ObjectSpanIndex.lookup(
             std.json.Bad => { idx.pos = idx.end; return .Miss }
         }
         let matched = k == key
-        if !idx.entries.contains_str(k) { idx.entries.insert(move k, (vs, ve)) }
+        if !idx.entries.contains(k) { idx.entries.insert(move k, (vs, ve)) }
         if matched { return .Hit(vs, ve) }
     }
     idx.pos = idx.end
@@ -399,7 +399,7 @@ priv fn resolve_json_pointer_span(
             .Fallback => (),
         }
     }
-    if idx.other.get_view_str(ptr_str) is .Some(sp) { return .Some((sp.0, sp.1)) }
+    if idx.other.get_view(ptr_str) is .Some(sp) { return .Some((sp.0, sp.1)) }
     let span = walk_json_pointer_from(doc, 0, doc.len(), raw, 2)?
     if idx.other.len() < MAX_CACHED_POINTERS { idx.other.insert(ptr_str.clone(), span) }
     .Some(span)
@@ -412,7 +412,7 @@ priv fn try_resolve_json_pointer(root_cur: std.json.Cursor, ptr_str: str) -> Opt
     .Some(std.json.Cursor.new(root_raw[s_off..e_off]))
 }
 
-/// Returns `c.raw()` as an `Option` (O(1) when `c` was bounded by `enter_schema_root`).
+/// Returns `c.raw()` as an `Option` (O(1) when `c` was bounded by `bound_root_cursor`).
 @inline
 priv fn cursor_opt_raw(c: std.json.Cursor) -> Option<[u8]> {
     try { .Some(c.raw()?) } catch { std.json.Bad => .None }
