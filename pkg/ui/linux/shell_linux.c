@@ -21,6 +21,7 @@ UI_LINUX_DEP_LIB("xcb-randr");
 #include "../ui_clips.h"
 #include "../ui_host_table.h"
 #include "../ui_shell_core.h"
+#include <sys/eventfd.h>
 
 #ifndef UI_LINUX_SHELL_SEPARATE_TU
 #define UI_LINUX_SHELL_UNITY 1
@@ -484,6 +485,10 @@ UI_LINUX_INTERNAL bool ui_linux_push_locked(LinuxShell *s, HostEvent ev) {
 
 UI_LINUX_INTERNAL void ui_linux_push(LinuxShell *s, HostEvent ev) {
     push(s, ev);
+}
+
+UI_LINUX_INTERNAL void ui_linux_wake(LinuxShell *s) {
+    signal_wake(s);
 }
 
 UI_LINUX_INTERNAL void ui_linux_request_repaint(LinuxShell *s) {
@@ -1213,14 +1218,53 @@ static void reset_fd_watches(uint64_t host) {
     for (uint32_t i = 0; i < count; i++) close(fds[i]);
 }
 
+// Process-global wake eventfd for blood_linux_wake_ui(): polled by 0-window blood_ui_wait and
+// by real (host != 0) polls, and intentionally skipped during host == 0 Wayland protocol-only
+// waits (such as wayland_frame_ready) so an external wake is never consumed mid-present.
+static pthread_once_t g_global_wake_once = PTHREAD_ONCE_INIT;
+static int            g_global_wake_fd = -1;
+static UiShellWake    g_global_wake = UI_SHELL_WAKE_INIT;
+
+static void init_global_wake(void) {
+    g_global_wake_fd = eventfd(0u, EFD_NONBLOCK | EFD_CLOEXEC);
+}
+
+static int global_wake_fd(void) {
+    (void)pthread_once(&g_global_wake_once, init_global_wake);
+    return g_global_wake_fd;
+}
+
+static void drain_global_wake(void) {
+    int fd = global_wake_fd();
+    if (fd >= 0) {
+        uint64_t val = 0u;
+        for (;;) {
+            ssize_t rd = read(fd, &val, sizeof(val));
+            if (rd > 0) continue;
+            if (rd < 0 && errno == EINTR) continue;
+            break;
+        }
+    }
+    ui_shell_wake_clear(&g_global_wake);
+}
+
 // Wait on the display, wake pipe and this window's armed watches together. A zero
-// host is a Wayland protocol-only wait: it must not consume a wake-only watch.
+// host is a Wayland protocol-only wait: it must not consume a wake-only watch or global wake.
 UI_LINUX_INTERNAL int ui_linux_poll_fds(LinuxShell *s, uint64_t host, struct pollfd *display, int timeout) {
-    struct pollfd fds[2 + UI_FD_WATCH_CAP];
+    struct pollfd fds[3 + UI_FD_WATCH_CAP];
     uint64_t handles[UI_FD_WATCH_CAP];
     fds[0] = display ? *display : (struct pollfd){ .fd = -1 };
     fds[1] = (struct pollfd){ .fd = s->wake_fds[0], .events = POLLIN };
     nfds_t n = 2;
+    nfds_t g_idx = 0;
+    if (host) {
+        int gw = global_wake_fd();
+        if (gw >= 0) {
+            g_idx = n;
+            fds[n++] = (struct pollfd){ .fd = gw, .events = POLLIN };
+        }
+    }
+    nfds_t watch_start = n;
     if (host) {
         pthread_mutex_lock(&g_fd_mu);
         for (uint32_t i = 0; i < UI_FD_WATCH_CAP; i++) {
@@ -1228,7 +1272,7 @@ UI_LINUX_INTERNAL int ui_linux_poll_fds(LinuxShell *s, uint64_t host, struct pol
             if (w->host != host) continue;
             if (w->pending_ns) timeout = 0;
             if (!w->armed) continue;
-            handles[n - 2] = w->handle;
+            handles[n - watch_start] = w->handle;
             fds[n++] = (struct pollfd){ .fd = w->fd, .events = POLLIN };
         }
         s->fd_waiting = timeout > 0;
@@ -1239,9 +1283,9 @@ UI_LINUX_INTERNAL int ui_linux_poll_fds(LinuxShell *s, uint64_t host, struct pol
     if (host) {
         pthread_mutex_lock(&g_fd_mu);
         s->fd_waiting = false;
-        for (nfds_t i = 2; ready > 0 && i < n; i++) {
+        for (nfds_t i = watch_start; ready > 0 && i < n; i++) {
             if (!(fds[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) continue;
-            LinuxFdWatch *w = fd_watch_locked(handles[i - 2]);
+            LinuxFdWatch *w = fd_watch_locked(handles[i - watch_start]);
             if (!w || !w->armed) continue;
             w->armed = false;
             if (w->kind) w->pending_ns = mono_ns();
@@ -1249,6 +1293,7 @@ UI_LINUX_INTERNAL int ui_linux_poll_fds(LinuxShell *s, uint64_t host, struct pol
         pthread_mutex_unlock(&g_fd_mu);
     }
     if (ready > 0 && (fds[1].revents & POLLIN)) drain_wake(s);
+    if (ready > 0 && g_idx != 0 && (fds[g_idx].revents & POLLIN)) drain_global_wake();
     if (display && ready >= 0) display->revents = fds[0].revents;
     return ready;
 }
@@ -2107,6 +2152,19 @@ static bool visit_wake_shell(void *ptr, void *ctx) {
 }
 
 void blood_linux_wake_ui(void) {
+    int fd = global_wake_fd();
+    if (fd >= 0 && ui_shell_wake_claim(&g_global_wake)) {
+        uint64_t one = 1u;
+        for (;;) {
+            ssize_t wr = write(fd, &one, sizeof(one));
+            if (wr == (ssize_t)sizeof(one)) break;
+            if (wr < 0 && errno == EINTR) continue;
+            if (!(wr < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) {
+                ui_shell_wake_cancel(&g_global_wake);
+            }
+            break;
+        }
+    }
     (void)ui_host_table_for_each(&g_shells, visit_wake_shell, NULL);
 }
 
@@ -2637,7 +2695,14 @@ uint64_t blood_ui_font_features(uint64_t host, uint64_t face, const uint8_t *fea
 void blood_ui_wait(uint64_t wait_ms) {
     if (wait_ms == 0uLL || tl_linux_in_live_cb) return;
     int timeout = wait_ms > 2000uLL ? 2000 : (int)wait_ms;
-    (void)poll(NULL, 0, timeout);
+    int fd = global_wake_fd();
+    if (fd < 0) {
+        (void)poll(NULL, 0, timeout);
+        return;
+    }
+    struct pollfd pfd = { .fd = fd, .events = POLLIN };
+    int ready = poll(&pfd, 1, timeout);
+    if (ready > 0 && (pfd.revents & POLLIN)) drain_global_wake();
 }
 
 #ifndef UI_LINUX_SHELL_UNITY

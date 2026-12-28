@@ -11,9 +11,9 @@ namespace ui.app
 priv enum HostVisibility {
     Hidden
     Visible
-    /// Set after a macOS single-window `EV_QUIT` (`mods == 0`) under `ClosePolicy.Ask` or
-    /// `Shell.on_close`: `windowShouldClose:` leaves it visible while the `windowWillClose:`
-    /// fallback orders it out; next diff reconciles both.
+    /// Set after a macOS or Linux single-window `EV_QUIT` (`mods == 0`) under `ClosePolicy.Ask` or
+    /// `Shell.on_close`: macOS `windowShouldClose:` (and Linux toplevel close) leaves it visible
+    /// while macOS `windowWillClose:` and Wayland `layer_closed` hide it; next diff reconciles both.
     Unknown
 }
 
@@ -1892,7 +1892,7 @@ priv fn advance_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Ru
             let slot_seq = r.live[ix].seq
             let close_idx = live_close_msg_idx(r, ix)
             if close_idx is .Some(midx) {
-                if std.os.target_os() == OS_MACOS && !r.headless {
+                if (std.os.target_os() == OS_MACOS || std.os.target_os() == OS_LINUX) && !r.headless {
                     r.live[ix].pending_reveal = false
                     r.live[ix].host_vis = .Unknown
                 }
@@ -1920,9 +1920,10 @@ priv fn advance_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Ru
                     r.live[ix].host_vis = .Hidden
                 }
                 .Ask => {
-                    if std.os.target_os() == OS_MACOS && !r.headless {
-                        // Single-window EV_QUIT comes from windowShouldClose: (still visible) or
-                        // the windowWillClose: fallback (ordered out); next diff reconciles both.
+                    if (std.os.target_os() == OS_MACOS || std.os.target_os() == OS_LINUX) && !r.headless {
+                        // Single-window EV_QUIT may leave the window visible (windowShouldClose:,
+                        // toplevel close) or already hidden (windowWillClose:, Wayland layer_closed);
+                        // next diff reconciles both.
                         r.live[ix].host_vis = .Unknown
                         r.live[ix].pending_reveal = false
                     }

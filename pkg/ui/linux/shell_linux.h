@@ -299,6 +299,7 @@ UI_LINUX_INTERNAL int      ms_until(uint64_t when, uint64_t now);
 UI_LINUX_INTERNAL bool     ui_linux_push_locked(LinuxShell *s, HostEvent ev);
 #endif
 UI_LINUX_INTERNAL void     ui_linux_push(LinuxShell *s, HostEvent ev);
+UI_LINUX_INTERNAL void     ui_linux_wake(LinuxShell *s);
 UI_LINUX_INTERNAL void     ui_linux_request_repaint(LinuxShell *s);
 UI_LINUX_INTERNAL int      ui_linux_poll_fds(LinuxShell *s, uint64_t host, struct pollfd *display, int timeout);
 UI_LINUX_INTERNAL void     drain_wake(LinuxShell *s);

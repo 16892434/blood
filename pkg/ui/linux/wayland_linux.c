@@ -1193,7 +1193,13 @@ static void layer_closed(void *data, struct zwlr_layer_surface_v1 *surface) {
         wl_surface_attach(s->wl_surf, NULL, 0, 0);
         wl_surface_commit(s->wl_surf);
     }
+    bool was_visible = ui_shell_core_is_visible(&s->core);
     ui_shell_core_set_visible(&s->core, false);
+    if (was_visible) {
+        // Notify the app/Runner so its tracked visibility (host_vis) does not stay .Visible.
+        ui_linux_push(s, (HostEvent){ .kind = EV_QUIT, .t_ns = mono_ns() });
+        ui_linux_wake(s);
+    }
 }
 static const struct zwlr_layer_surface_v1_listener layer_l = {
     .configure = layer_configure, .closed = layer_closed
@@ -1616,13 +1622,8 @@ UI_LINUX_INTERNAL uint64_t wayland_set_visible(LinuxShell *s) {
         wayland_drop_frame(s);
         if (s->ptr_inside) pointer_left(s);
         // Unmapping resets the role object and voids any configure still on its way: acking one
-        // would be a fatal error, so drop the toplevel (and unpinned or pre-v2 layer surfaces,
-        // letting the compositor re-pick the focused output or replay layer on show).
-        if (reg && reg->surface &&
-            (reg->request.output == UINT32_MAX ||
-             zwlr_layer_surface_v1_get_version(reg->surface) < ZWLR_LAYER_SURFACE_V1_SET_LAYER_SINCE_VERSION)) {
-            destroy_layer(reg);
-        }
+        // would be a fatal error, so drop the object it is addressed to. Showing makes a new one.
+        destroy_layer(reg);
         destroy_toplevel(s);
         wl_surface_attach(s->wl_surf, NULL, 0, 0);
         wl_surface_commit(s->wl_surf);
