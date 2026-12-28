@@ -1508,7 +1508,7 @@ test "ELF PIE module flags attach only to ELF Program and HostExport and lower T
     shard_add_row(mut a, EmitRow { kind: RowKind.ModuleFlags, key: "", text: "!llvm.module.flags = !{!4, !90300}\n" })?
     shard_add_row(mut a, named_row("@g_ie", "@g_ie = external dso_local thread_local(initialexec) global i64, align 8\n"))?
     shard_add_row(mut a, named_row("@g_int", "@g_int = internal thread_local global i64 0, align 8\n"))?
-    shard_add_row(mut a, named_row("@read_tls", "define i64 @read_tls() {\n  %a = load i64, ptr @g_ie, align 8\n  %b = load i64, ptr @g_int, align 8\n  %s = add i64 %a, %b\n  ret i64 %s\n}\n"))?
+    shard_add_row(mut a, named_row("@read_tls", "define i64 @read_tls() {\n  %a = load i64, ptr @g_ie, align 8\n  %b = load volatile i64, ptr @g_int, align 8\n  %s = add i64 %a, %b\n  ret i64 %s\n}\n"))?
     shard_add_elf_pie_flags(mut a, LlvmTarget.X86_64Linux, RtMode.Program)?
     shard_add_elf_pie_flags(mut a, LlvmTarget.X86_64Linux, RtMode.Program)?
     let shard_ir = shard_finish(a, ShardConfig { target: lx.clone() })?
@@ -1527,7 +1527,7 @@ test "ELF PIE module flags attach only to ELF Program and HostExport and lower T
     if std.os.target() is .Linux {
         provide { std.os.Libc } {
             let cc = ir_judge_cc()
-            if cc == "" { return }
+            assert cc != ""
             let dir = std.os.temp_dir("/tmp", "blood-elf-pie")?
             defer { std.os.remove_all(dir) ?? () }
             shard_test_write("$dir/shard.ll", shard_ir)?
@@ -1541,7 +1541,7 @@ test "ELF PIE module flags attach only to ELF Program and HostExport and lower T
             }
             assert out_s.status is std.sys.Exit.Code { code: 0 }
             let asm = std.bytes.to_str(provide { std.sys.SystemFs } { std.sys.Fs.read("$dir/shard.s")? })?
-            assert asm.contains("@TPOFF") && !asm.contains("GOTTPOFF") && !asm.contains("__tls_get_addr")
+            assert asm.contains("g_ie@TPOFF") && asm.contains("g_int@TPOFF") && !asm.contains("GOTTPOFF") && !asm.contains("__tls_get_addr")
             let out_r = provide { std.sys.SystemProcess } {
                 let cmd = std.sys.command(cc)
                 for arg in ["-Wno-override-module", "-O2", "-fPIC", "--target=x86_64-unknown-linux-gnu", "-c", "-o", "$dir/rt.o", "$dir/rt.ll"] {
