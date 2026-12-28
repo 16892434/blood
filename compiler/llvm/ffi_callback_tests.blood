@@ -1378,7 +1378,8 @@ test "Clang round-trip executes TLS_CONT_STATE isolation across nested, fallible
     let fall_ir = ltf_tramp_ir(m, mut memo, mut traps, target, flags, 4, ltf_cb_fall(), RtMode.Library)?
     let host_ir = ltf_tramp_ir(m, mut memo, mut traps, target, flags, 2, ltf_cb_ctx(), RtMode.HostExport)?
     assert fall_ir.contains("cb_abort:\n") && fall_ir.contains("cb_abort_pre:\n")
-    assert host_ir.contains("%cb_csnode") && host_ir.contains("store ptr %cb_csnode, ptr %cb_csn_hp, align 8\n")
+    assert host_ir.contains("  %cb_jp_save = alloca ptr, align 8\n") && host_ir.contains("store ptr null, ptr %cb_jp_ptr, align 8")
+    assert !host_ir.contains("%cb_csnode") && !host_ir.contains("%cb_uwnode")
 
     let rt_src = "source_filename = \"cont_cb\"\n"
     write_export_frame_runtime(mut rt_src, "internal ", ExportFrameMode.Host, target)
@@ -1486,7 +1487,7 @@ test "Clang round-trip executes TLS_CONT_STATE isolation across nested, fallible
     c.push("  assert(c_cb_fall(3, &fenvD) == 0);\n  assert(fenvD.err_state == 1);\n  assert(seenD == 0);\n  assert(g_fall_probe_calls == 0);\n  assert(g_foreign_exits == fx_before + 1);\n  assert(c_tls_get(OFF) == INTERRUPTED);\n")
     c.push("  c_set_jmp((void *)g_host_jb);\n  c_set_head((void *)&g_outer);\n  c_tls_set(OFF, INTERRUPTED);\n  g_host_probe_calls = 0;\n")
     c.push("  if (_setjmp(g_host_jb) == 0) {\n    (void)c_cb_host(0, g_host_env);\n    return 10;\n  }\n")
-    c.push("  assert(g_host_probe_calls == 1);\n  assert(c_tls_get(OFF) == INTERRUPTED);\n  assert(c_head() == (void *)&g_outer);\n")
+    c.push("  assert(g_host_probe_calls == 1);\n  assert(c_tls_get(OFF) == 0xBEEFULL);\n  assert(c_head() == (void *)&g_outer);\n")
     c.push("  c_set_jmp((void *)g_host_jb);\n  c_set_head((void *)&g_outer);\n  c_tls_set(OFF, INTERRUPTED);\n  g_host_probe_calls = 0;\n")
     c.push("  assert(c_cb_host(1, g_host_env) == 5);\n  assert(g_host_probe_calls == 1);\n  assert(c_tls_get(OFF) == INTERRUPTED);\n  assert(c_head() == (void *)&g_outer);\n")
     c.push("  assert(c_tls_get(0) == 0ULL);\n  return 0;\n}\n")
