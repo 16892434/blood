@@ -995,7 +995,7 @@ priv fn export_framed_wrapper(
     let cs_save_ir: str = if !spec.firewall { "${export_cont_save_clear_ir(spec.rt_mode, target, "%cs_save", "cs_sv_done")}cs_sv_done:\n" } else { "" }
     // `cs_push` must stay strictly after `eh_push` and `mask_push`: `eh_pop`/`mask_pop` restore
     // the pre-push head and unlink `%csnode` in one store.
-    let cs_push: str = if mask_node { export_cont_node_push_ir("", "%csnode", spec.rt_mode, target, "%cs_save") } else { "" }
+    let cs_push: str = if mask_node { export_cont_node_push_ir("", "%csnode", spec.rt_mode, target, "%cs_save", Option<str>.None) } else { "" }
     let begin: Vec<str> = if spec.track_arena { [
         "%base_ptr = ${rt_tls_addr_call(spec.rt_mode, target, "@__blood_arena_base")}",
         "%wm_ptr = ${rt_tls_addr_call(spec.rt_mode, target, "@__blood_arena_wm")}",

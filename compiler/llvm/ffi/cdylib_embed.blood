@@ -461,7 +461,7 @@ priv fn export_cont_restore_blocks(mode: RtMode, target: LlvmTarget, pfx: str, s
 /// [[export_cont_node_push_ir]] relies on its caller pushing it after `eh_push`/`mask_push` and
 /// popping via `eh_pop`/`mask_pop`, which restore the pre-push head and unlink `%csnode` in one
 /// store.
-priv fn export_cont_node_push_ir(p: str, node: str, mode: RtMode, target: LlvmTarget, slot: str) -> str {
+priv fn export_cont_node_push_ir(p: str, node: str, mode: RtMode, target: LlvmTarget, slot: str, jp_expr: Option<str>) -> str {
     let pal = ptr_bytes(target_ptr_width(target))
     let out = ""
     out.push("  %${p}csn_hp = ${rt_tls_addr_call(mode, target, "@__blood_ctx_restore_head")}\n")
@@ -475,9 +475,14 @@ priv fn export_cont_node_push_ir(p: str, node: str, mode: RtMode, target: LlvmTa
     out.push("  %${p}csn_sv = load volatile i64, ptr $slot, align 8\n")
     out.push("  %${p}csn_cp = getelementptr inbounds { [4 x ptr], i64 }, ptr $node, i64 0, i32 1\n")
     out.push("  store i64 %${p}csn_sv, ptr %${p}csn_cp, align 8\n")
-    out.push("  %${p}csn_jpp = ${rt_tls_addr_call(mode, target, "@__blood_export_jmp")}\n")
-    out.push("  %${p}csn_jp = load ptr, ptr %${p}csn_jpp, align $pal\n")
-    out.push("  store ptr %${p}csn_jp, ptr %${p}csn_sp, align $pal\n")
+    match jp_expr {
+        Option.Some(expr) => out.push("  store ptr $expr, ptr %${p}csn_sp, align $pal\n")
+        Option.None => {
+            out.push("  %${p}csn_jpp = ${rt_tls_addr_call(mode, target, "@__blood_export_jmp")}\n")
+            out.push("  %${p}csn_jp = load ptr, ptr %${p}csn_jpp, align $pal\n")
+            out.push("  store ptr %${p}csn_jp, ptr %${p}csn_sp, align $pal\n")
+        }
+    }
     out.push("  store ptr $node, ptr %${p}csn_hp, align $pal\n")
     out
 }

@@ -535,12 +535,12 @@ priv fn emit_objc_block_invoke(mut out: str, mut memo: EmitMemo, mut traps: Trap
     if embeds_eh {
         push_export_personality_decl(mut traps, rt_mode)
         push_cb_eh_enter(mut body, mut t, mut memo, mut traps, rt_mode, m.uses_arena)?
-        push_cb_cont_node(mut body, mut t, mut traps, rt_mode)?
+        push_cb_cont_node(mut body, mut t, mut traps, rt_mode, Option<str>.None)?
     } else if unwind_eh {
         push_cb_objc_uw_save(mut body, mut t, mut traps, rt_mode)?
     } else if blk_mask_node {
         push_cb_mask_node(mut body, mut t, mut traps, rt_mode)?
-        push_cb_cont_node(mut body, mut t, mut traps, rt_mode)?
+        push_cb_cont_node(mut body, mut t, mut traps, rt_mode, Option<str>.None)?
     }
     if guarded_pop {
         let pop_link: str = if rt_mode is RtMode.HostExport { "" } else { "hidden " }
@@ -560,7 +560,7 @@ priv fn emit_objc_block_invoke(mut out: str, mut memo: EmitMemo, mut traps: Trap
         out.push("  br i1 %cb_arena_owned, label %blk_arena_out, label %blk_ret\nblk_arena_out:\n  call void ${cb_arena_exit_sym()}()\n  br label %blk_ret\nblk_ret:\n")
     }
     if wrap_pool { out.push("  call void @$pop_sym(ptr %arp)\n") }
-    push_cb_sentinel_pop(mut out, embeds_eh, blk_mask_node, ptr_bytes(pw))
+    push_cb_sentinel_pop(mut out, embeds_eh, blk_mask_node, false, ptr_bytes(pw))
     if guard_jmp { push_cb_jmp_restore(mut out, rt_mode, target, "ret") }
     out.push(export_cont_restore_from_ptr_ir(rt_mode, target, "cbr", "%cb_csave", "cbr_done"))
     out.push("cbr_done:\n")

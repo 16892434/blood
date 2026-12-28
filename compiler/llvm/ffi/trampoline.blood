@@ -1100,15 +1100,17 @@ priv fn push_cb_eh_enter(mut body: str, mut t: Tramp, mut memo: EmitMemo, mut tr
     body.push(export_mask_node_push_ir("cb_", "%cb_uwnode", rt_mode, target))
 }
 
-/// Unlink the EH mark/mask sentinel (and leave `@__blood_export_frame`) pushed by
-/// [[push_cb_eh_enter]] or [[push_cb_mask_node]], emitted after post-call handle checks and
-/// arena/pool teardown on the normal-return and post-call `cb_abort` epilogues.
-pub fn push_cb_sentinel_pop(mut out: str, embeds_eh: bool, mask_node: bool, pal: u64) {
+/// Unlink the EH mark/mask/cont-state sentinel (and leave `@__blood_export_frame`) pushed at
+/// entry, emitted after post-call handle checks and arena/pool teardown on the normal-return and
+/// post-call `cb_abort` epilogues.
+pub fn push_cb_sentinel_pop(mut out: str, embeds_eh: bool, mask_node: bool, cont_node: bool, pal: u64) {
     if embeds_eh {
         out.push(export_eh_mark_pop_ir("cb_", pal))
         out.push("  call void @__blood_export_leave(ptr %cb_xframe)\n")
     } else if mask_node {
         out.push(export_mask_node_pop_ir("cb_", pal))
+    } else if cont_node {
+        out.push("  store ptr %cb_csn_in, ptr %cb_csn_hp, align $pal\n")
     }
 }
 
@@ -1169,15 +1171,16 @@ pub fn cb_cont_clear_ir(mode: RtMode, target: LlvmTarget, pfx: str) -> str {
 
 /// Link the `{ [4 x ptr], i64 }` cont-state sentinel `%cb_csnode` onto
 /// `@__blood_ctx_restore_head` strictly after the EH/mask sentinels already pushed by
-/// [[push_cb_eh_enter]] or [[push_cb_mask_node]], so a trap or Objective-C unwind restores
-/// `TLS_CONT_STATE` saved in `%cb_csave`. `eh_pop`/`mask_pop` restore the pre-push head and
-/// unlink `%cb_csnode` with the sentinel below it.
-priv fn push_cb_cont_node(mut body: str, mut t: Tramp, mut traps: TrapSiteTable, rt_mode: RtMode) fails { BodyGap } {
+/// [[push_cb_eh_enter]] or [[push_cb_mask_node]] (or on its own for a firewall callback), so a
+/// trap or Objective-C unwind restores `TLS_CONT_STATE` saved in `%cb_csave`. `eh_pop`/`mask_pop`
+/// restore the pre-push head and unlink `%cb_csnode` with the sentinel below it; a firewall
+/// callback supplies its saved outer jump buffer through `jp_expr`.
+priv fn push_cb_cont_node(mut body: str, mut t: Tramp, mut traps: TrapSiteTable, rt_mode: RtMode, jp_expr: Option<str>) fails { BodyGap } {
     let target = t.target
     if target_is_wasm(target) { return }
     push_export_mask_decls(mut traps, rt_mode, target, true)
     tramp_alloca(mut t, "%cb_csnode", "{ [4 x ptr], i64 }", 4u64 * ptr_bytes(target_ptr_width(target)) + 8u64, 8u64)?
-    body.push(export_cont_node_push_ir("cb_", "%cb_csnode", rt_mode, target, "%cb_csave"))
+    body.push(export_cont_node_push_ir("cb_", "%cb_csnode", rt_mode, target, "%cb_csave", jp_expr))
 }
 
 /// Which C entry point is lowering `CCallback.params` in [[tramp_lower_params]].
