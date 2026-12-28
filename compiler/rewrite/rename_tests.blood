@@ -158,4 +158,32 @@ test "settle_dot_calls keeps unpaired cross-owner and leading-dot calls fail-clo
     assert same.settle_dot_calls(mut lfp, .Selected, [.Rewrite])? == 0u64
     assert lfp.edits.len() == 0
     assert lfp.blocked.any { b => b.message.contains("could not isolate a receiver member token") }
+
+    // `drop_dot_edits` updates canonical candidate state so `verify_file` never resurrects it.
+    let dfp = same.scan_file(csrc, unit, mut session) { surf => project_names(names, surf) }?
+    assert same.settle_dot_calls(mut dfp, .Selected, [.Rewrite])? == 0u64
+    assert dfp.edits.len() == 1
+    let sp = (dfp.edits[0].lo, dfp.edits[0].hi)
+    assert same.drop_dot_edits(mut dfp, [sp]) == 1u64
+    assert same.drop_dot_edits(mut dfp, [sp]) == 0u64
+    assert dfp.edits.len() == 0
+    assert !dfp.has_local_edit
+    let (dpost, dremap) = post_names_fixture(names, same)
+    same.verify_file(csrc, unit, mut dfp, dremap, mut session) { surf => project_names(dpost, surf) }?
+    assert dfp.edits.len() == 0
+
+    // `unshift_offset` preserves exact boundary mapping across growing and empty replacements.
+    assert unshift_offset([], 7u64) == 7u64
+    let spans: Vec<ActiveSpan> = [
+        ActiveSpan { index: 0, old_lo: 2, old_hi: 5, new_lo: 2, new_hi: 7 },
+        ActiveSpan { index: 1, old_lo: 10, old_hi: 12, new_lo: 12, new_hi: 12 },
+    ]
+    let sv = spans.view_of()
+    assert unshift_offset(sv, 1u64) == 1u64
+    assert unshift_offset(sv, 2u64) == 2u64
+    assert unshift_offset(sv, 6u64) == 2u64
+    assert unshift_offset(sv, 7u64) == 5u64
+    assert unshift_offset(sv, 9u64) == 7u64
+    assert unshift_offset(sv, 12u64) == 12u64
+    assert unshift_offset(sv, 15u64) == 15u64
 }

@@ -1017,24 +1017,44 @@ priv fn build_rewrite_plan_with_std(
     }
     if blocked.len() > 0 { return .Ok(finish_blocked_plan(move digests, ops, drafts, filters, move blocked)) }
 
-    let post_blocked = match verify_staged_plan(
-        lib, capture.delta, plan, scan_order.view_of(), mut drafts, locs, filters, fmt, mut session,
-        retired,
-    ) {
-        .Ok(b) => b
-        .Err(err) => return .Err(err)
+    let DotSettleResult { retained: retained_dot_notes, planned: pending_dot, watched: watched_dot, pre_unattributed } = move dot_settled
+    let rounds_left = MAX_DOT_VERIFY_ROUNDS
+    let max_outer = MAX_DOT_VERIFY_ROUNDS + 2u64
+    for outer in 0u64..max_outer {
+        let prev_edits: Vec<(u64, Vec<blood.rewrite.SpanEdit>)> = if outer > 0 && pending_dot.len() > 0 {
+            snapshot_selected_edits(ops, scan_order.view_of(), filters, drafts)
+        } else { [] }
+        let post_blocked = match verify_staged_plan(
+            lib, capture.delta, plan, scan_order.view_of(), mut drafts, locs, filters, fmt, mut session,
+            retired,
+        ) {
+            .Ok(b) => b
+            .Err(err) => return .Err(err)
+        }
+        if post_blocked.len() > 0 { return .Ok(finish_blocked_plan(move digests, ops, drafts, filters, move post_blocked)) }
+        if pending_dot.len() == 0 { break }
+        if outer > 0 && snapshot_selected_edits(ops, scan_order.view_of(), filters, drafts) == prev_edits { break }
+        let vr = match verify_plan_dot_calls(
+            root, raw_program, digests, plan, ops, scan_order.view_of(), filters,
+            std.mem.take(mut pending_dot), watched_dot.view_of(), pre_unattributed,
+            mut rounds_left, fmt, mut dot_session, mut drafts,
+        ) {
+            .Ok(v) => v
+            .Err(err) => return .Err(err)
+        }
+        retained_dot_notes += vr.extra_notes
+        if vr.blocked.len() > 0 { return .Ok(finish_blocked_plan(move digests, ops, drafts, filters, move vr.blocked)) }
+        pending_dot = move vr.surviving
+        // Re-run staged capture checks whenever the overlay dropped a `.Merge` edit, even when no
+        // active dot-member edits remain (a reverted `s.old()` can be captured by a sibling move).
+        if vr.overlay_dropped == 0 { break }
+        if outer + 1 == max_outer {
+            return .Ok(finish_blocked_plan(move digests, ops, drafts, filters, [
+                to_blocked_json(migration_path, "", .None, "", "rewritten dot-call edits did not settle after follow-up staging"),
+            ]))
+        }
     }
-    if post_blocked.len() > 0 { return .Ok(finish_blocked_plan(move digests, ops, drafts, filters, move post_blocked)) }
-
-    let (dot_blocked, extra_dot_notes) = match verify_plan_dot_calls(
-        root, move raw_program, digests, ops, scan_order.view_of(), filters,
-        move dot_settled.planned, dot_settled.pre_unattributed, fmt, mut dot_session, mut drafts,
-    ) {
-        .Ok(pair) => pair
-        .Err(err) => return .Err(err)
-    }
-    if dot_blocked.len() > 0 { return .Ok(finish_blocked_plan(move digests, ops, drafts, filters, move dot_blocked)) }
-    let retained_dot_notes = dot_settled.retained + extra_dot_notes
+    close_check_session(mut dot_session)
 
     let retired_remaining = false
     if retired_policy is .OverlayExternal { probe: .CheckRemaining, .. } {

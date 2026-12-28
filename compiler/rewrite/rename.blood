@@ -620,6 +620,40 @@ pub fn Migration.Plan.settle_dot_calls(
     retained
 }
 
+/// Mark active dot-member edit candidates whose original half-open `(lo, hi)` byte span is in
+/// `spans` as dropped, queue their items for follow-up capture checks in `verify_file`, and rebuild
+/// `file.edits`, `file.moved_decls`, and `file.has_local_edit`. Unknown or already-dropped spans
+/// are ignored; callers add any `Migration.Note` themselves. Returns the number dropped.
+pub fn Migration.Plan.drop_dot_edits(
+    plan: Migration.Plan,
+    mut file: Migration.FilePlan,
+    spans: [(u64, u64)],
+) -> u64 {
+    if spans.len() == 0 || file.candidates.len() == 0 { return 0u64 }
+    let kill = Set.new<(u64, u64)>()
+    for sp in spans { let _ = kill.insert(sp) }
+    let seen_items = Set.new<u64>()
+    for it in file.capture_items { let _ = seen_items.insert(it) }
+    let dropped: u64 = 0
+    for i in 0..file.candidates.len() {
+        let is_dot = file.candidates[i].kind is .DotMember
+        let is_dropped = file.candidates[i].state is .Dropped
+        let sp = (file.candidates[i].lo, file.candidates[i].hi)
+        if !is_dot || is_dropped || !kill.contains(sp) { continue }
+        let item = file.candidates[i].item
+        file.candidates[i].state = .Dropped
+        if seen_items.insert(item) { file.capture_items.push(item) }
+        dropped += 1
+    }
+    if dropped > 0 {
+        let (edits, moved_decls, has_local_edit) = materialize_edits(plan, file.candidates.view_of())
+        file.edits = move edits
+        file.moved_decls = move moved_decls
+        file.has_local_edit = has_local_edit
+    }
+    dropped
+}
+
 priv fn remove_fallback_notes(mut list: Vec<Migration.Note>, drop: std.BTreeSet<Migration.Note>) {
     if drop.len() == 0 || list.len() == 0 { return }
     let old = std.mem.take(mut list)
@@ -1460,13 +1494,9 @@ priv fn shift_untouched_span(active: [ActiveSpan], lo: u64, hi: u64) -> Option<(
 }
 
 priv fn unshift_offset(active: [ActiveSpan], new_pos: u64) -> u64 {
-    let src_at: u64 = 0
-    let out_at: u64 = 0
-    for sp in active {
-        if sp.new_hi <= new_pos { src_at = sp.old_hi; out_at = sp.new_hi; continue }
-        if sp.new_lo <= new_pos { return sp.old_lo }
-        break
-    }
+    let i = active.partition_point { sp => sp.new_hi <= new_pos }
+    if i < active.len() && active[i].new_lo <= new_pos { return active[i].old_lo }
+    let (src_at, out_at) = if i > 0 { (active[i - 1].old_hi, active[i - 1].new_hi) } else { (0u64, 0u64) }
     src_at + (new_pos - out_at)
 }
 
