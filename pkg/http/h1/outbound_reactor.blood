@@ -2174,7 +2174,7 @@ priv fn step_tls_handshake(mut c: ClientReactorState, mut poll: std.sys.Poller, 
     let before: HandshakeMark = reactor_handshake_mark(hs)
     unwatch_slot_fd(mut c, mut poll, slot, hs.borrow_fd())
     let res: Result<ReactorTlsDrive, tls.Error> = try {
-        Result.Ok(reactor_tls_handshake_advance(move hs, mut c.tls_rx_scratch)?)
+        Result.Ok(hs.advance(mut c.tls_rx_scratch)?)
     } catch {
         err => Result.Err(err),
     }
@@ -2358,6 +2358,9 @@ priv fn drive_sending(
                     tls.io.Flow.Failed { error } => { fault = Option.Some(fetch_fault(tls_socket_fault(move error))); break },
                 }
             }
+            if head_sent == head_len && body_sent == target_body {
+                reactor_wire_release_idle_tx(mut s.wire)
+            }
             cur = LiveTransport.Tls { stream: s }
         },
     }
@@ -2499,7 +2502,7 @@ priv fn recv_transport_once(
         },
         LiveTransport.Tls { stream } => {
             let (next_s, flow): (ReactorTlsStream, tls.io.Flow) = if allow_socket {
-                reactor_tls_stream_read(move stream, mut into, mut tls_scratch)
+                stream.read(mut into, mut tls_scratch)
             } else {
                 stream.read_buffered(mut into)
             }
@@ -2954,7 +2957,11 @@ priv fn flush_tls_if_writable(move t: LiveTransport) -> (LiveTransport, Option<F
         LiveTransport.Tls { stream } => {
             if !stream.wants_write() { return (LiveTransport.Tls { stream }, Option.None) }
             match stream.flush() {
-                tls.io.Flush.Done | tls.io.Flush.Pending => (LiveTransport.Tls { stream }, Option.None),
+                tls.io.Flush.Done => {
+                    reactor_wire_release_idle_tx(mut stream.wire)
+                    (LiveTransport.Tls { stream }, Option.None)
+                },
+                tls.io.Flush.Pending => (LiveTransport.Tls { stream }, Option.None),
                 tls.io.Flush.Failed { error } => (LiveTransport.Tls { stream }, Option.Some(fetch_fault(tls_socket_fault(move error)))),
             }
         },
