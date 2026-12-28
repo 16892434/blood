@@ -26,10 +26,10 @@ pub fn DVec2.new(x: f64, y: f64) -> DVec2 { DVec2 { x, y } }
 pub fn DVec2.splat(v: f64) -> DVec2 { DVec2 { x: v, y: v } }
 
 @inline
-pub fn DVec2.from_vec2(a: Vec2) -> DVec2 { DVec2 { x: a.x.to_f64(), y: a.y.to_f64() } }
+pub fn DVec2.from_f32(a: Vec2) -> DVec2 { DVec2 { x: a.x.to_f64(), y: a.y.to_f64() } }
 
 @inline
-pub fn DVec2.to_vec2(a: DVec2) -> Vec2 { Vec2 { x: a.x.to_f32(), y: a.y.to_f32() } }
+pub fn DVec2.to_f32(a: DVec2) -> Vec2 { Vec2 { x: a.x.to_f32(), y: a.y.to_f32() } }
 
 @inline
 pub fn DVec2.extend(a: DVec2, z: f64) -> DVec3 { DVec3 { x: a.x, y: a.y, z } }
@@ -78,7 +78,7 @@ pub fn DVec2.distance_sq(a: DVec2, b: DVec2) -> f64 { a.sub(b).length_sq() }
 @inline
 pub fn DVec2.distance(a: DVec2, b: DVec2) -> f64 { a.sub(b).length() }
 
-@inline(always)
+@inline
 pub fn DVec2.is_finite(a: DVec2) -> bool { std.f64.is_finite(a.x) && std.f64.is_finite(a.y) }
 
 /// Normalizes via max-component scaling so extreme finite magnitudes do not overflow
@@ -109,13 +109,13 @@ pub fn DVec2.lerp(a: DVec2, b: DVec2, t: f64) -> DVec2 {
 pub fn DVec2.abs(a: DVec2) -> DVec2 { DVec2 { x: a.x.abs(), y: a.y.abs() } }
 
 /// Component-wise IEEE-754 `minimumNumber` (returns the non-NaN operand; prefers `-0.0`).
-@inline(always)
+@inline
 pub fn DVec2.min(a: DVec2, b: DVec2) -> DVec2 {
     DVec2 { x: std.f64.min(a.x, b.x), y: std.f64.min(a.y, b.y) }
 }
 
 /// Component-wise IEEE-754 `maximumNumber` (returns the non-NaN operand; prefers `+0.0`).
-@inline(always)
+@inline
 pub fn DVec2.max(a: DVec2, b: DVec2) -> DVec2 {
     DVec2 { x: std.f64.max(a.x, b.x), y: std.f64.max(a.y, b.y) }
 }
@@ -170,12 +170,12 @@ pub fn DVec3.new(x: f64, y: f64, z: f64) -> DVec3 { DVec3 { x, y, z } }
 pub fn DVec3.splat(v: f64) -> DVec3 { DVec3 { x: v, y: v, z: v } }
 
 @inline
-pub fn DVec3.from_vec3(a: Vec3) -> DVec3 {
+pub fn DVec3.from_f32(a: Vec3) -> DVec3 {
     DVec3 { x: a.x.to_f64(), y: a.y.to_f64(), z: a.z.to_f64() }
 }
 
 @inline
-pub fn DVec3.to_vec3(a: DVec3) -> Vec3 {
+pub fn DVec3.to_f32(a: DVec3) -> Vec3 {
     Vec3 { x: a.x.to_f32(), y: a.y.to_f32(), z: a.z.to_f32() }
 }
 
@@ -250,7 +250,7 @@ pub fn DVec3.distance_sq(a: DVec3, b: DVec3) -> f64 { a.sub(b).length_sq() }
 @inline
 pub fn DVec3.distance(a: DVec3, b: DVec3) -> f64 { a.sub(b).length() }
 
-@inline(always)
+@inline
 pub fn DVec3.is_finite(a: DVec3) -> bool {
     std.f64.is_finite(a.x) && std.f64.is_finite(a.y) && std.f64.is_finite(a.z)
 }
@@ -290,7 +290,7 @@ pub fn DVec3.abs(a: DVec3) -> DVec3 {
 }
 
 /// Component-wise IEEE-754 `minimumNumber` (returns the non-NaN operand; prefers `-0.0`).
-@inline(always)
+@inline
 pub fn DVec3.min(a: DVec3, b: DVec3) -> DVec3 {
     DVec3 {
         x: std.f64.min(a.x, b.x)
@@ -300,7 +300,7 @@ pub fn DVec3.min(a: DVec3, b: DVec3) -> DVec3 {
 }
 
 /// Component-wise IEEE-754 `maximumNumber` (returns the non-NaN operand; prefers `+0.0`).
-@inline(always)
+@inline
 pub fn DVec3.max(a: DVec3, b: DVec3) -> DVec3 {
     DVec3 {
         x: std.f64.max(a.x, b.x)
@@ -362,12 +362,12 @@ pub fn DVec4.new(x: f64, y: f64, z: f64, w: f64) -> DVec4 { DVec4 { x, y, z, w }
 pub fn DVec4.splat(v: f64) -> DVec4 { DVec4 { x: v, y: v, z: v, w: v } }
 
 @inline
-pub fn DVec4.from_vec4(a: Vec4) -> DVec4 {
+pub fn DVec4.from_f32(a: Vec4) -> DVec4 {
     DVec4 { x: a.x.to_f64(), y: a.y.to_f64(), z: a.z.to_f64(), w: a.w.to_f64() }
 }
 
 @inline
-pub fn DVec4.to_vec4(a: DVec4) -> Vec4 {
+pub fn DVec4.to_f32(a: DVec4) -> Vec4 {
     Vec4 { x: a.x.to_f32(), y: a.y.to_f32(), z: a.z.to_f32(), w: a.w.to_f32() }
 }
 
@@ -435,7 +435,7 @@ pub fn DVec4.distance_sq(a: DVec4, b: DVec4) -> f64 { a.sub(b).length_sq() }
 @inline
 pub fn DVec4.distance(a: DVec4, b: DVec4) -> f64 { a.sub(b).length() }
 
-@inline(always)
+@inline
 pub fn DVec4.is_finite(a: DVec4) -> bool {
     std.f64.is_finite(a.x) && std.f64.is_finite(a.y) &&
         std.f64.is_finite(a.z) && std.f64.is_finite(a.w)
@@ -481,7 +481,7 @@ pub fn DVec4.abs(a: DVec4) -> DVec4 {
 }
 
 /// Component-wise IEEE-754 `minimumNumber` (returns the non-NaN operand; prefers `-0.0`).
-@inline(always)
+@inline
 pub fn DVec4.min(a: DVec4, b: DVec4) -> DVec4 {
     DVec4 {
         x: std.f64.min(a.x, b.x)
@@ -492,7 +492,7 @@ pub fn DVec4.min(a: DVec4, b: DVec4) -> DVec4 {
 }
 
 /// Component-wise IEEE-754 `maximumNumber` (returns the non-NaN operand; prefers `+0.0`).
-@inline(always)
+@inline
 pub fn DVec4.max(a: DVec4, b: DVec4) -> DVec4 {
     DVec4 {
         x: std.f64.max(a.x, b.x)

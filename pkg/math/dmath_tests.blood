@@ -128,8 +128,8 @@ test "f64 vectors cover componentwise arithmetic, rounding, normalization and co
     assert math.DVec4.new(0.0, 0.0, 0.0, nan64).normalize_or_zero() == math.DVec4.ZERO
     assert dvec3_near(math.DVec3.new(1.5, 2.0, 0.0).normalize_or_zero(), math.DVec3.new(0.6, 0.8, 0.0), 1.0e-14)
     assert math.DVec3.new(1.0e200, 0.0, 0.0).normalize_or_zero() == math.DVec3.X
-    let sub_one = std.f64.from_bits(1u64)
-    let sub_two = std.f64.from_bits(2u64)
+    let sub_one = std.f64.from_bits(1)
+    let sub_two = std.f64.from_bits(2)
     let tiny_unit = math.DVec3.new(sub_one, sub_two, 0.0).normalize_or_zero()
     assert dvec3_near(tiny_unit, math.DVec3.new(0.4472135954999579, 0.8944271909999159, 0.0), 1.0e-14)
     let huge_len = math.DVec3.new(3.0e200, 4.0e200, 0.0).length()
@@ -148,13 +148,13 @@ test "f64 vectors cover componentwise arithmetic, rounding, normalization and co
     let v2 = math.Vec2.new(1.5, -2.25)
     let v3 = math.Vec3.new(1.5, -2.25, 3.125)
     let v4 = math.Vec4.new(1.5, -2.25, 3.125, -4.0625)
-    assert math.DVec2.from_vec2(v2).to_vec2() == v2
-    assert math.DVec3.from_vec3(v3).to_vec3() == v3
-    assert math.DVec4.from_vec4(v4).to_vec4() == v4
-    assert math.DVec3.from_vec3(v3) == math.DVec3.new(1.5, -2.25, 3.125)
-    assert math.DVec2.from_vec2(v2) == math.DVec2.new(1.5, -2.25)
-    assert math.DVec4.from_vec4(v4) == math.DVec4.new(1.5, -2.25, 3.125, -4.0625)
-    assert math.DVec2.from_vec2(v2).extend(3.125).to_vec3() == v3
+    assert math.DVec2.from_f32(v2).to_f32() == v2
+    assert math.DVec3.from_f32(v3).to_f32() == v3
+    assert math.DVec4.from_f32(v4).to_f32() == v4
+    assert math.DVec3.from_f32(v3) == math.DVec3.new(1.5, -2.25, 3.125)
+    assert math.DVec2.from_f32(v2) == math.DVec2.new(1.5, -2.25)
+    assert math.DVec4.from_f32(v4) == math.DVec4.new(1.5, -2.25, 3.125, -4.0625)
+    assert math.DVec2.from_f32(v2).extend(3.125).to_f32() == v3
 }
 
 test "f64 mat3 rotations, determinant identities, inverse and solve stay accurate" {
@@ -236,9 +236,9 @@ test "f64 mat3 rotations, determinant identities, inverse and solve stay accurat
         math.Vec3.new(-4.5, 5.25, 6.125),
         math.Vec3.new(7.5, -8.25, 9.125),
     )
-    assert math.DMat3.from_mat3_f32(mf32).to_mat3_f32() == mf32
+    assert math.DMat3.from_f32(mf32).to_f32() == mf32
     assert dmat3_near(
-        math.DMat3.from_mat3_f32(mf32),
+        math.DMat3.from_f32(mf32),
         math.DMat3.from_cols(
             math.DVec3.new(1.5, -2.25, 3.125),
             math.DVec3.new(-4.5, 5.25, 6.125),
@@ -350,7 +350,7 @@ test "f64 mat4 transforms, determinant identities, inverse and solve handle pivo
         math.Quat.from_rotation_z(0.5),
         math.Vec3.new(1.0, -2.0, 3.0),
     )
-    assert math.DMat4.from_mat4_f32(mf32).to_mat4_f32() == mf32
+    assert math.DMat4.from_f32(mf32).to_f32() == mf32
 }
 
 test "f64 quaternions round-trip matrices, axis-angle, all Euler orders, and arcs" {
@@ -362,12 +362,12 @@ test "f64 quaternions round-trip matrices, axis-angle, all Euler orders, and arc
     assert dquat_same_rotation(math.DQuat.from_axis_angle(math.DVec3.ZERO, 1.0), math.DQuat.IDENTITY, 1.0e-15)
     assert dquat_same_rotation(math.DQuat.from_axis_angle(math.DVec3.Z, std.f64.NAN), math.DQuat.IDENTITY, 1.0e-15)
 
-    let qa = math.DQuat.from_euler(math.EulerRot.Yxz, 0.4, 0.2, -0.3)
+    let qa = math.DQuat.from_euler(.Yxz, 0.4, 0.2, -0.3)
     let qb = math.DQuat.from_rotation_z(0.7)
     assert dquat_same_rotation(qa.mul(qb), math.DQuat.from_mat3(qa.mul(qb).to_mat3()), 1.0e-14)
     assert dvec3_near(qa.mul(qb).mul_vec3(math.DVec3.new(1.0, -2.0, 3.0)), qa.mul(qb).to_mat3().mul_vec3(math.DVec3.new(1.0, -2.0, 3.0)), 1.0e-14)
 
-    let q = math.DQuat.from_euler(math.EulerRot.Xyz, 0.3, -0.5, 0.7)
+    let q = math.DQuat.from_euler(.Xyz, 0.3, -0.5, 0.7)
     let m = q.to_mat3()
     let q_from_m = math.DQuat.from_mat3(m)
     assert dquat_same_rotation(q, q_from_m, 1.0e-13)
@@ -377,7 +377,8 @@ test "f64 quaternions round-trip matrices, axis-angle, all Euler orders, and arc
     assert dquat_same_rotation(math.DQuat.from_rotation_z(std.f64.PI), math.DQuat.from_mat3(math.DMat3.from_rotation_z(std.f64.PI)), 1.0e-13)
 
     let axis = math.DVec3.new(1.0, 2.0, -2.0)
-    for angle in [0.3f64, 1.2, 2.5] {
+    let angles: [f64; 3] = [0.3, 1.2, 2.5]
+    for angle in angles {
         let q_aa = math.DQuat.from_axis_angle(axis, angle)
         let (out_axis, out_angle) = q_aa.to_axis_angle()
         assert near64(out_angle, angle, 1.0e-13)
@@ -388,8 +389,8 @@ test "f64 quaternions round-trip matrices, axis-angle, all Euler orders, and arc
     assert id_axis == math.DVec3.X && id_angle == 0.0
 
     let orders: [math.EulerRot; 6] = [
-        math.EulerRot.Zyx, math.EulerRot.Zxy, math.EulerRot.Yxz,
-        math.EulerRot.Yzx, math.EulerRot.Xyz, math.EulerRot.Xzy,
+        .Zyx, .Zxy, .Yxz,
+        .Yzx, .Xyz, .Xzy,
     ]
     for order in orders {
         let q_e = math.DQuat.from_euler(order, 0.4, -0.3, 0.7)
@@ -416,13 +417,13 @@ test "f64 quaternions round-trip matrices, axis-angle, all Euler orders, and arc
     let arc90 = math.DQuat.from_rotation_arc(math.DVec3.X, math.DVec3.Y)
     assert dvec3_near(arc90.mul_vec3(math.DVec3.X), math.DVec3.Y, 1.0e-14)
 
-    let exact_f32 = math.Quat.from_euler(math.EulerRot.Yxz, 0.4, 0.2, -0.3)
+    let exact_f32 = math.Quat.from_euler(.Yxz, 0.4, 0.2, -0.3)
     assert math.DQuat.from_f32(exact_f32).to_f32() == exact_f32
     assert math.DQuat.from_f32(math.Quat.IDENTITY) == math.DQuat.IDENTITY
     assert math.DQuat.from_xyzw(1.0, -2.0, 3.0, 4.0).try_normalize() is .Some(_)
 }
 
-test "f64 quaternion slerp, lerp, normalization and length handle degenerate and extreme inputs" {
+test "f64 quaternion slerp, nlerp, normalization and length handle degenerate and extreme inputs" {
     let qa = math.DQuat.IDENTITY
     let qz90 = math.DQuat.from_rotation_z(std.f64.PI * 0.5)
     let mid = qa.slerp(qz90, 0.5)
@@ -438,8 +439,8 @@ test "f64 quaternion slerp, lerp, normalization and length handle degenerate and
     let s_tiny = qa.slerp(q_tiny, 0.5)
     assert near64(s_tiny.length(), 1.0, 1.0e-14)
     assert dquat_same_rotation(s_tiny, math.DQuat.from_rotation_z(0.5e-4), 1.0e-15)
-    assert dquat_same_rotation(qa.lerp(q_neg, 0.5), qa, 1.0e-14)
-    assert near64(qa.lerp(math.DQuat.from_rotation_x(0.8), 0.5).length(), 1.0, 1.0e-14)
+    assert dquat_same_rotation(qa.nlerp(q_neg, 0.5), qa, 1.0e-14)
+    assert near64(qa.nlerp(math.DQuat.from_rotation_x(0.8), 0.5).length(), 1.0, 1.0e-14)
 
     assert math.DQuat.ZERO.try_normalize() is .None
     assert math.DQuat.from_xyzw(std.f64.NAN, 0.0, 0.0, 1.0).try_normalize() is .None
@@ -524,7 +525,7 @@ priv fn exercise_f64_math_zero_alloc() -> bool {
     let ok3 = r3.is_finite() && a3.truncate().is_finite() && a3.cross(math.DVec3.Y).is_finite()
     let a4 = math.DVec4.new(1.0, 2.0, 3.0, 4.0)
     let ok4 = a4.normalize_or_zero().is_finite() && a4.truncate().is_finite()
-    let q1 = math.DQuat.from_euler(math.EulerRot.Yxz, 0.2, -0.3, 0.4)
+    let q1 = math.DQuat.from_euler(.Yxz, 0.2, -0.3, 0.4)
     let q2 = math.DQuat.from_axis_angle(math.DVec3.new(1.0, 2.0, 3.0), 0.5)
     let q3 = q1.mul(q2)
     let qs = q1.slerp(q2, 0.4)

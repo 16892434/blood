@@ -23,7 +23,7 @@ Pure-Blood 2D/3D vectors, column-major matrices, Hamilton quaternions, affine tr
 - **Arithmetic:** Method-based (no operator overloading): `scale(s)` for scalar multiply and
   `mul(rhs)` for component-wise vector, matrix, quaternion or transform multiply.
 - **Layout:** Every struct is tightly packed `@repr(C)` (`Vec3` is 12 bytes); value types
-  up to 64 bytes `@derive(Eq, Copy)`, while `DMat3`/`DMat4` derive `Eq`.`
+  up to 64 bytes `@derive(Eq, Copy)`, while `DMat3`/`DMat4` derive `Eq`.
 - **Normalization stability:** `try_normalize` and `normalize_or_zero` (plus `Quat.normalize_or_identity`
   and quaternion matrix conversions) use max-component scaling and full-component finiteness
   checks so extreme finite magnitudes (down to subnormals and up to float max) normalize without
@@ -37,8 +37,8 @@ Pure-Blood 2D/3D vectors, column-major matrices, Hamilton quaternions, affine tr
   `f32` API in `f64` with the same column-major layout, right-handed basis, and clip-space
   projection conventions. `DVec*` lengths and normalization use max-component scaling,
   `DMat3`/`DMat4` `try_inverse` uses partial-pivoted Gauss-Jordan elimination, and
-  `solve(m, b)` uses partial-pivoted Gaussian elimination. Conversions are named
-  `from_vec*`/`to_vec*`, `from_mat*_f32`/`to_mat*_f32`, and `from_f32`/`to_f32`.
+  `solve(m, b)` uses partial-pivoted Gaussian elimination. All six types convert with
+  `from_f32` and `to_f32`.
 
 ## Files & Types
 

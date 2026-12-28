@@ -44,7 +44,8 @@ pub fn DQuat.from_axis_angle(axis: DVec3, angle: f64) -> DQuat {
     DQuat { x: n.x * s, y: n.y * s, z: n.z * s, w: c }
 }
 
-/// Rotation around the X axis by `angle` radians. Returns `DQuat.IDENTITY` if `angle` is non-finite.
+/// Rotation around the X axis by `angle` radians.
+/// Returns `DQuat.IDENTITY` if `angle` is non-finite.
 @inline
 pub fn DQuat.from_rotation_x(angle: f64) -> DQuat {
     if !std.f64.is_finite(angle) { return DQuat.IDENTITY }
@@ -52,7 +53,8 @@ pub fn DQuat.from_rotation_x(angle: f64) -> DQuat {
     DQuat { x: s, y: 0.0, z: 0.0, w: c }
 }
 
-/// Rotation around the Y axis by `angle` radians. Returns `DQuat.IDENTITY` if `angle` is non-finite.
+/// Rotation around the Y axis by `angle` radians.
+/// Returns `DQuat.IDENTITY` if `angle` is non-finite.
 @inline
 pub fn DQuat.from_rotation_y(angle: f64) -> DQuat {
     if !std.f64.is_finite(angle) { return DQuat.IDENTITY }
@@ -60,7 +62,8 @@ pub fn DQuat.from_rotation_y(angle: f64) -> DQuat {
     DQuat { x: 0.0, y: s, z: 0.0, w: c }
 }
 
-/// Rotation around the Z axis by `angle` radians. Returns `DQuat.IDENTITY` if `angle` is non-finite.
+/// Rotation around the Z axis by `angle` radians.
+/// Returns `DQuat.IDENTITY` if `angle` is non-finite.
 @inline
 pub fn DQuat.from_rotation_z(angle: f64) -> DQuat {
     if !std.f64.is_finite(angle) { return DQuat.IDENTITY }
@@ -77,22 +80,22 @@ pub fn DQuat.from_euler(order: EulerRot, a: f64, b: f64, c: f64) -> DQuat {
     let (sb, cb) = std.f64.sin_cos(b * 0.5)
     let (sc, cc) = std.f64.sin_cos(c * 0.5)
     match order {
-        EulerRot.Zyx => DQuat.from_xyzw(0.0, 0.0, sa, ca)
+        .Zyx => DQuat.from_xyzw(0.0, 0.0, sa, ca)
             .mul(DQuat.from_xyzw(0.0, sb, 0.0, cb))
             .mul(DQuat.from_xyzw(sc, 0.0, 0.0, cc))
-        EulerRot.Zxy => DQuat.from_xyzw(0.0, 0.0, sa, ca)
+        .Zxy => DQuat.from_xyzw(0.0, 0.0, sa, ca)
             .mul(DQuat.from_xyzw(sb, 0.0, 0.0, cb))
             .mul(DQuat.from_xyzw(0.0, sc, 0.0, cc))
-        EulerRot.Yxz => DQuat.from_xyzw(0.0, sa, 0.0, ca)
+        .Yxz => DQuat.from_xyzw(0.0, sa, 0.0, ca)
             .mul(DQuat.from_xyzw(sb, 0.0, 0.0, cb))
             .mul(DQuat.from_xyzw(0.0, 0.0, sc, cc))
-        EulerRot.Yzx => DQuat.from_xyzw(0.0, sa, 0.0, ca)
+        .Yzx => DQuat.from_xyzw(0.0, sa, 0.0, ca)
             .mul(DQuat.from_xyzw(0.0, 0.0, sb, cb))
             .mul(DQuat.from_xyzw(sc, 0.0, 0.0, cc))
-        EulerRot.Xyz => DQuat.from_xyzw(sa, 0.0, 0.0, ca)
+        .Xyz => DQuat.from_xyzw(sa, 0.0, 0.0, ca)
             .mul(DQuat.from_xyzw(0.0, sb, 0.0, cb))
             .mul(DQuat.from_xyzw(0.0, 0.0, sc, cc))
-        EulerRot.Xzy => DQuat.from_xyzw(sa, 0.0, 0.0, ca)
+        .Xzy => DQuat.from_xyzw(sa, 0.0, 0.0, ca)
             .mul(DQuat.from_xyzw(0.0, 0.0, sb, cb))
             .mul(DQuat.from_xyzw(0.0, sc, 0.0, cc))
     }
@@ -231,7 +234,8 @@ pub fn DQuat.normalize_or_identity(q: DQuat) -> DQuat {
     q.try_normalize() ?? DQuat.IDENTITY
 }
 
-/// Inverse rotation (conjugate of the normalized quaternion); zero or non-finite gives `DQuat.IDENTITY`.
+/// Inverse rotation (conjugate of the normalized quaternion); zero or non-finite
+/// gives `DQuat.IDENTITY`.
 @inline
 pub fn DQuat.inverse(q: DQuat) -> DQuat {
     q.normalize_or_identity().conjugate()
@@ -287,7 +291,7 @@ pub fn DQuat.mul_vec3(q: DQuat, v: DVec3) -> DVec3 {
 }
 
 /// Shortest-path normalized linear interpolation between `a` and `b`.
-pub fn DQuat.lerp(a: DQuat, b: DQuat, t: f64) -> DQuat {
+pub fn DQuat.nlerp(a: DQuat, b: DQuat, t: f64) -> DQuat {
     let qa = a.normalize_or_identity()
     if !std.f64.is_finite(t) { return qa }
     let qb0 = b.normalize_or_identity()
@@ -348,7 +352,8 @@ pub fn DQuat.slerp(a: DQuat, b: DQuat, t: f64) -> DQuat {
     out
 }
 
-/// Converts `q` to a 3x3 rotation matrix, normalizing first; zero or non-finite gives `DMat3.IDENTITY`.
+/// Converts `q` to a 3x3 rotation matrix, normalizing first; zero or non-finite
+/// gives `DMat3.IDENTITY`.
 @inline
 pub fn DQuat.to_mat3(q: DQuat) -> DMat3 {
     let u = q.normalize_or_identity()
@@ -401,7 +406,7 @@ pub fn DQuat.to_euler(q: DQuat, order: EulerRot) -> DVec3 {
     let r12 = m.z_axis.y
     let r22 = m.z_axis.z
     match order {
-        EulerRot.Xyz => {
+        .Xyz => {
             let sb = std.f64.clamp(r02, -1.0, 1.0)
             let cb = std.f64.sqrt(r00 * r00 + r01 * r01)
             let a = if cb < 1.0e-12 { std.f64.atan2(r10 * sb, r11) } else { std.f64.atan2(-r12, r22) }
@@ -413,7 +418,7 @@ pub fn DQuat.to_euler(q: DQuat, order: EulerRot) -> DVec3 {
             }
             DVec3.new(a, b, c)
         }
-        EulerRot.Xzy => {
+        .Xzy => {
             let sb = std.f64.clamp(-r01, -1.0, 1.0)
             let cb = std.f64.sqrt(r11 * r11 + r21 * r21)
             let a = if cb < 1.0e-12 { std.f64.atan2(-r12, r22) } else { std.f64.atan2(r21, r11) }
@@ -425,7 +430,7 @@ pub fn DQuat.to_euler(q: DQuat, order: EulerRot) -> DVec3 {
             }
             DVec3.new(a, b, c)
         }
-        EulerRot.Yxz => {
+        .Yxz => {
             let sb = std.f64.clamp(-r12, -1.0, 1.0)
             let cb = std.f64.sqrt(r10 * r10 + r11 * r11)
             let a = if cb < 1.0e-12 { std.f64.atan2(-r20, r00) } else { std.f64.atan2(r02, r22) }
@@ -437,7 +442,7 @@ pub fn DQuat.to_euler(q: DQuat, order: EulerRot) -> DVec3 {
             }
             DVec3.new(a, b, c)
         }
-        EulerRot.Yzx => {
+        .Yzx => {
             let sb = std.f64.clamp(r10, -1.0, 1.0)
             let cb = std.f64.sqrt(r00 * r00 + r20 * r20)
             let a = if cb < 1.0e-12 { std.f64.atan2(r02, r22) } else { std.f64.atan2(-r20, r00) }
@@ -449,7 +454,7 @@ pub fn DQuat.to_euler(q: DQuat, order: EulerRot) -> DVec3 {
             }
             DVec3.new(a, b, c)
         }
-        EulerRot.Zxy => {
+        .Zxy => {
             let sb = std.f64.clamp(r21, -1.0, 1.0)
             let cb = std.f64.sqrt(r01 * r01 + r11 * r11)
             let a = if cb < 1.0e-12 { std.f64.atan2(r10, r00) } else { std.f64.atan2(-r01, r11) }
@@ -461,7 +466,7 @@ pub fn DQuat.to_euler(q: DQuat, order: EulerRot) -> DVec3 {
             }
             DVec3.new(a, b, c)
         }
-        EulerRot.Zyx => {
+        .Zyx => {
             let sb = std.f64.clamp(-r20, -1.0, 1.0)
             let cb = std.f64.sqrt(r00 * r00 + r10 * r10)
             let a = if cb < 1.0e-12 { std.f64.atan2(-r01, r11) } else { std.f64.atan2(r10, r00) }
