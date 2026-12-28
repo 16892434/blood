@@ -395,10 +395,9 @@ priv shareable extern service WinIpcSys {
         h: u64,
         buf: Option<std.rt.WinPtr>,
         buf_size: u32,
+        mut bytes_read: u32,
         mut total_avail: u32,
         mut left_in_msg: u32,
-        mut read: u32,
-        ov: Option<std.rt.WinPtr>,
     ) -> i32 = "PeekNamedPipe";
 
     fn set_event(h: u64) -> i32 = "SetEvent";
@@ -580,10 +579,9 @@ pub fn std.rt.win_peek_named_pipe(
             h,
             buf_ptr,
             buf.len().to_u32(),
+            mut read,
             mut total,
             mut left,
-            mut read,
-            Option.None,
         )
     }
     if ok == 0i32 {
@@ -830,6 +828,11 @@ pub fn std.rt.win_is_process_in_job(
     if !(std.os.target() is .Windows) {
         fail std.os.Errno { code: std.os.ENOSYS }
     }
+    let proc_ptr: Option<std.rt.WinPtr> = if process == 0u64 {
+        provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_current_process() }
+    } else {
+        std.rt.win_opt_ptr(process)
+    }
     let job_raw: u64 = match job {
         .Some(h) => h,
         .None => 0u64,
@@ -837,7 +840,7 @@ pub fn std.rt.win_is_process_in_job(
     let result: i32 = 0i32
     let ok: i32 = provide { WinIpcSys } {
         WinIpcSys.is_process_in_job(
-            std.rt.win_opt_ptr(process),
+            proc_ptr,
             std.rt.win_opt_ptr(job_raw),
             mut result,
         )
