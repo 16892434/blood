@@ -1711,7 +1711,7 @@ test "freestanding TLS globals use rt_tls_model across targets and modes" {
         } else {
             assert !ir.contains("thread_local(")
         }
-        assert ir.contains("@__blood_fail = ${link}${want_tls} global %FailTrace zeroinitializer, align 8\n")
+        assert !ir.contains("%FailTrace") && !ir.contains("@__blood_fail =")
         assert ir.contains("@__blood_export_err = ${link}${want_tls} global [${EXPORT_ERR_BYTES} x i8] zeroinitializer, align 16\n")
         assert ir.contains("@__blood_export_jmp = ${link}${want_tls} global ptr null, align 8\n")
         assert ir.contains("@$STEPS_LEFT_GLOBAL = ${link}${want_tls} global i64 -1, align 8\n\n")
