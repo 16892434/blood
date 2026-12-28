@@ -10,7 +10,8 @@
  * - Drains `ERR_clear_error()` on entry and runs `ERR_clear_error()` then
  *   `OPENSSL_thread_stop_ex(ctx->libctx)` on every exit path so persistent worker threads never
  *   retain per-thread state past `OSSL_LIB_CTX_free`.
- * - Public API validation lives in `live.blood`; this file keeps only minimal C-ABI guards.
+ * - Public API validation lives in `live.blood` (including `INT_MAX` length caps mapped to
+ *   `InputTooLong` / `InvalidOutputLength`); this file keeps matching C-ABI safety guards.
  */
 
 #include <limits.h>
@@ -30,6 +31,9 @@
 #if !defined(OPENSSL_VERSION_NUMBER) || OPENSSL_VERSION_NUMBER < 0x30000000L
 #error "crypto.openssl requires OpenSSL 3.0 or newer"
 #endif
+#ifndef OPENSSL_THREADS
+#error "crypto.openssl requires OpenSSL built with OPENSSL_THREADS"
+#endif
 
 #define BC_OK 0
 #define BC_ERR_BACKEND (-1)
@@ -48,6 +52,7 @@
 #define BC_GCM_CHUNK_MAX ((size_t)1u << 30)
 
 _Static_assert(sizeof(unsigned int) >= sizeof(uint32_t), "unsigned int must hold uint32_t");
+_Static_assert(INT_MAX == 2147483647, "crypto.openssl expects 32-bit INT_MAX");
 _Static_assert(BC_GCM_CHUNK_MAX <= (size_t)INT_MAX, "GCM chunk must fit in int");
 
 static const uint8_t EMPTY = 0;
@@ -174,12 +179,16 @@ int32_t blood_crypto_hmac(
         case BC_HMAC_SHA256: digest = d256; expect_len = 32u; break;
         case BC_HMAC_SHA384: digest = d384; expect_len = 48u; break;
         case BC_HMAC_SHA512: digest = d512; expect_len = 64u; break;
-        default: goto done;
+        default: finish_thread(ctx->libctx); return BC_ERR_BACKEND;
     }
-    /* OpenSSL 3.0's internal HMAC_Init_ex takes an `int` key length. */
+    /*
+     * Matches `live.blood` (`InputTooLong` above `INT_MAX`): OpenSSL 3.0's internal
+     * HMAC_Init_ex takes an `int` key length. Return before touching `out`.
+     */
     if (out == NULL || out_len != expect_len || !valid_buf(key, key_len) ||
         !valid_buf(data, data_len) || key_len > (size_t)INT_MAX) {
-        goto done;
+        finish_thread(ctx->libctx);
+        return BC_ERR_BACKEND;
     }
 
     mctx = EVP_MAC_CTX_new(ctx->hmac);
@@ -208,15 +217,24 @@ int32_t blood_crypto_pbkdf2_sha256(
     uint32_t iterations,
     uint8_t *out, size_t out_len
 ) {
-    if (ctx == NULL || ctx->libctx == NULL) { cleanse_opt(out, out_len); return BC_ERR_BACKEND; }
+    if (ctx == NULL || ctx->libctx == NULL) {
+        if (out_len <= (size_t)INT_MAX) cleanse_opt(out, out_len);
+        return BC_ERR_BACKEND;
+    }
     ERR_clear_error();
 
     int32_t rc = BC_ERR_BACKEND;
     EVP_KDF_CTX *kctx = NULL;
-    /* OpenSSL 3.0's PBKDF2 passes `pass_len` to HMAC_Init_ex as `int`. */
+    /*
+     * Matches `live.blood` (`InputTooLong` for `pass_len`/`salt_len`, `InvalidOutputLength` for
+     * `out_len`): OpenSSL 3.0's PBKDF2 narrows all three to `int`. Return before touching `out`
+     * so an oversized `out_len` is never passed to `OPENSSL_cleanse`.
+     */
     if (iterations == 0 || out_len == 0 || out == NULL || !valid_buf(pass, pass_len) ||
-        !valid_buf(salt, salt_len) || pass_len > (size_t)INT_MAX) {
-        goto done;
+        !valid_buf(salt, salt_len) || pass_len > (size_t)INT_MAX ||
+        salt_len > (size_t)INT_MAX || out_len > (size_t)INT_MAX) {
+        finish_thread(ctx->libctx);
+        return BC_ERR_BACKEND;
     }
 
     kctx = EVP_KDF_CTX_new(ctx->pbkdf2);

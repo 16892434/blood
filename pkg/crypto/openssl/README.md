@@ -12,7 +12,8 @@ Linux-only OpenSSL 3.0+ (`libcrypto`) backend for [`crypto.Crypto`](../) (`pkg/c
 
 - **Linux only:** `package.blood` defines only a `linux` `Link` entry compiling `crypto_shim.c`
   (`-std=c11 -Wall -Wextra -O2`) and linking `-lcrypto` (for example `libssl-dev` on Debian/Ubuntu,
-  OpenSSL 3.0 or newer). There are no `macos` or `windows` `Link` entries.
+  OpenSSL 3.0 or newer, built with `OPENSSL_THREADS`, enforced at compile time in
+  `crypto_shim.c`). There are no `macos` or `windows` `Link` entries.
 - **Capabilities and trust boundary:** `crypto.openssl` declares `caps: []` (all 10 `crypto.Crypto`
   operations are deterministic; `test_caps: [.Scheduler]` is used only by its own concurrency test),
   uses zero `std.Unsafe`, and restricts `ffi.symbols` to the 9 `blood_crypto_*` functions. All raw
@@ -58,21 +59,21 @@ provide { crypto.openssl.Sys, crypto.openssl.Live } {
   every OpenSSL-backed operation fails closed after input validation (`crypto.Error.Backend`, or
   `false` for `ed25519_verify`).
 - **Concurrency and teardown:** `Live` holds the immutable, thread-safe context handle in an
-  affine, non-copyable `std.sync.Atomic<u64>` with no per-call lock, never lets it escape, and frees
-  it once by `move` via `defer` when the `provide` scope exits. Because forked tasks borrow that
-  state rather than copying it, the compiler rejects tasks that could outlive `provide` into an
-  enclosing `scope` (such as returning a `Task` or calling `Task.cancel` without an inner `scope`).
-  Every C call clears the OpenSSL error
-  queue on entry and calls `ERR_clear_error()` followed by `OPENSSL_thread_stop_ex(libctx)` on
-  every exit path so persistent worker threads (such as `std.tasks.PoolTasks`) do not retain
-  per-thread state past `OSSL_LIB_CTX_free`.
+  affine, non-copyable `std.sync.Atomic<u64>` with no per-call Blood-side lock, never lets it
+  escape, and frees it once by `move` via `defer` when the `provide` scope exits. Because forked
+  tasks borrow that state rather than copying it, the compiler rejects tasks that could outlive
+  `provide` into an enclosing `scope` (such as returning a `Task` or calling `Task.cancel` without
+  an inner `scope`). Every C call clears the OpenSSL error queue on entry and calls
+  `ERR_clear_error()` followed by `OPENSSL_thread_stop_ex(libctx)` (which may acquire an internal
+  OpenSSL lock) on every exit path so persistent worker threads (such as `std.tasks.PoolTasks`) do
+  not retain per-thread state past `OSSL_LIB_CTX_free`.
 
 ## Operations and limits
 
 | Operation | OpenSSL 3 API | Notes |
 | --- | --- | --- |
 | `hmac_sha{256,384,512}` | `EVP_MAC` (`HMAC`) | Empty key and data supported; key `<= INT_MAX` |
-| `pbkdf2_sha256_into` | `EVP_KDF` (`PBKDF2`) | `OSSL_KDF_PARAM_PKCS5 = 1`; password `<= INT_MAX` |
+| `pbkdf2_sha256_into` | `EVP_KDF` (`PBKDF2`) | `PKCS5 = 1`; pass, salt, out `<= INT_MAX` |
 | `argon2_hash_into` | None | Always fails `crypto.Error.Unsupported` |
 | `ed25519_{public_key,sign,verify}` | `EVP_PKEY` / `EVP_Digest*` | See strictness table below |
 | `aes_gcm_{seal,open}_into` | `EVP_CIPHER` (AES-GCM) | 12 B nonce, 16 B tag, `<= 1 GiB` chunks |
@@ -81,15 +82,23 @@ provide { crypto.openssl.Sys, crypto.openssl.Live } {
   `crypto.argon2.hash` for valid output lengths) unconditionally fails with
   `crypto.Error.Unsupported` and leaves `out` untouched. OpenSSL 3.0.x lacks Argon2, and this
   package does not include a version-gated OpenSSL 3.2+ branch.
-- **HMAC / PBKDF2 key length:** OpenSSL 3.0's internal `HMAC_Init_ex` takes an `int` key length, so
-  `crypto_shim.c` rejects HMAC keys and PBKDF2 passwords longer than `INT_MAX` with
-  `crypto.Error.Backend` instead of truncating.
+- **HMAC / PBKDF2 length limits:** OpenSSL 3.0's internal `HMAC_Init_ex` takes an `int` key length,
+  and its `PBKDF2` implementation (called with `OSSL_KDF_PARAM_PKCS5 = 1`) narrows password, salt,
+  and output lengths to `int` (`INT_MAX = 2_147_483_647` bytes on Linux). `live.blood` validates all
+  four limits before calling `Sys`: HMAC keys, PBKDF2 passwords, and PBKDF2 salts above `INT_MAX`
+  fail `crypto.Error.InputTooLong`, and PBKDF2 output lengths above `INT_MAX` (tighter than
+  `std.crypto.PBKDF2_SHA256_MAX_LEN`) fail `crypto.Error.InvalidOutputLength`. `crypto_shim.c` keeps
+  matching C-ABI safety guards and asserts `INT_MAX == 2147483647`.
 - **AES-GCM error hygiene:** `live.blood` enforces 16/32-byte keys, `sealed.len() >= 16`, NIST
-  SP 800-38D plaintext/ciphertext/AAD limits, and output-length overflow before growing `out`. On
-  tag mismatch (`crypto.Error.AuthFailed`) or backend error (`crypto.Error.Backend`),
-  `crypto_shim.c` calls `OPENSSL_cleanse` on the output tail and `live.blood` wipes and truncates
-  `out` back to its original length via `std.Vec.truncate_zeroize`, exposing zero unauthenticated
-  plaintext.
+  SP 800-38D plaintext/ciphertext/AAD limits, and output-length overflow before touching `out`.
+  Empty-plaintext opens never resize `out`. When `out.cap()` already fits the result, `live.blood`
+  writes directly into `out`'s tail and on error wipes and truncates back via
+  `std.Vec.truncate_zeroize` (alongside `OPENSSL_cleanse` in `crypto_shim.c`). When appending would
+  grow `out`, `live.blood` stages into a private `Vec<u8>`, wiping it with
+  `std.crypto.Wipe.wipe_in_place` on error (and after appending on success, or moving it directly
+  into an empty zero-capacity `out`). Failures (`crypto.Error.AuthFailed` or `crypto.Error.Backend`)
+  leave `out`'s length, contents, and capacity unchanged with zero unauthenticated plaintext
+  exposed.
 - **No FIPS claim:** this package loads only the `default` provider (never `fips`) and has not been
   evaluated or validated under FIPS 140.
 

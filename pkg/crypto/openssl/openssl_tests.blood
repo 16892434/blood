@@ -230,6 +230,38 @@ test "pbkdf2 sha256 matches vectors, empty inputs, Unaudited parity, and rejects
 }
 
 @target(os: "linux")
+test "hmac and pbkdf2 length checks enforce INT_MAX bounds without allocating" {
+    let max_len = OPENSSL_INT_MAX
+    let over_one = OPENSSL_INT_MAX + 1
+    let over_four_gib: u64 = 4_294_967_296
+    assert max_len == 2_147_483_647
+    assert max_len < std.crypto.PBKDF2_SHA256_MAX_LEN
+
+    assert (try check_hmac_key_len(0)) is .Ok(())
+    assert (try check_hmac_key_len(max_len)) is .Ok(())
+    assert (try check_hmac_key_len(over_one)) is .Err(crypto.Error.InputTooLong)
+    assert (try check_hmac_key_len(over_four_gib)) is .Err(crypto.Error.InputTooLong)
+
+    assert (try check_pbkdf2_args(0, 0, 1, 1)) is .Ok(())
+    assert (try check_pbkdf2_args(max_len, max_len, 1, max_len)) is .Ok(())
+    assert (try check_pbkdf2_args(0, 0, std.u32.MAX, 32)) is .Ok(())
+
+    assert (try check_pbkdf2_args(over_one, 0, 1, 32)) is .Err(crypto.Error.InputTooLong)
+    assert (try check_pbkdf2_args(over_four_gib, 0, 1, 32)) is .Err(crypto.Error.InputTooLong)
+    assert (try check_pbkdf2_args(0, over_one, 1, 32)) is .Err(crypto.Error.InputTooLong)
+    assert (try check_pbkdf2_args(0, over_four_gib, 1, 32)) is .Err(crypto.Error.InputTooLong)
+
+    assert (try check_pbkdf2_args(0, 0, 1, 0)) is .Err(crypto.Error.InvalidOutputLength)
+    assert (try check_pbkdf2_args(0, 0, 1, over_one)) is .Err(crypto.Error.InvalidOutputLength)
+    assert (try check_pbkdf2_args(0, 0, 1, over_four_gib)) is .Err(crypto.Error.InvalidOutputLength)
+
+    let err_iter = try check_pbkdf2_args(over_one, over_one, 0, over_one)
+    assert err_iter is .Err(crypto.Error.InvalidParams)
+    let err_out = try check_pbkdf2_args(over_one, over_one, 1, over_one)
+    assert err_out is .Err(crypto.Error.InvalidOutputLength)
+}
+
+@target(os: "linux")
 test "argon2 unconditionally fails Unsupported and leaves out untouched" {
     let p_id = crypto.argon2.Params { mem_kib: 8, iterations: 1, parallelism: 1 }
     let p_d = crypto.argon2.Params {
@@ -353,7 +385,7 @@ test "ed25519 matches RFC 8032, rejects bad inputs and S >= L, and cross-checks 
 }
 
 @target(os: "linux")
-test "ed25519 strictness matches documented OpenSSL 3.0 behavior vs Unaudited" {
+test "ed25519 rejects S >= L, non-canonical R, and cofactored-only signatures" {
     let zero: [u8; 32] = [0u8; 32]
     let id_pt = hex_32("0100000000000000000000000000000000000000000000000000000000000000")?
     let id_neg0 = hex_32("0100000000000000000000000000000000000000000000000000000000000080")?
@@ -383,24 +415,16 @@ test "ed25519 strictness matches documented OpenSSL 3.0 behavior vs Unaudited" {
     let sig_rp1_s0 = sig_from_r_s(y_p1, zero)
     let sig_rneg0_s0 = sig_from_r_s(id_neg0, zero)
 
-    // Records OpenSSL 3.0.x cofactorless verification (see README.md).
+    // Do not pin OpenSSL 3.0.13's permissive acceptance of weak or non-canonical A (documented in
+    // README.md) so a future hardened OpenSSL 3.x does not fail this test.
     provide { crypto.openssl.Sys, crypto.openssl.Live } {
         assert !crypto.Crypto.ed25519_verify(id_pt, b"", sig_ro_sl)
         assert !crypto.Crypto.ed25519_verify(id_pt, b"", sig_rp1_s0)
         assert !crypto.Crypto.ed25519_verify(id_pt, b"", sig_rneg0_s0)
         assert !crypto.Crypto.ed25519_verify(pk1, b"wycheproof", cofac_sig)
         assert !crypto.Crypto.ed25519_verify(mix_a, [5u8], mix_odd_sig)
-
-        assert crypto.Crypto.ed25519_verify(id_pt, b"", sig_ro_s0)
-        assert crypto.Crypto.ed25519_verify(y_p1, b"", sig_ro_s0)
-        assert crypto.Crypto.ed25519_verify(y_p, [4u8], sig_ro_s0)
-        assert crypto.Crypto.ed25519_verify(id_neg0, b"", sig_ro_s0)
-        assert crypto.Crypto.ed25519_verify(t2, [1u8], sig_ro_s0)
         assert !crypto.Crypto.ed25519_verify(t2, [0u8], sig_ro_s0)
-        assert crypto.Crypto.ed25519_verify(t4, [4u8], sig_ro_s0)
-        assert crypto.Crypto.ed25519_verify(t8, [13u8], sig_ro_s0)
         assert !crypto.Crypto.ed25519_verify(t8, [0u8], sig_ro_s0)
-        assert crypto.Crypto.ed25519_verify(mix_a, [0u8], mix_even_sig)
     }
 
     provide { crypto.Unaudited } {
@@ -571,6 +595,79 @@ test "aes_gcm preserves prefix and capacity, leaves out untouched on error, and 
             assert ro is .Err(crypto.Error.InvalidKeyLength)
         }
         assert out == prefix
+
+        let long_pt: [u8; 200] = [0x42u8; 200]
+        let fresh_seal: Vec<u8> = Vec.new<u8>()
+        assert fresh_seal.cap() == 0
+        key.seal_into(nonce, b"hdr", long_pt, mut fresh_seal)?
+        assert fresh_seal.len() == 216
+
+        let fresh_open: Vec<u8> = Vec.new<u8>()
+        assert fresh_open.cap() == 0
+        key.open_into(nonce, b"hdr", fresh_seal.view_of(), mut fresh_open)?
+        assert fresh_open.view_of() == long_pt
+
+        let small_seal = prefix.clone()
+        assert small_seal.cap() < 4 + 216
+        key.seal_into(nonce, b"hdr", long_pt, mut small_seal)?
+        assert small_seal.view_of()[0..4] == prefix.view_of()
+        assert small_seal.view_of()[4..small_seal.len()] == fresh_seal.view_of()
+
+        let small_open = prefix.clone()
+        assert small_open.cap() < 4 + 200
+        key.open_into(nonce, b"hdr", fresh_seal.view_of(), mut small_open)?
+        assert small_open.view_of()[0..4] == prefix.view_of()
+        assert small_open.view_of()[4..small_open.len()] == long_pt
+
+        let long_bad = fresh_seal.clone()
+        let long_last = long_bad.len() - 1
+        long_bad[long_last] = long_bad[long_last] ^ 1u8
+
+        let zero_cap_out: Vec<u8> = Vec.new<u8>()
+        assert zero_cap_out.cap() == 0
+        let r_zc = try key.open_into(nonce, b"hdr", long_bad.view_of(), mut zero_cap_out)
+        assert r_zc is .Err(crypto.Error.AuthFailed)
+        assert zero_cap_out.is_empty()
+        assert zero_cap_out.cap() == 0
+
+        let r_zc_empty = try key.open_into(nonce, b"hdr", bad_empty.view_of(), mut zero_cap_out)
+        assert r_zc_empty is .Err(crypto.Error.AuthFailed)
+        assert zero_cap_out.is_empty()
+        assert zero_cap_out.cap() == 0
+        key.open_into(nonce, b"hdr", empty_sealed.view_of(), mut zero_cap_out)?
+        assert zero_cap_out.is_empty()
+        assert zero_cap_out.cap() == 0
+
+        let small_fail = prefix.clone()
+        let small_cap = small_fail.cap()
+        assert small_cap < 4 + 200
+        let r_sf = try key.open_into(nonce, b"hdr", long_bad.view_of(), mut small_fail)
+        assert r_sf is .Err(crypto.Error.AuthFailed)
+        assert small_fail.cap() == small_cap
+        assert small_fail.len() == 4
+        assert small_fail == prefix
+
+        let exact_fail: Vec<u8> = Vec.with_capacity<u8>(4 + 200)
+        std.Vec.push_bytes(mut exact_fail, prefix.view_of())
+        let exact_cap = exact_fail.cap()
+        assert exact_cap >= 4 + 200
+        let r_ef = try key.open_into(nonce, b"hdr", long_bad.view_of(), mut exact_fail)
+        assert r_ef is .Err(crypto.Error.AuthFailed)
+        assert exact_fail.cap() == exact_cap
+        assert exact_fail.len() == 4
+        assert exact_fail == prefix
+
+        let zc_bad_key: Vec<u8> = Vec.new<u8>()
+        let r_bks = try crypto.Crypto.aes_gcm_seal_into(b15, n0, b"", long_pt, mut zc_bad_key)
+        assert r_bks is .Err(crypto.Error.InvalidKeyLength)
+        assert zc_bad_key.is_empty()
+        assert zc_bad_key.cap() == 0
+        let r_bko = try crypto.Crypto.aes_gcm_open_into(
+            b15, n0, b"", fresh_seal.view_of(), mut zc_bad_key,
+        )
+        assert r_bko is .Err(crypto.Error.InvalidKeyLength)
+        assert zc_bad_key.is_empty()
+        assert zc_bad_key.cap() == 0
     }
 }
 
@@ -588,6 +685,47 @@ test "missing or zero context fails closed and error exit unwinds provide cleanl
         let r_hmac = try run_hmac(missing, HMAC_SHA256, b"k", b"m", mut guard)
         assert r_hmac is .Err(crypto.Error.Backend)
         assert guard == [0x5au8; 32]
+
+        let k16: [u8; 16] = [0x11u8; 16]
+        let n12: [u8; 12] = [0x22u8; 12]
+        let z_seal: Vec<u8> = Vec.new<u8>()
+        let r_zs = try run_aes_gcm_seal(zero, k16, n12, b"hdr", b"hello", mut z_seal)
+        assert r_zs is .Err(crypto.Error.Backend)
+        assert z_seal.is_empty()
+        assert z_seal.cap() == 0
+
+        let z_open: Vec<u8> = Vec.new<u8>()
+        let r_zo = try run_aes_gcm_open(zero, k16, n12, b"hdr", [0u8; 32], mut z_open)
+        assert r_zo is .Err(crypto.Error.Backend)
+        assert z_open.is_empty()
+        assert z_open.cap() == 0
+
+        let r_zsk = try run_aes_gcm_seal(zero, b"short", n12, b"", b"x", mut z_seal)
+        assert r_zsk is .Err(crypto.Error.InvalidKeyLength)
+        assert z_seal.cap() == 0
+        let r_zok = try run_aes_gcm_open(zero, b"short", n12, b"", [0u8; 32], mut z_open)
+        assert r_zok is .Err(crypto.Error.InvalidKeyLength)
+        assert z_open.cap() == 0
+
+        let r_ws_zc = try write_aes_gcm_out(mut z_seal, 216, false, { mut dst: [u8] =>
+            dst[0] = 0xaau8
+            -1i32
+        })
+        assert r_ws_zc is .Err(crypto.Error.Backend)
+        assert z_seal.is_empty()
+        assert z_seal.cap() == 0
+
+        let pfx: Vec<u8> = [0xdeu8, 0xadu8, 0xbeu8, 0xefu8]
+        let pfx_cap = pfx.cap()
+        assert pfx_cap < 4 + 216
+        let r_ws_pfx = try write_aes_gcm_out(mut pfx, 216, false, { mut dst: [u8] =>
+            dst[0] = 0xaau8
+            -1i32
+        })
+        assert r_ws_pfx is .Err(crypto.Error.Backend)
+        assert pfx.cap() == pfx_cap
+        assert pfx.len() == 4
+        assert pfx.view_of() == [0xdeu8, 0xadu8, 0xbeu8, 0xefu8]
 
         close_ctx(move missing)
         close_ctx(move zero)

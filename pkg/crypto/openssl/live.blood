@@ -5,6 +5,11 @@
 /// Linux OpenSSL 3.0+ `crypto.Crypto` layer (`Live`) backed by `Sys`.
 namespace crypto.openssl
 
+// OpenSSL 3.0 narrows HMAC key length and PBKDF2 password, salt, and output lengths to C `int`
+// (32-bit on Linux; checked by `_Static_assert` in `crypto_shim.c`). Strictly smaller than
+// `std.crypto.PBKDF2_SHA256_MAX_LEN`.
+priv const OPENSSL_INT_MAX: u64 = 2_147_483_647
+
 @inline
 priv fn ctx_cell_from(ctx: Option<Context>) -> std.sync.Atomic<u64> {
     let raw: u64 = match ctx {
@@ -41,6 +46,32 @@ priv fn require_ctx(ctx: std.sync.Atomic<u64>) -> Context fails { crypto.Error }
     }
 }
 
+@inline
+priv fn check_hmac_key_len(key_len: u64) fails { crypto.Error } {
+    if key_len > OPENSSL_INT_MAX {
+        fail crypto.Error.InputTooLong
+    }
+}
+
+@inline
+priv fn check_pbkdf2_args(
+    pass_len: u64,
+    salt_len: u64,
+    iterations: u32,
+    out_len: u64,
+) fails { crypto.Error } {
+    if iterations == 0 {
+        fail crypto.Error.InvalidParams
+    }
+    // `OPENSSL_INT_MAX` is strictly smaller than `std.crypto.PBKDF2_SHA256_MAX_LEN`.
+    if out_len == 0 || out_len > OPENSSL_INT_MAX {
+        fail crypto.Error.InvalidOutputLength
+    }
+    if pass_len > OPENSSL_INT_MAX || salt_len > OPENSSL_INT_MAX {
+        fail crypto.Error.InputTooLong
+    }
+}
+
 priv fn run_hmac(
     ctx: std.sync.Atomic<u64>,
     alg: u32,
@@ -48,6 +79,7 @@ priv fn run_hmac(
     data: [u8],
     mut out: [u8],
 ) needs { Sys } fails { crypto.Error } {
+    check_hmac_key_len(key.len())?
     let h = require_ctx(ctx)?
     if Sys.hmac(h, alg, key, data, mut out) != STATUS_OK {
         std.mem.volatile_zero(mut out)
@@ -63,6 +95,114 @@ priv fn check_aes_key(key: [u8]) fails { crypto.Error } {
     }
 }
 
+@inline
+priv fn map_aes_gcm_error(rc: i32, is_open: bool) -> crypto.Error {
+    if is_open && rc == STATUS_AUTH_FAILED {
+        crypto.Error.AuthFailed
+    } else {
+        crypto.Error.Backend
+    }
+}
+
+// Writes `add` bytes produced by `op` onto `out` without changing `out`'s length, contents, or
+// capacity on error. Caller must have checked `out.len() + add` does not overflow `u64`.
+priv fn write_aes_gcm_out(
+    mut out: Vec<u8>,
+    add: u64,
+    is_open: bool,
+    op: |mut [u8]| -> i32,
+) needs { Sys } fails { crypto.Error } {
+    if add == 0 {
+        let empty: [u8; 0] = []
+        let rc = op(mut empty)
+        if rc != STATUS_OK {
+            fail map_aes_gcm_error(rc, is_open)
+        }
+        return
+    }
+    let orig_len = out.len()
+    let total = orig_len + add
+    if out.cap() >= total {
+        std.Vec.resize_u8(mut out, total, 0u8)
+        let rc = {
+            let dst: [u8] = Vec.slice_mut<u8>(mut out, orig_len, total)
+            op(mut dst)
+        }
+        if rc != STATUS_OK {
+            std.Vec.truncate_zeroize(mut out, orig_len)
+            fail map_aes_gcm_error(rc, is_open)
+        }
+        return
+    }
+    let tmp = std.Vec.zeroed_u8(add)
+    let rc = {
+        let dst: [u8] = Vec.slice_mut<u8>(mut tmp, 0, add)
+        op(mut dst)
+    }
+    if rc != STATUS_OK {
+        std.crypto.Wipe.wipe_in_place(mut tmp)
+        fail map_aes_gcm_error(rc, is_open)
+    }
+    if orig_len == 0 && out.cap() == 0 {
+        out = move tmp
+    } else {
+        std.Vec.push_bytes(mut out, tmp.view_of())
+        std.crypto.Wipe.wipe_in_place(mut tmp)
+    }
+}
+
+priv fn run_aes_gcm_seal(
+    ctx: std.sync.Atomic<u64>,
+    key: [u8],
+    nonce: [u8; 12],
+    aad: [u8],
+    plain: [u8],
+    mut out: Vec<u8>,
+) needs { Sys } fails { crypto.Error } {
+    check_aes_key(key)?
+    if aad.len() > std.crypto.AES_GCM_MAX_AAD || plain.len() > std.crypto.AES_GCM_MAX_LEN {
+        fail crypto.Error.InputTooLong
+    }
+    let add = plain.len() + std.crypto.AEAD_TAG_LEN
+    if add > std.u64.MAX - out.len() {
+        fail crypto.Error.InputTooLong
+    }
+    let h = require_ctx(ctx)?
+    write_aes_gcm_out(mut out, add, false, { mut dst: [u8] =>
+        Sys.aes_gcm_seal(h, key, nonce, aad, plain, mut dst)
+    })?
+}
+
+priv fn run_aes_gcm_open(
+    ctx: std.sync.Atomic<u64>,
+    key: [u8],
+    nonce: [u8; 12],
+    aad: [u8],
+    sealed: [u8],
+    mut out: Vec<u8>,
+) needs { Sys } fails { crypto.Error } {
+    check_aes_key(key)?
+    if aad.len() > std.crypto.AES_GCM_MAX_AAD {
+        fail crypto.Error.InputTooLong
+    }
+    if sealed.len() < std.crypto.AEAD_TAG_LEN {
+        fail crypto.Error.AuthFailed
+    }
+    let ct_len = sealed.len() - std.crypto.AEAD_TAG_LEN
+    if ct_len > std.crypto.AES_GCM_MAX_LEN {
+        fail crypto.Error.InputTooLong
+    }
+    if ct_len > std.u64.MAX - out.len() {
+        fail crypto.Error.InputTooLong
+    }
+    let h = require_ctx(ctx)?
+    let ct = sealed[0..ct_len]
+    let tag = sealed[ct_len..sealed.len()]
+    write_aes_gcm_out(mut out, ct_len, true, { mut dst: [u8] =>
+        Sys.aes_gcm_open(h, key, nonce, aad, ct, tag, mut dst)
+    })?
+}
+
 /// Linux-only OpenSSL 3.0+ (`libcrypto`) layer implementing `crypto.Crypto`.
 ///
 /// Wire explicitly at a root with `provide { crypto.openssl.Sys, crypto.openssl.Live }`. There is
@@ -74,9 +214,15 @@ priv fn check_aes_key(key: [u8]) fails { crypto.Error } {
 ///   fails closed with `crypto.Error.Backend` after input validation (`ed25519_verify` returns
 ///   `false`).
 /// - **Concurrency and teardown:** `Live` holds the immutable, thread-safe context handle in a
-///   non-copyable `std.sync.Atomic<u64>` with no per-call lock, never lets it escape, and consumes
-///   it once via `defer` when the `provide` scope exits. Forked tasks borrow that state rather than
-///   copying it, so the compiler rejects tasks that could outlive `provide` into an outer `scope`.
+///   non-copyable `std.sync.Atomic<u64>` with no per-call Blood-side lock (OpenSSL's
+///   `OPENSSL_thread_stop_ex` may acquire an internal OpenSSL lock), never lets it escape, and
+///   consumes it once via `defer` when the `provide` scope exits. Forked tasks borrow that state
+///   rather than copying it, so the compiler rejects tasks that could outlive `provide` into an
+///   outer `scope`.
+/// - **Length limits:** because OpenSSL 3.0 narrows these lengths to C `int` (`2_147_483_647` bytes
+///   on Linux), HMAC keys, PBKDF2 passwords, and PBKDF2 salts above `INT_MAX` fail with
+///   `crypto.Error.InputTooLong`, and PBKDF2 outputs above `INT_MAX` (tighter than
+///   `std.crypto.PBKDF2_SHA256_MAX_LEN`) fail with `crypto.Error.InvalidOutputLength`.
 /// - **Argon2:** `argon2_hash_into` unconditionally fails with `crypto.Error.Unsupported` and
 ///   leaves `out` untouched because OpenSSL 3.0.x does not provide Argon2.
 /// - **Ed25519 strictness:** `ed25519_verify` delegates directly to OpenSSL and rejects `S >= L`,
@@ -114,10 +260,7 @@ pub layer Live: crypto.Crypto needs { Sys } {
         iterations: u32,
         mut out: [u8],
     ) fails { crypto.Error } {
-        if iterations == 0 { fail crypto.Error.InvalidParams }
-        if out.is_empty() || out.len() > std.crypto.PBKDF2_SHA256_MAX_LEN {
-            fail crypto.Error.InvalidOutputLength
-        }
+        check_pbkdf2_args(password.len(), salt.len(), iterations, out.len())?
         let h = require_ctx(ctx)?
         if Sys.pbkdf2_sha256(h, password, salt, iterations, mut out) != STATUS_OK {
             std.mem.volatile_zero(mut out)
@@ -168,26 +311,7 @@ pub layer Live: crypto.Crypto needs { Sys } {
         plain: [u8],
         mut out: Vec<u8>,
     ) fails { crypto.Error } {
-        check_aes_key(key)?
-        if aad.len() > std.crypto.AES_GCM_MAX_AAD || plain.len() > std.crypto.AES_GCM_MAX_LEN {
-            fail crypto.Error.InputTooLong
-        }
-        let add = plain.len() + std.crypto.AEAD_TAG_LEN
-        let orig_len = out.len()
-        if add > std.u64.MAX - orig_len {
-            fail crypto.Error.InputTooLong
-        }
-        let h = require_ctx(ctx)?
-        let new_len = orig_len + add
-        std.Vec.resize_u8(mut out, new_len, 0u8)
-        let rc = {
-            let dst: [u8] = Vec.slice_mut<u8>(mut out, orig_len, new_len)
-            Sys.aes_gcm_seal(h, key, nonce, aad, plain, mut dst)
-        }
-        if rc != STATUS_OK {
-            std.Vec.truncate_zeroize(mut out, orig_len)
-            fail crypto.Error.Backend
-        }
+        run_aes_gcm_seal(ctx, key, nonce, aad, plain, mut out)?
     }
 
     fn aes_gcm_open_into(
@@ -197,41 +321,6 @@ pub layer Live: crypto.Crypto needs { Sys } {
         sealed: [u8],
         mut out: Vec<u8>,
     ) fails { crypto.Error } {
-        check_aes_key(key)?
-        if aad.len() > std.crypto.AES_GCM_MAX_AAD {
-            fail crypto.Error.InputTooLong
-        }
-        if sealed.len() < std.crypto.AEAD_TAG_LEN {
-            fail crypto.Error.AuthFailed
-        }
-        let ct_len = sealed.len() - std.crypto.AEAD_TAG_LEN
-        if ct_len > std.crypto.AES_GCM_MAX_LEN {
-            fail crypto.Error.InputTooLong
-        }
-        let orig_len = out.len()
-        if ct_len > std.u64.MAX - orig_len {
-            fail crypto.Error.InputTooLong
-        }
-        let h = require_ctx(ctx)?
-        let ct = sealed[0..ct_len]
-        let tag = sealed[ct_len..sealed.len()]
-        let rc: i32 = if ct_len == 0 {
-            let scratch: [u8; 1] = [0u8]
-            Sys.aes_gcm_open(h, key, nonce, aad, ct, tag, mut scratch[0..0])
-        } else {
-            let new_len = orig_len + ct_len
-            std.Vec.resize_u8(mut out, new_len, 0u8)
-            let dst: [u8] = Vec.slice_mut<u8>(mut out, orig_len, new_len)
-            Sys.aes_gcm_open(h, key, nonce, aad, ct, tag, mut dst)
-        }
-        if rc != STATUS_OK {
-            if ct_len > 0 {
-                std.Vec.truncate_zeroize(mut out, orig_len)
-            }
-            if rc == STATUS_AUTH_FAILED {
-                fail crypto.Error.AuthFailed
-            }
-            fail crypto.Error.Backend
-        }
+        run_aes_gcm_open(ctx, key, nonce, aad, sealed, mut out)?
     }
 }
