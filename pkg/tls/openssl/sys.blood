@@ -8,8 +8,8 @@
 /// - Zero `std.Unsafe` in Blood: all crossings use typed `@repr(C)` structs, borrowed slices, and
 ///   private opaque `@repr(transparent)` handles (`Option` for nullable returns).
 /// - `Sys` is `shareable`: `Live`'s mutex-guarded `std.SlotMap` is the sole owner of handle
-///   generations, single-caller exclusion per connection, deferred close, and keeping each context
-///   alive until every connection and in-flight open exits. `tls_shim.c` clears the OpenSSL error
+///   generations, single-caller exclusion per connection, deferred close, and freeing each context
+///   only after scope exit drains all remaining connections. `tls_shim.c` clears the OpenSSL error
 ///   queue and calls `OPENSSL_thread_stop_ex` on every library-context exit path.
 namespace tls.openssl
 

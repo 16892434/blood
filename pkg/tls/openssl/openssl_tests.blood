@@ -292,7 +292,7 @@ priv fn expect_open_err(
 }
 
 priv fn claim_err(
-    state: view std.sync.Mutex<LiveState>,
+    state: view std.sync.Mutex<std.SlotMap<ConnSlot>>,
     issuer: tls.Conn.Issuer,
     c: tls.Conn,
     at: tls.Phase,
@@ -1311,27 +1311,22 @@ test "isolates foreign-issuer and cross-scope Conn handles and preserves Conn on
     }
 }
 
-priv fn state_counts(state: view std.sync.Mutex<LiveState>) -> (u64, u64, u64, bool) {
-    std.sync.Mutex.with<LiveState, (u64, u64, u64, bool)>(state) { mut st =>
-        (st.slots.len(), st.live_conns, st.in_flight_opens, st.ctx is .Some(_))
-    }
-}
-
 @target(os: "linux")
-test "SlotMap defers close and context teardown while leased or opening" {
+test "SlotMap defers close while leased, rejects stale keys, and checks seal overflow" {
     let fx = make_p256_fixture("example.test", 0x1c, 0x2c)?
     let roots = make_roots([fx.ca_der.clone()], [])?
     defer std.sync.Shared.release<tls.TrustStore>(move roots)
 
     provide { Sys } {
+        let ctx = Sys.ctx_new()
+        assert ctx is .Some(_)
         let issuer = tls.Conn.Issuer.next()
         let state = new_state()
-        defer shutdown_state(move state)
-        assert state_counts(state) == (0, 0, 0, true)
+        defer shutdown_state(ctx, move state)
 
-        // Closing an established connection removes its slot, drops live_conns, and rejects reuse.
+        // Closing an established connection removes its slot and rejects reuse.
         let name = tls.ServerName.Dns { name: "example.test" }
-        let c1 = start_client(state, issuer, name, roots, [], [], test_now())?
+        let c1 = start_client(ctx, state, issuer, name, roots, [], [], test_now())?
         let rx1: Vec<u8> = []
         let tx1: Vec<u8> = []
         let st1 = try step_handshake(state, issuer, c1, mut rx1, mut tx1)
@@ -1359,7 +1354,8 @@ test "SlotMap defers close and context teardown while leased or opening" {
             fail internal_error(.Connected)
         }
         close_now(state, issuer, move c1)
-        assert state_counts(state) == (0, 0, 0, true)
+        let after_c1 = std.sync.Mutex.with<std.SlotMap<ConnSlot>, u64>(state) { mut m => m.len() }
+        assert after_c1 == 0
         let stale = tls.Conn.mint(issuer, s1, g1)
         assert !query_flag(state, issuer, stale, .Alive)
         assert claim_err(state, issuer, stale, .Connected) is .Some(.Protocol { .. })
@@ -1368,7 +1364,7 @@ test "SlotMap defers close and context teardown while leased or opening" {
         assert stale_tx.is_empty()
 
         // close_with_notify on a leased slot defers release until finish_slot.
-        let c2 = start_client(state, issuer, name, roots, [], [], test_now())?
+        let c2 = start_client(ctx, state, issuer, name, roots, [], [], test_now())?
         let claim2 = try claim_slot(state, issuer, c2, .ClientHello)
         let (key2, held2) = match move claim2 {
             .Ok((k, h)) => (k, move h)
@@ -1381,63 +1377,11 @@ test "SlotMap defers close and context teardown while leased or opening" {
         let busy_tx: Vec<u8> = []
         assert !close_with_notify(state, issuer, move c2, mut busy_tx)
         assert busy_tx.is_empty()
-        assert state_counts(state) == (1, 1, 0, true)
+        let while_busy = std.sync.Mutex.with<std.SlotMap<ConnSlot>, u64>(state) { mut m => m.len() }
+        assert while_busy == 1
         finish_slot(state, key2, move held2)
-        assert state_counts(state) == (0, 0, 0, true)
-
-        // begin_shutdown frees idle slots immediately, rejects new opens, and keeps ctx alive
-        // until both the leased connection and the in-flight open finish.
-        let idle = start_client(state, issuer, name, roots, [], [], test_now())?
-        let leased = match (try start_client(state, issuer, name, roots, [], [], test_now())) {
-            .Ok(c) => c
-            .Err(err) => {
-                close_now(state, issuer, move idle)
-                fail err
-            }
-        }
-        let claim3 = try claim_slot(state, issuer, leased, .ClientHello)
-        let (key3, held3) = match move claim3 {
-            .Ok((k, h)) => (k, move h)
-            .Err(err) => {
-                close_now(state, issuer, move idle)
-                close_now(state, issuer, move leased)
-                fail err
-            }
-        }
-        let inflight_ctx = begin_open(state)
-        assert inflight_ctx is .Some(_)
-        begin_shutdown(state)
-        tls.Conn.abandon(move idle)
-        tls.Conn.abandon(move leased)
-        assert state_counts(state) == (1, 1, 1, true)
-        assert begin_open(state) is .None
-        let late = try start_client(state, issuer, name, roots, [], [], test_now())
-        match move late {
-            .Ok(c) => {
-                close_now(state, issuer, move c)
-                assert false
-            }
-            .Err(err) => assert err is .Protocol { rule: .InternalError, at: .ClientHello }
-        }
-        // Finishing the leased slot drops live_conns to 0; ctx waits for the in-flight open.
-        finish_slot(state, key3, move held3)
-        assert state_counts(state) == (0, 0, 1, true)
-        if inflight_ctx is .Some(raw_ctx) {
-            let err = empty_error()
-            let sigs: [u16; 1] = [0x0807]
-            let raw = Sys.conn_new(raw_ctx, NAME_KIND_DNS, "example.test", [], sigs, 0, mut err)
-            match raw {
-                .Some(h) => {
-                    let slot = ConnSlot.Handshaking { handle: h, roots: .None }
-                    assert complete_open(state, move slot) is .None
-                }
-                .None => {
-                    release_ctx_refs(state, 0, 1)
-                    assert false
-                }
-            }
-        }
-        assert state_counts(state) == (0, 0, 0, false)
+        let after_busy = std.sync.Mutex.with<std.SlotMap<ConnSlot>, u64>(state) { mut m => m.len() }
+        assert after_busy == 0
 
         assert slot_key(0, 0) is .None
         assert slot_key(0, 2) is .None
