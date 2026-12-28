@@ -201,7 +201,7 @@ priv fn apply_scroll(d: Decl, node: u64, kind: NodeKind, ox: i64, oy: i64) -> (i
 /// Paints a 1-cell overlay partial border along `axis` across `[v0, v1)` at `fixed` without heap
 /// allocations, preserving each cell's underlying background (including split wide-glyph
 /// continuations and uncovered neighbor cells) while honoring `g.clip`.
-@inline(always)
+@inline
 priv fn ov_line(
     mut g: terminal.Grid,
     axis: tui.Axis,

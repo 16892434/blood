@@ -323,7 +323,8 @@ priv fn focus_start(d: Decl, trap: u32) -> u32 {
 }
 
 /// First focusable node in pre-order within scope, using `f.layout_collapsed` when
-/// `f.layout_synced` was just refreshed for `d`, or `Id.none()`.
+/// `f.layout_synced` is set, or `Id.none()`.
+/// Callers must have refreshed `f.layout_synced` for `d` before calling.
 priv fn first_focusable(f: FocusState, d: Decl, trap: u32) -> tui.Id {
     let limit = d.len()
     let use_layout = f.layout_synced

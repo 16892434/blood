@@ -769,7 +769,11 @@ pub fn text_input<Msg>(
         is_placeholder: empty,
         disabled: options.disabled,
     }
-    v.input_box(key, if empty { placeholder } else { state.cache }, opts)
+    if empty {
+        v.input_box(key, placeholder, opts)
+    } else {
+        v.input_box(key, state.cache, opts)
+    }
 }
 
 /// Declares a themed text input box for `state`, showing `placeholder` when empty.

@@ -33,10 +33,11 @@ priv fn child_height_for_width(d: Decl, mut l: Laid, cu: u64, alloc_w: u64, dept
 /// Clamped `(off, end)` span slice bounds for node `idx` inside `d.spans`.
 @inline(always)
 priv fn span_range(d: Decl, idx: u64) -> (u64, u64) {
-    let off = d.span_off[idx].to_u64()
-    let len = d.span_len[idx].to_u64()
     let total = d.spans.len()
-    let end = if off > total || len > total - off { total } else { off + len }
+    let raw_off = d.span_off[idx].to_u64()
+    let off = if raw_off > total { total } else { raw_off }
+    let len = d.span_len[idx].to_u64()
+    let end = if len > total - off { total } else { off + len }
     (off, end)
 }
 
