@@ -1,54 +1,86 @@
-/// Lazy single-snapshot `CheckCore` resolution for unresolved `.Rename` receiver dot calls.
+/// Lazy `CheckCore` resolution and post-edit overlay verification for `.Rename` receiver dot calls.
 ///
 /// Opens the workspace store read-only (or a temporary scratch store when no `HEAD` exists) only
-/// when `Migration.Plan.scan_file` actually recorded at least one `Migration.DotCall`, checks only
-/// definitions containing a matching `Open.DotCall` member, and fails closed (retaining the
-/// fallback blocker/note and holding `--to` pins on retained notes) for unchecked, unanchored,
-/// ambiguous, unresolved, in-`quote`, retired-overlay, unpaired cross-owner, or shadowed sites.
+/// when `Migration.Plan.scan_file` recorded at least one `Migration.DotCall`. Before staging, each
+/// candidate is matched against its pre-edit checked callee (failing closed on unchecked,
+/// in-`quote`, ambiguous, unresolved, unanchored, or retired-overlay targets). After
+/// `verify_staged_plan`, surviving edits whose destination is live or locally moved are re-checked
+/// in a spliced `prepare_rewrite_read` overlay so `compiler/check` validates dispatch, arity,
+/// types, and ownership; external `.Move` destinations (absent or unedited in this snapshot) keep
+/// only a conservative unused-leaf and reserved-member guard.
 namespace blood.drive
+
+priv const MAX_DOT_VERIFY_ROUNDS: u64 = 8
 
 @derive(Eq, Ord)
 priv struct CallSiteKey { priv path: str, priv lo: u64, priv hi: u64, priv member: str }
 
 @derive(Eq)
 priv enum SiteOutcome {
-    Resolved { symbol: str, is_trait_op: bool, target_id: blood_core.DefId }
+    Resolved {
+        symbol: str
+        is_trait_op: bool
+        target_id: blood_core.DefId
+        owner_def: blood_core.DefId
+    }
     Unchecked
     InQuote
     Ambiguous
     Unresolved
 }
 
-@derive(Copy, Eq)
-priv enum OwnerKind { Nominal, Trait, Other }
-
-@derive(Copy, Eq)
-priv enum DestMode { Move, Merge }
-
-@derive(Copy, Eq)
-priv struct DestRow { priv is_pub: bool, priv is_fn: bool }
-
-priv struct PendingCalls {
-    priv ois: Vec<u64> = []
+priv struct SiteQuery {
     priv paths: Set<str> = Set.new()
     priv members: Set<str> = Set.new()
-    priv new_leaves: Set<str> = Set.new()
-    priv owners: Set<str> = Set.new()
-    priv dests: Set<str> = Set.new()
     priv targets: Set<str> = Set.new()
+    priv absent_leaves: Set<str> = Set.new()
     priv sites: std.BTreeSet<CallSiteKey> = std.BTreeSet.new()
 }
 
-priv struct MemberIndex {
+priv struct TargetIndex {
     priv entry_at: Map<blood_core.DefId, u64>
     priv pub_targets: Map<str, Vec<blood_core.DefId>>
     priv any_targets: Set<str>
-    priv dest_rows: Map<str, Vec<DestRow>>
-    priv owner_kinds: Map<str, OwnerKind>
-    priv leaf_entries: Map<str, Vec<str>>
-    priv trait_op_leaves: Set<str>
-    priv local_move_from: Set<str>
-    priv rule_dest_by_leaf: Map<str, Vec<str>>
+    priv used_absent_leaves: Set<str>
+}
+
+priv struct PlannedDotEdit {
+    priv oi: u64
+    priv owner_def: blood_core.DefId
+    priv call_lo: u64
+    priv call_hi: u64
+    priv edit_lo: u64 = 0
+    priv edit_hi: u64 = 0
+    priv old_member: str
+    priv from: str
+    priv to: str
+    priv new_leaf: str
+    priv is_local_move: bool
+    priv checkable: bool
+}
+
+priv struct DotCheckSession {
+    priv env: RewriteCheckEnv
+    priv lease: Option<blood.drive_core.WorkspaceStore.Lease>
+    priv scratch_db: Option<str>
+}
+
+priv struct DotSettleResult {
+    priv retained: u64 = 0
+    priv planned: Vec<PlannedDotEdit> = []
+    priv pre_unattributed: bool = false
+}
+
+priv fn close_check_session(mut slot: Option<DotCheckSession>) needs { std.os.Libc } {
+    if std.mem.take(mut slot) is .Some(ds) {
+        let DotCheckSession { lease, scratch_db, .. } = move ds
+        provide { std.sys.SystemFs } { release_cli_store_lease(move lease) }
+        if scratch_db is .Some(dir) { std.os.remove_all(dir) ?? () }
+    }
+}
+
+priv fn query_fault_error(fault: blood.query.QueryFault, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    rewrite_error("resolve_failed", qv2_b2b_qfault(fault, .Compact).text.trim(), fmt, 1, [], .Multi)
 }
 
 priv fn has_rename_rule(migration: blood.rewrite.Migration) -> bool {
@@ -58,197 +90,101 @@ priv fn has_rename_rule(migration: blood.rewrite.Migration) -> bool {
     false
 }
 
-priv fn split_symbol(full: str) -> (str, str) {
-    match (try std.text.rfind(full, ".")) {
-        .Ok(dot) => (full[0..dot].clone(), full[(dot + 1)..full.len()].clone())
-        .Err => ("", full.clone())
+priv fn collect_issue_ids(cs: blood.query.QuerySession) -> (Set<blood_core.DefId>, bool) {
+    let bad = Set.new<blood_core.DefId>()
+    let unattributed = false
+    for issue in cs.result.issues {
+        match issue.member_id() {
+            .Some(mid) => { let _ = bad.insert(mid) }
+            .None => { unattributed = true }
+        }
     }
+    (bad, unattributed)
 }
 
-priv fn collect_pending_calls(
-    ops: [blood.ingest.DeltaOp], scan_order: [u64], drafts: Map<u64, blood.rewrite.Migration.FilePlan>,
-) -> PendingCalls {
-    let out = PendingCalls {}
+priv fn collect_pending_query(
+    ops: [blood.ingest.DeltaOp], scan_order: [u64],
+    drafts: Map<u64, blood.rewrite.Migration.FilePlan>, local_move_from: Set<str>,
+) -> (Vec<u64>, SiteQuery) {
+    let ois: Vec<u64> = []
+    let q = SiteQuery {}
     for oi in scan_order {
         let .Upsert { unit } = ops[oi] else { continue }
         let .Some(fp) = drafts.get_view(oi) else { continue }
         if fp.dot_calls.len() == 0 { continue }
-        out.ois.push(oi)
-        let _ = out.paths.insert(unit.path.clone())
+        ois.push(oi)
+        let _ = q.paths.insert(unit.path.clone())
         for dc in fp.dot_calls {
-            let _ = out.members.insert(dc.member.clone())
-            let _ = out.targets.insert(canon_symbol_key(dc.target_symbol))
-            let _ = out.sites.insert(CallSiteKey {
+            let from_key = canon_symbol_key(dc.target_symbol)
+            let _ = q.members.insert(dc.member.clone())
+            let _ = q.targets.insert(from_key.clone())
+            let _ = q.sites.insert(CallSiteKey {
                 path: unit.path.clone(), lo: dc.call_lo, hi: dc.call_hi, member: dc.member.clone(),
             })
-            let to_opt: Option<str> = match dc.role {
-                .Move { to, new_member: .Some(_) } => .Some(to.clone())
-                .Merge { to, new_member: .Some(_) } => .Some(to.clone())
-                _ => .None
-            }
-            if to_opt is .Some(to) {
-                let (from_owner, _) = split_symbol(dc.target_symbol)
-                let (_, to_leaf) = split_symbol(to)
-                if from_owner != "" { let _ = out.owners.insert(canon_symbol_key(from_owner)) }
-                if to_leaf != "" { let _ = out.new_leaves.insert(to_leaf) }
-                let _ = out.dests.insert(canon_symbol_key(to))
+            if dc.role is .Move { to, new_member: .Some(_) } && !local_move_from.contains(from_key) {
+                let to_owned = to.clone()
+                let leaf = label_leaf(to_owned)
+                if leaf != "" { let _ = q.absent_leaves.insert(leaf) }
             }
         }
     }
-    out
+    (ois, q)
 }
 
-priv fn build_member_index(
-    mut cs: blood.query.QuerySession, entries: [blood_core.DefEntry], pending: PendingCalls,
-    migration: blood.rewrite.Migration, plan: blood.rewrite.Migration.Plan,
-) -> MemberIndex needs { std.sys.Fs } fails { blood.query.QueryFault } {
+priv fn build_target_index(
+    mut cs: blood.query.QuerySession, entries: [blood_core.DefEntry], query: SiteQuery,
+    migration: Option<blood.rewrite.Migration>,
+) -> TargetIndex needs { std.sys.Fs } fails { blood.query.QueryFault } {
     let entry_at = Map.with_capacity<blood_core.DefId, u64>(entries.len())
     let pub_targets = Map.new<str, Vec<blood_core.DefId>>()
     let any_targets = Set.new<str>()
-    let dest_rows = Map.new<str, Vec<DestRow>>()
-    let owner_kinds = Map.new<str, OwnerKind>()
-    let leaf_entries = Map.new<str, Vec<str>>()
-    let has_trait_owner = false
+    let used_absent_leaves = Set.new<str>()
+    let check_absent = query.absent_leaves.len() > 0
 
     for i in 0..entries.len() {
         let e = entries[i]
         entry_at.insert(e.id, i)
         if e.name.label == "" { continue }
-        let display = blood.declared_join(e.name.ns, e.name.label)
-        let key = canon_symbol_key(display)
-        let leaf = label_leaf(e.name.label)
-        if pending.new_leaves.contains(leaf) {
-            leaf_entries.push_entry(leaf, key.clone())
+        if check_absent {
+            let leaf = label_leaf(e.name.label)
+            if query.absent_leaves.contains(leaf) { let _ = used_absent_leaves.insert(leaf) }
         }
-        let want_target = pending.targets.contains(key)
-        let want_dest = pending.dests.contains(key)
-        let want_owner = pending.owners.contains(key)
-        if !want_target && !want_dest && !want_owner { continue }
+        let key = canon_symbol_key(blood.declared_join(e.name.ns, e.name.label))
+        if !query.targets.contains(key) { continue }
         let .Some(input) = cs.member_at(e.id)? else { continue }
-        let tag = blood.ingest.form_template_tag(input.form.canon)
-        if tag is .Some(.Test) { continue }
-        let is_pub = input.visibility is .Public
-        if want_target {
-            let _ = any_targets.insert(key.clone())
-            if is_pub { pub_targets.push_entry(key.clone(), e.id) }
-        }
-        if want_dest {
-            dest_rows.push_entry(key.clone(), DestRow { is_pub, is_fn: tag is .Some(.Fn) })
-        }
-        if want_owner && is_pub {
-            let kind: OwnerKind = match tag {
-                .Some(.Struct | .Enum) => .Nominal
-                .Some(.Trait) => { has_trait_owner = true; .Trait }
-                _ => .Other
-            }
-            let merged: OwnerKind = match owner_kinds.get_cloned(key) {
-                .None => kind
-                .Some(prev) => if prev == kind { kind } else { .Other }
-            }
-            owner_kinds.insert(key, merged)
-        }
+        if blood.ingest.form_template_tag(input.form.canon) is .Some(.Test) { continue }
+        let _ = any_targets.insert(key.clone())
+        if input.visibility is .Public { pub_targets.push_entry(key, e.id) }
     }
 
-    // Only scan the catalog for trait op names when a renamed method is owned by a trait (Tier 3
-    // trait-namespace helpers can be shadowed or made ambiguous by `dot_resolve_non_inherent`).
-    let trait_op_leaves = Set.new<str>()
-    if has_trait_owner && pending.new_leaves.len() > 0 {
+    // External `.Move` destinations are absent or unedited in this snapshot, so reject any leaf
+    // also claimed by another `.Rename` destination or any trait operation.
+    if check_absent && migration is .Some(mig) {
+        let first_dest = Map.new<str, str>()
+        for rule in mig.rules {
+            let .Rename { to, .. } = rule else { continue }
+            let leaf = label_leaf(to)
+            if !query.absent_leaves.contains(leaf) { continue }
+            let to_key = canon_symbol_key(to)
+            match first_dest.get_view(leaf) {
+                .None => { first_dest.insert(leaf, to_key) }
+                .Some(prev) => if prev != to_key { let _ = used_absent_leaves.insert(leaf) }
+            }
+        }
+    }
+    if check_absent && used_absent_leaves.len() < query.absent_leaves.len() {
         for e in entries {
+            if used_absent_leaves.len() >= query.absent_leaves.len() { break }
             if e.name.label == "" { continue }
             let .Some(input) = cs.member_at(e.id)? else { continue }
             if !(blood.ingest.form_template_tag(input.form.canon) is .Some(.Trait)) { continue }
             let .Some(def) = hydrate_replace_def(input)? else { continue }
-            if def.kind is .Trait { ops, .. } {
-                for op in ops {
-                    if pending.new_leaves.contains(op.name) {
-                        let _ = trait_op_leaves.insert(op.name.clone())
-                    }
-                }
+            for op in static_owner_op_names(def.kind) {
+                if query.absent_leaves.contains(op) { let _ = used_absent_leaves.insert(op.clone()) }
             }
         }
     }
-
-    let local_move_from = Set.new<str>()
-    for mv in plan.local_moves {
-        let _ = local_move_from.insert(canon_symbol_key(mv.from))
-    }
-    let rule_dest_by_leaf = Map.new<str, Vec<str>>()
-    for rule in migration.rules {
-        let .Rename { to, .. } = rule else { continue }
-        let (_, leaf) = split_symbol(to)
-        if leaf != "" && pending.new_leaves.contains(leaf) {
-            rule_dest_by_leaf.push_entry(leaf, canon_symbol_key(to))
-        }
-    }
-    MemberIndex {
-        entry_at, pub_targets, any_targets, dest_rows, owner_kinds,
-        leaf_entries, trait_op_leaves, local_move_from, rule_dest_by_leaf,
-    }
-}
-
-priv fn probe_owner_id(
-    mut cs: blood.query.QuerySession, tid: blood_core.DefId,
-    mut probed: Set<blood_core.DefId>, mut owner_ops: Map<blood_core.DefId, Vec<str>>,
-) -> bool needs { std.sys.Fs } fails { blood.query.QueryFault } {
-    if !probed.insert(tid) { return false }
-    let .Some(input) = cs.member_at(tid)? else { return false }
-    let tag = blood.ingest.form_template_tag(input.form.canon)
-    if !(tag is .Some(.Trait | .Service | .Impl)) { return false }
-    let .Some(def) = hydrate_replace_def(input)? else { return false }
-    if !blood.check.is_static_owner_kind(def.kind) { return false }
-    let op_names: Vec<str> = match def.kind {
-        .Trait { ops, .. } | .Service { ops, .. } => [op.name.clone() for op in ops]
-        .Impl { ops, .. } => [op.name.clone() for op in ops]
-        _ => []
-    }
-    if op_names.len() == 0 { return false }
-    owner_ops.insert(tid, move op_names)
-    true
-}
-
-/// Public trait-method candidates enter `CheckCore.slot_lineages` from the read's dot index rather
-/// than `MemberInput.targets`. On an unresolved matched call, probe those slot lineages once and
-/// re-scan only the missing expressions via `find_scan_cfg_dots`.
-priv fn fill_missing_op_sites(
-    mut read: Qv2Read, entry_at: Map<blood_core.DefId, u64>, id: blood_core.DefId, stem: blood.Hash,
-    miss_want: Map<u32, str>, mut probed: Set<blood_core.DefId>,
-    mut owner_ops: Map<blood_core.DefId, Vec<str>>, mut names: Map<blood_core.DefId, str>,
-    mut by_handle: Map<blood.Hash, (blood_core.DefId, str)>,
-    mut dot_sites: Vec<blood.find.ExprDots>, mut site_by_expr: Map<u32, u64>,
-) -> bool needs { std.sys.Fs } fails { blood.query.QueryFault } {
-    let .Some(core) = lint_k2_core(mut read.cs, id)? else { return false }
-    let .Checked { cfg, ops, slot_lineages, slot_hashes, step_cfg, .. } = core.types else { return false }
-    let grew = false
-    for lin_opt in slot_lineages {
-        if lin_opt is .Some(lin) {
-            if probe_owner_id(mut read.cs, blood.query.as_id(lin), mut probed, mut owner_ops)? { grew = true }
-        }
-    }
-    if !grew { return false }
-    let mode = FindDotMode.CheckedMembers {
-        members: Set.new(), owner_ops: std.mem.take(mut owner_ops), scan_all: false,
-    }
-    let acc = FindDotAcc {}
-    let sl = slot_lineages.view_of()
-    let sh = slot_hashes.view_of()
-    let entries = read.entries.view_of()
-    find_scan_cfg_dots(cfg, id, stem, sl, sh, entries, entry_at, mode, miss_want, mut names, mut acc, 0u64)
-    for op in ops {
-        find_scan_cfg_dots(op, id, stem, sl, sh, entries, entry_at, mode, miss_want, mut names, mut acc, 0u64)
-    }
-    if step_cfg is .Some(sc) {
-        find_scan_cfg_dots(sc, id, stem, sl, sh, entries, entry_at, mode, miss_want, mut names, mut acc, 0u64)
-    }
-    if move mode is .CheckedMembers { owner_ops: back, .. } { owner_ops = move back }
-    let FindDotAcc { extra_names, dot_sites: found, .. } = move acc
-    for ne in extra_names {
-        by_handle.insert(blood.slot_lineage_handle(ne.id.hi, ne.id.lo), (ne.id, ne.display.clone()))
-    }
-    for ed in move found {
-        site_by_expr.insert(ed.expr, dot_sites.len())
-        dot_sites.push(move ed)
-    }
-    true
+    TargetIndex { entry_at, pub_targets, any_targets, used_absent_leaves }
 }
 
 priv fn merge_site_outcome(
@@ -258,59 +194,43 @@ priv fn merge_site_outcome(
         .None => { outcomes.insert(move key, move next) }
         .Some(prev) => {
             if prev == next { return }
-            let merged: SiteOutcome = if prev is .InQuote || next is .InQuote {
-                .InQuote
-            } else {
-                .Ambiguous
-            }
+            let merged: SiteOutcome = if prev is .InQuote || next is .InQuote { .InQuote } else { .Ambiguous }
             outcomes.insert(move key, merged)
         }
     }
 }
 
 priv fn collect_site_outcomes(
-    mut read: Qv2Read, pending: PendingCalls, entry_at: Map<blood_core.DefId, u64>,
+    mut read: Qv2Read, query: SiteQuery, entry_at: Map<blood_core.DefId, u64>,
+    bad_ids: Set<blood_core.DefId>,
 ) -> std.BTreeMap<CallSiteKey, SiteOutcome> needs { std.sys.Fs } fails { blood.query.QueryFault } {
     let wanted_names = Set.new<blood_core.DefName>()
     for d in read.decls {
-        if pending.paths.contains(d.path) { let _ = wanted_names.insert(d.name.clone()) }
+        if query.paths.contains(d.path) { let _ = wanted_names.insert(d.name.clone()) }
     }
-    let active_entries: Vec<u64> = []
-    let probed = Set.new<blood_core.DefId>()
-    let owner_ops = Map.new<blood_core.DefId, Vec<str>>()
+    let outcomes: std.BTreeMap<CallSiteKey, SiteOutcome> = std.BTreeMap.new()
+    if wanted_names.len() == 0 { return outcomes }
+    let dot_mode = FindDotMode.CheckedMembers {
+        members: query.members.clone(), owner_ops: Map.new(), scan_all: false,
+    }
+    let names = Map.new<blood_core.DefId, str>()
     for ei in 0..read.entries.len() {
         let entry = read.entries[ei]
         if !wanted_names.contains(entry.name) { continue }
-        let .Some(input) = read.cs.member_at(entry.id)? else { continue }
+        let id = entry.id
+        let .Some(input) = read.cs.member_at(id)? else { continue }
         let has_member = for o in input.form.open {
-            if o is .DotCall { member, .. } && pending.members.contains(member) { break true }
+            if o is .DotCall { member, .. } && query.members.contains(member) { break true }
         } else { false }
         if !has_member { continue }
-        for t in input.targets {
-            if t is .Follow { lineage } {
-                let _ = probe_owner_id(mut read.cs, blood.query.as_id(lineage), mut probed, mut owner_ops)?
-            }
-        }
-        active_entries.push(ei)
-    }
-
-    let outcomes: std.BTreeMap<CallSiteKey, SiteOutcome> = std.BTreeMap.new()
-    if active_entries.len() == 0 { return outcomes }
-    let dot_mode = FindDotMode.CheckedMembers {
-        members: pending.members.clone(), owner_ops: owner_ops.clone(), scan_all: false,
-    }
-    let names = Map.new<blood_core.DefId, str>()
-    for ei in active_entries {
-        let entry = read.entries[ei]
-        let id = entry.id
         let display = lint_k2_name(read.entries.view_of(), entry_at, id, mut names)
         let .Some(built) = find_build_def(
             mut read.cs, read.sites, read.entries.view_of(), entry_at,
-            id, entry.name, display, dot_mode, mut names,
+            id, entry.name, display, mut dot_mode, mut names,
         )? else { continue }
         let FindDefBuilt { def: fd, path, anchor, extra_names, unchecked_dots } = move built
         if fd.def.kind is .Impl { derive_site: .Some(_), .. } { continue }
-        if !pending.paths.contains(path) { continue }
+        if !query.paths.contains(path) { continue }
         let base = anchor.file_byte_lo.to_u64()
         let pfx = fd.prefix.to_u64()
         let body_len = if pfx <= fd.source.len() { fd.source.len() - pfx } else { 0u64 }
@@ -319,21 +239,18 @@ priv fn collect_site_outcomes(
         let expr_idxs: Vec<u64> = []
         for o in fd.open {
             let .DotCall { expr, member } = o else { continue }
-            if !pending.members.contains(member) { continue }
+            if !query.members.contains(member) { continue }
             let eidx = expr.to_u64()
             let .Some((rlo, rhi)) = blood.find.span_of(fd.spans, eidx, eidx) else { continue }
-            if rlo >= rhi || rhi > body_len { continue }
-            if base > std.u64.MAX - rhi { continue }
+            if rlo >= rhi || rhi > body_len || base > std.u64.MAX - rhi { continue }
             let key = CallSiteKey { path: path.clone(), lo: base + rlo, hi: base + rhi, member: member.clone() }
-            if !pending.sites.contains(key) { continue }
+            if !query.sites.contains(key) { continue }
             expr_idxs.push(eidx)
             matched.push((expr, move key))
         }
         if matched.len() == 0 { continue }
-        if unchecked_dots {
-            for (_, key) in move matched {
-                merge_site_outcome(mut outcomes, move key, .Unchecked)
-            }
+        if unchecked_dots || bad_ids.contains(id) {
+            for (_, key) in move matched { merge_site_outcome(mut outcomes, move key, .Unchecked) }
             continue
         }
         let qblocked = fd.quote_blocked_exprs(expr_idxs.view_of())
@@ -341,25 +258,8 @@ priv fn collect_site_outcomes(
         for ne in extra_names {
             by_handle.insert(blood.slot_lineage_handle(ne.id.hi, ne.id.lo), (ne.id, ne.display.clone()))
         }
-        let dot_sites = std.mem.take(mut fd.dot_sites)
-        let site_by_expr = Map.with_capacity<u32, u64>(dot_sites.len())
-        for di in 0..dot_sites.len() {
-            site_by_expr.insert(dot_sites[di].expr, di)
-        }
-        let miss_want = Map.new<u32, str>()
-        for k in 0..matched.len() {
-            if k < qblocked.len() && qblocked[k] { continue }
-            let (expr, key) = matched[k]
-            if !site_by_expr.contains(expr) { miss_want.insert(expr, key.member.clone()) }
-        }
-        if miss_want.len() > 0 && fill_missing_op_sites(
-            mut read, entry_at, id, fd.stem, miss_want, mut probed, mut owner_ops,
-            mut names, mut by_handle, mut dot_sites, mut site_by_expr,
-        )? {
-            dot_mode = FindDotMode.CheckedMembers {
-                members: pending.members.clone(), owner_ops: owner_ops.clone(), scan_all: false,
-            }
-        }
+        let site_by_expr = Map.with_capacity<u32, u64>(fd.dot_sites.len())
+        for di in 0..fd.dot_sites.len() { site_by_expr.insert(fd.dot_sites[di].expr, di) }
         for k in 0..matched.len() {
             let (expr, key) = matched[k].clone()
             let outcome: SiteOutcome = if k < qblocked.len() && qblocked[k] {
@@ -368,18 +268,16 @@ priv fn collect_site_outcomes(
                 match site_by_expr.get_cloned(expr) {
                     .None => .Unresolved
                     .Some(di) => {
-                        let ed = dot_sites[di]
-                        if ed.builtin_intercepted || ed.dots.len() == 0 {
-                            .Unresolved
-                        } else if ed.dots.len() > 1 {
-                            .Ambiguous
-                        } else {
+                        let ed = fd.dot_sites[di]
+                        if ed.builtin_intercepted || ed.dots.len() == 0 { .Unresolved }
+                        else if ed.dots.len() > 1 { .Ambiguous }
+                        else {
                             let cand = ed.dots[0]
                             match by_handle.get_cloned(cand.target) {
                                 .Some((tid, cname)) if cname != "" => {
                                     let is_trait_op = blood.resolve.dot_is_trait_fallback(cand)
                                     let sym = if is_trait_op { "${cname}.${key.member}" } else { cname }
-                                    .Resolved { symbol: canon_symbol_key(sym), is_trait_op, target_id: tid }
+                                    .Resolved { symbol: canon_symbol_key(sym), is_trait_op, target_id: tid, owner_def: id }
                                 }
                                 _ => .Unresolved
                             }
@@ -393,83 +291,21 @@ priv fn collect_site_outcomes(
     outcomes
 }
 
-priv fn has_live_or_planned_symbol(index: MemberIndex, leaf: str, want_key: str) -> bool {
-    if !index.local_move_from.contains(want_key) {
-        if index.leaf_entries.get_view(leaf) is .Some(rows) {
-            for k in rows.view_of() { if k == want_key { return true } }
-        }
-    }
-    if index.rule_dest_by_leaf.get_view(leaf) is .Some(dests) {
-        for d in dests.view_of() { if d == want_key { return true } }
-    }
-    false
-}
-
-priv fn check_dest_shadow(index: MemberIndex, target_symbol: str, to: str, mode: DestMode) -> Option<str> {
-    let (from_owner, _) = split_symbol(target_symbol)
-    let (to_owner, raw_leaf) = split_symbol(to)
-    let to_key = canon_symbol_key(to)
-    let to_spell = blood.print.escape_path(to)
-    if blood.builtin_self_member(raw_leaf) {
-        return .Some("`.$raw_leaf` is a reserved built-in receiver member and would shadow `$to_spell`")
-    }
-    let rows: Vec<DestRow> = index.dest_rows.get_cloned(to_key) ?? []
-    if mode is .Move {
-        for r in rows {
-            if !(r.is_pub && index.local_move_from.contains(to_key)) {
-                return .Some("destination `$to_spell` is shadowed by an existing declaration")
-            }
-        }
-    } else if !(rows.len() == 1 && rows[0].is_pub && rows[0].is_fn) {
-        return .Some("destination `$to_spell` is shadowed or is not a single public function")
-    }
-    match blood.resolve.dot_builtin_owner(to_owner) {
-        .Some(.Slice) => {
-            if has_live_or_planned_symbol(index, raw_leaf, "std.bytes.$raw_leaf") {
-                return .Some("`std.bytes.$raw_leaf` may shadow `$to_spell` on byte slices")
-            }
-        }
-        .Some(.Bytes) => {
-            if has_live_or_planned_symbol(index, raw_leaf, "std.slice.$raw_leaf") {
-                return .Some("`std.slice.$raw_leaf` may compete with `$to_spell` on byte slices")
-            }
-        }
-        _ => ()
-    }
-    if blood.resolve.dot_builtin_owner(from_owner) is .Some { return .None }
-    match index.owner_kinds.get_cloned(canon_symbol_key(from_owner)) {
-        .Some(.Nominal) => .None
-        .Some(.Trait) => {
-            let conflict = index.trait_op_leaves.contains(raw_leaf)
-                || (match index.leaf_entries.get_view(raw_leaf) {
-                    .Some(list) => for k in list.view_of() {
-                        if k != to_key && !index.local_move_from.contains(k) { break true }
-                    } else { false }
-                    .None => false
-                })
-                || (match index.rule_dest_by_leaf.get_view(raw_leaf) {
-                    .Some(dests) => for d in dests.view_of() {
-                        if d != to_key { break true }
-                    } else { false }
-                    .None => false
-                })
-            if conflict {
-                .Some("trait helper rename to `$to_spell` may be shadowed by or conflict with another `.$raw_leaf` member")
-            } else {
-                .None
-            }
-        }
-        .Some(.Other) | .None => .Some("owner of `${blood.print.escape_path(target_symbol)}` is not a struct, enum, trait, or built-in companion owner")
+priv fn matches_unique_pub(index: TargetIndex, key: str, target_id: blood_core.DefId) -> bool {
+    match index.pub_targets.get_view(key) {
+        .Some(ids) => ids.len() == 1 && ids[0] == target_id
+        .None => false
     }
 }
 
 priv fn classify_call(
-    index: MemberIndex, outcomes: std.BTreeMap<CallSiteKey, SiteOutcome>,
-    path: str, dc: blood.rewrite.Migration.DotCall,
+    index: TargetIndex, outcomes: std.BTreeMap<CallSiteKey, SiteOutcome>,
+    local_move_from: Set<str>, path: str, dc: blood.rewrite.Migration.DotCall,
 ) -> blood.rewrite.Migration.DotVerdict {
     let target_key = canon_symbol_key(dc.target_symbol)
-    // A symbol absent from the live snapshot (e.g. supplied by the retired-external overlay) could
-    // not be chosen by `CheckCore`, so never treat a fallback resolution as `.OtherTarget`.
+    // An absent target (e.g. already removed from `std`) could not be chosen by `CheckCore`, so a
+    // call may have fallen through to a trait op, trait helper, `std.slice`, or base-scalar
+    // companion; never dismiss it as `.OtherTarget` without the old symbol present.
     let target_live = match dc.role {
         .StrandedOwner => index.any_targets.contains(target_key)
         .Move | .Merge => index.pub_targets.contains(target_key)
@@ -479,26 +315,27 @@ priv fn classify_call(
     let .Some(outcome) = outcomes.get_cloned(key) else { return .Keep { reason: .None } }
     let from_spell = blood.print.escape_path(dc.target_symbol)
     match outcome {
-        .Unchecked => .Keep { reason: .Some("receiver dot call `.${dc.member}(...)` may target `$from_spell` (enclosing definition did not type-check)") }
+        .Unchecked => .Keep { reason: .Some("receiver dot call `.${dc.member}(...)` may target `$from_spell` (enclosing definition did not pass check)") }
         .InQuote => .Keep { reason: .Some("receiver dot call `.${dc.member}(...)` may target `$from_spell` (inside a `quote` expression)") }
         .Ambiguous => .Keep { reason: .Some("receiver dot call `.${dc.member}(...)` may target `$from_spell` (ambiguous checked callee)") }
         .Unresolved => .Keep { reason: .None }
-        .Resolved { symbol, is_trait_op, target_id } => {
+        .Resolved { symbol, is_trait_op, target_id, .. } => {
             if symbol != target_key { return .OtherTarget }
             match dc.role {
                 .StrandedOwner => .Keep { reason: .None }
                 .Move { to, new_member } | .Merge { to, new_member } => {
-                    if is_trait_op {
-                        return .Keep { reason: .Some("receiver dot call `.${dc.member}(...)` targets trait operation `$from_spell` (not a companion function)") }
-                    }
-                    let pub_ids: Vec<blood_core.DefId> = index.pub_targets.get_cloned(target_key) ?? []
-                    if !(pub_ids.len() == 1 && pub_ids[0] == target_id) {
+                    if is_trait_op || !matches_unique_pub(index, target_key, target_id) {
                         return .Keep { reason: .Some("receiver dot call `.${dc.member}(...)` resolves to a non-public or distinct declaration named `$from_spell`") }
                     }
-                    if new_member is .None { return .Rewrite }
-                    let mode: DestMode = if dc.role is .Move { .Move } else { .Merge }
-                    if check_dest_shadow(index, dc.target_symbol, to, mode) is .Some(why) {
-                        return .Keep { reason: .Some("receiver dot call `.${dc.member}(...)` targets `$from_spell`: $why") }
+                    if new_member is .Some && dc.role is .Move && !local_move_from.contains(target_key) {
+                        let leaf = label_leaf(to)
+                        let to_spell = blood.print.escape_path(to)
+                        if blood.builtin_self_member(leaf) {
+                            return .Keep { reason: .Some("receiver dot call `.${dc.member}(...)` targets `$from_spell`: `.$leaf` is a reserved built-in receiver member") }
+                        }
+                        if index.used_absent_leaves.contains(leaf) {
+                            return .Keep { reason: .Some("receiver dot call `.${dc.member}(...)` targets `$from_spell`: external move destination `$to_spell` cannot be verified in this snapshot because `.$leaf` is already used") }
+                        }
                     }
                     .Rewrite
                 }
@@ -507,17 +344,67 @@ priv fn classify_call(
     }
 }
 
+/// Match each newly added member-token edit to its unique innermost enclosing rewritten `DotCall`
+/// in `O(N log N)` (call spans are disjoint or strictly nested; a call's member token sits outside
+/// every child call in its receiver or arguments).
+priv fn assign_planned_edits(
+    mut calls: Vec<PlannedDotEdit>, mut new_edits: Vec<(u64, u64)>, mut out: Vec<PlannedDotEdit>,
+) {
+    if calls.len() == 0 || new_edits.len() == 0 { return }
+    calls.sort_by { a, b => a.call_lo.cmp(b.call_lo).then(b.call_hi.cmp(a.call_hi)) }
+    new_edits.sort_by { a, b => a.0.cmp(b.0).then(a.1.cmp(b.1)) }
+    let stack: Vec<u64> = []
+    let ci: u64 = 0
+    for (elo, ehi) in new_edits {
+        while stack.len() > 0 && calls[stack[stack.len() - 1]].call_hi < ehi { let _ = stack.pop() ?? 0u64 }
+        while ci < calls.len() && calls[ci].call_lo <= elo {
+            if calls[ci].call_hi >= ehi { stack.push(ci) }
+            ci += 1
+        }
+        if stack.len() == 0 { continue }
+        let pe = calls[stack[stack.len() - 1]].clone()
+        pe.edit_lo = elo
+        pe.edit_hi = ehi
+        out.push(move pe)
+    }
+}
+
 priv fn apply_file_verdicts(
     plan: blood.rewrite.Migration.Plan, oi: u64, path: str, filters: [(str, str)],
-    verdicts: [blood.rewrite.Migration.DotVerdict], fmt: blood.diag.RenderFormat,
-    mut drafts: Map<u64, blood.rewrite.Migration.FilePlan>, mut added_spans: Vec<(u64, u64, u64)>,
+    verdicts: [blood.rewrite.Migration.DotVerdict],
+    outcomes: std.BTreeMap<CallSiteKey, SiteOutcome>, local_move_from: Set<str>,
+    fmt: blood.diag.RenderFormat, mut drafts: Map<u64, blood.rewrite.Migration.FilePlan>,
+    mut planned: Vec<PlannedDotEdit>,
 ) -> Result<u64, blood.diag.Rendered> {
     let .Some(fp) = drafts.remove(oi) else { return .Ok(0u64) }
     let selected = matches_any_filter(path, filters)
     let scope: blood.rewrite.Migration.FileScope = if selected { .Selected } else { .ObserveOnly }
     let before: Set<(u64, u64)> = Set.new()
+    let rewritten: Vec<PlannedDotEdit> = []
     if selected {
         for e in fp.edits { let _ = before.insert((e.lo, e.hi)) }
+        for i in 0..fp.dot_calls.len() {
+            if i >= verdicts.len() || !(verdicts[i] is .Rewrite) { continue }
+            let dc = fp.dot_calls[i]
+            let to_opt: Option<(str, bool)> = match dc.role {
+                .Move { to, new_member: .Some(_) } => .Some((to.clone(), true))
+                .Merge { to, new_member: .Some(_) } => .Some((to.clone(), false))
+                _ => .None
+            }
+            let .Some((to, is_move)) = to_opt else { continue }
+            let key = CallSiteKey { path: path.clone(), lo: dc.call_lo, hi: dc.call_hi, member: dc.member.clone() }
+            let owner_def = match outcomes.get_cloned(key) {
+                .Some(.Resolved { owner_def, .. }) => owner_def
+                _ => blood_core.DefId { hi: 0u64, lo: 0u64 }
+            }
+            let is_local_move = is_move && local_move_from.contains(canon_symbol_key(dc.target_symbol))
+            let new_leaf = label_leaf(to)
+            rewritten.push(PlannedDotEdit {
+                oi, owner_def, call_lo: dc.call_lo, call_hi: dc.call_hi,
+                old_member: dc.member.clone(), from: dc.target_symbol.clone(), to, new_leaf,
+                is_local_move, checkable: !is_move || is_local_move,
+            })
+        }
     }
     let retained = match (try plan.settle_dot_calls(mut fp, scope, verdicts)) {
         .Ok(n) => n
@@ -525,10 +412,12 @@ priv fn apply_file_verdicts(
             return .Err(rewrite_error("resolve_failed", "`$path`: $message", fmt, 1))
         }
     }
-    if selected {
+    if selected && rewritten.len() > 0 {
+        let new_edits: Vec<(u64, u64)> = []
         for e in fp.edits {
-            if !before.contains((e.lo, e.hi)) { added_spans.push((oi, e.lo, e.hi)) }
+            if !before.contains((e.lo, e.hi)) { new_edits.push((e.lo, e.hi)) }
         }
+        assign_planned_edits(mut rewritten, mut new_edits, mut planned)
     }
     drafts.insert(oi, move fp)
     .Ok(retained)
@@ -538,21 +427,22 @@ priv fn keep_all_pending(
     plan: blood.rewrite.Migration.Plan, ops: [blood.ingest.DeltaOp], ois: [u64],
     filters: [(str, str)], fmt: blood.diag.RenderFormat,
     mut drafts: Map<u64, blood.rewrite.Migration.FilePlan>,
-) -> Result<(u64, Vec<(u64, u64, u64)>), blood.diag.Rendered> {
+) -> Result<(DotSettleResult, Option<DotCheckSession>), blood.diag.Rendered> {
     let retained: u64 = 0
-    let unused: Vec<(u64, u64, u64)> = []
+    let empty_moves = Set.new<str>()
+    let empty_outcomes: std.BTreeMap<CallSiteKey, SiteOutcome> = std.BTreeMap.new()
+    let unused: Vec<PlannedDotEdit> = []
     for oi in ois {
         let .Upsert { unit } = ops[oi] else { continue }
         let count = match drafts.get_view(oi) { .Some(fp) => fp.dot_calls.len(), .None => 0u64 }
         if count == 0 { continue }
-        let verdicts: Vec<blood.rewrite.Migration.DotVerdict> = Vec.with_capacity(count)
-        for _ in 0..count { verdicts.push(.Keep { reason: .None }) }
-        match apply_file_verdicts(plan, oi, unit.path, filters, verdicts.view_of(), fmt, mut drafts, mut unused) {
+        let verdicts: Vec<blood.rewrite.Migration.DotVerdict> = Vec.filled(count, .Keep { reason: .None })
+        match apply_file_verdicts(plan, oi, unit.path, filters, verdicts.view_of(), empty_outcomes, empty_moves, fmt, mut drafts, mut unused) {
             .Ok(n) => { retained += n }
             .Err(err) => return .Err(err)
         }
     }
-    .Ok((retained, []))
+    .Ok((DotSettleResult { retained }, .None))
 }
 
 priv fn check_call_digests(
@@ -567,95 +457,366 @@ priv fn check_call_digests(
 }
 
 priv fn resolve_with_read(
-    mut read: Qv2Read, digests: std.BTreeMap<str, blood_core.ContentDigest>, pending: PendingCalls,
-    migration: blood.rewrite.Migration, plan: blood.rewrite.Migration.Plan,
+    mut read: Qv2Read, digests: std.BTreeMap<str, blood_core.ContentDigest>,
+    ois: [u64], query: SiteQuery, migration: blood.rewrite.Migration,
+    plan: blood.rewrite.Migration.Plan, local_move_from: Set<str>,
     ops: [blood.ingest.DeltaOp], filters: [(str, str)], fmt: blood.diag.RenderFormat,
     mut drafts: Map<u64, blood.rewrite.Migration.FilePlan>,
-) -> Result<(u64, Vec<(u64, u64, u64)>), blood.diag.Rendered> needs { std.sys.Fs } {
-    if check_call_digests(read.program, read.observed, digests, fmt) is .Err(err) {
-        return .Err(err)
-    }
-    let index = match (try build_member_index(mut read.cs, read.entries.view_of(), pending, migration, plan)) {
+) -> Result<DotSettleResult, blood.diag.Rendered> needs { std.sys.Fs } {
+    if check_call_digests(read.program, read.observed, digests, fmt) is .Err(err) { return .Err(err) }
+    let (bad_ids, pre_unattributed) = collect_issue_ids(read.cs)
+    let mig_opt: Option<blood.rewrite.Migration> =
+        if query.absent_leaves.len() > 0 { .Some(migration.clone()) } else { .None }
+    let index = match (try build_target_index(mut read.cs, read.entries.view_of(), query, mig_opt)) {
         .Ok(v) => v
-        .Err(fault) => return .Err(rewrite_error("resolve_failed", qv2_b2b_qfault(fault, .Compact).text.trim(), fmt, 1, [], .Multi))
+        .Err(fault) => return .Err(query_fault_error(fault, fmt))
     }
-    let outcomes = match (try collect_site_outcomes(mut read, pending, index.entry_at)) {
+    let outcomes = match (try collect_site_outcomes(mut read, query, index.entry_at, bad_ids)) {
         .Ok(v) => v
-        .Err(fault) => return .Err(rewrite_error("resolve_failed", qv2_b2b_qfault(fault, .Compact).text.trim(), fmt, 1, [], .Multi))
+        .Err(fault) => return .Err(query_fault_error(fault, fmt))
     }
     let retained: u64 = 0
-    let added_spans: Vec<(u64, u64, u64)> = []
-    for oi in pending.ois {
+    let planned: Vec<PlannedDotEdit> = []
+    for oi in ois {
         let .Upsert { unit } = ops[oi] else { continue }
         let verdicts: Vec<blood.rewrite.Migration.DotVerdict> = match drafts.get_view(oi) {
-            .Some(fp) => [classify_call(index, outcomes, unit.path, dc) for dc in fp.dot_calls]
+            .Some(fp) => [classify_call(index, outcomes, local_move_from, unit.path, dc) for dc in fp.dot_calls]
             .None => continue
         }
-        match apply_file_verdicts(plan, oi, unit.path, filters, verdicts.view_of(), fmt, mut drafts, mut added_spans) {
+        match apply_file_verdicts(
+            plan, oi, unit.path, filters, verdicts.view_of(), outcomes, local_move_from,
+            fmt, mut drafts, mut planned,
+        ) {
             .Ok(n) => { retained += n }
             .Err(err) => return .Err(err)
         }
     }
-    .Ok((retained, added_spans))
+    .Ok(DotSettleResult { retained, planned, pre_unattributed })
 }
 
 /// Settle all `Migration.DotCall`s collected across `drafts` against one lazy `CheckCore` snapshot.
-/// Returns `(retained_notes, added_selected_spans)` so `build_rewrite_plan_with_std` can hold
-/// `--to` pins on both unsettled notes and any dot-member edit later dropped by `verify_file`.
+/// Keeps the opened `DotCheckSession` alive only when at least one planned edit needs post-edit
+/// overlay verification; callers must always pass it to `close_check_session`.
 priv fn settle_plan_dot_calls(
-    mut disk: blood.drive_core.Disk, root: str, move raw_program: Option<blood.drive_core.PkgProgram>,
+    mut disk: blood.drive_core.Disk, root: str, raw_program: Option<blood.drive_core.PkgProgram>,
     check_opts: Option<RewriteOptions>, used_retired_overlay: bool,
     digests: std.BTreeMap<str, blood_core.ContentDigest>, migration: blood.rewrite.Migration,
     plan: blood.rewrite.Migration.Plan, ops: [blood.ingest.DeltaOp], scan_order: [u64],
     filters: [(str, str)], fmt: blood.diag.RenderFormat,
     mut drafts: Map<u64, blood.rewrite.Migration.FilePlan>,
-) -> Result<(u64, Vec<(u64, u64, u64)>), blood.diag.Rendered> needs { std.os.Libc } {
-    let pending = collect_pending_calls(ops, scan_order, drafts)
-    if pending.ois.len() == 0 { return .Ok((0u64, [])) }
+) -> Result<(DotSettleResult, Option<DotCheckSession>), blood.diag.Rendered> needs { std.os.Libc } {
+    let local_move_from = Set.new<str>()
+    for mv in plan.local_moves { let _ = local_move_from.insert(canon_symbol_key(mv.from)) }
+    let (ois, query) = collect_pending_query(ops, scan_order, drafts, local_move_from)
+    if ois.len() == 0 { return .Ok((DotSettleResult {}, .None)) }
     if used_retired_overlay {
-        return keep_all_pending(plan, ops, pending.ois.view_of(), filters, fmt, mut drafts)
+        return keep_all_pending(plan, ops, ois.view_of(), filters, fmt, mut drafts)
     }
-    let .Some(program) = move raw_program else {
-        return keep_all_pending(plan, ops, pending.ois.view_of(), filters, fmt, mut drafts)
+    let .Some(program) = raw_program else {
+        return keep_all_pending(plan, ops, ois.view_of(), filters, fmt, mut drafts)
     }
     let .Some(opts) = check_opts else {
-        return keep_all_pending(plan, ops, pending.ois.view_of(), filters, fmt, mut drafts)
+        return keep_all_pending(plan, ops, ois.view_of(), filters, fmt, mut drafts)
     }
-    provide { std.sys.SystemFs, std.sys.SystemProcess } {
-        let (env, store_lease, scratch_db) = match move open_rewrite_check_env(mut disk, root, opts, fmt) {
+    let (env, lease, scratch_db) = provide { std.sys.SystemFs } {
+        match move open_rewrite_check_env(mut disk, root, opts, fmt) {
             .Ok(triple) => move triple
             .Err(err) => return .Err(err)
         }
-        defer release_cli_store_lease(move store_lease)
-        defer { if scratch_db is .Some(dir) { std.os.remove_all(dir) ?? () } }
-        let read = match prepare_rewrite_read(mut env, root, program.clone(), [], fmt) {
-            .Ok(r) => r
-            .Err(.StageRejected { rendered, observed }) => {
-                if check_call_digests(program, observed, digests, fmt) is .Err(err) {
-                    return .Err(err)
-                }
-                return .Err(rendered)
+    }
+    let res: Result<DotSettleResult, blood.diag.Rendered> = provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        match prepare_rewrite_read(mut env, root, program.clone(), [], fmt) {
+            .Ok(read) => {
+                let out = resolve_with_read(
+                    mut read, digests, ois.view_of(), query, migration, plan, local_move_from,
+                    ops, filters, fmt, mut drafts,
+                )
+                read.cs.close()
+                out
             }
-            .Err(.Fatal(rendered)) => return .Err(rendered)
+            .Err(.StageRejected { rendered, observed }) => {
+                match check_call_digests(program, observed, digests, fmt) {
+                    .Err(err) => Result.Err(err)
+                    .Ok(_) => Result.Err(rendered)
+                }
+            }
+            .Err(.Fatal(rendered)) => .Err(rendered)
         }
-        let res = resolve_with_read(mut read, digests, pending, migration, plan, ops, filters, fmt, mut drafts)
-        read.cs.close()
-        res
+    }
+    let session: Option<DotCheckSession> = .Some(DotCheckSession { env, lease, scratch_db })
+    match move res {
+        .Ok(settled) => {
+            let need_verify = for pe in settled.planned { if pe.checkable { break true } } else { false }
+            if !need_verify { close_check_session(mut session) }
+            .Ok((settled, move session))
+        }
+        .Err(err) => {
+            close_check_session(mut session)
+            .Err(err)
+        }
     }
 }
 
-/// Count `(oi, lo, hi)` dot-member edits that disappeared during `verify_staged_plan`.
-priv fn count_dropped_edits(
-    spans: [(u64, u64, u64)],
-    drafts: Map<u64, blood.rewrite.Migration.FilePlan>,
-) -> u64 {
+/// Partition `planned` against each file's surviving `fp.edits`, indexing each file once in
+/// `O(E + S)`. Returns `(surviving_checkable, dropped_count)`.
+priv fn partition_surviving_edits(
+    move planned: Vec<PlannedDotEdit>, drafts: Map<u64, blood.rewrite.Migration.FilePlan>,
+) -> (Vec<PlannedDotEdit>, u64) {
+    let by_oi = Map.new<u64, Set<(u64, u64)>>()
+    let checkable: Vec<PlannedDotEdit> = []
     let dropped: u64 = 0
-    for (oi, lo, hi) in spans {
-        let kept = match drafts.get_view(oi) {
-            .Some(fp) => for e in fp.edits { if e.lo == lo && e.hi == hi { break true } } else { false }
+    for pe in move planned {
+        if !by_oi.contains(pe.oi) {
+            let spans = Set.new<(u64, u64)>()
+            if drafts.get_view(pe.oi) is .Some(fp) {
+                for e in fp.edits { let _ = spans.insert((e.lo, e.hi)) }
+            }
+            by_oi.insert(pe.oi, move spans)
+        }
+        let kept = match by_oi.get_view(pe.oi) {
+            .Some(spans) => spans.contains((pe.edit_lo, pe.edit_hi))
             .None => false
         }
         if !kept { dropped += 1 }
+        else if pe.checkable { checkable.push(move pe) }
     }
-    dropped
+    (checkable, dropped)
+}
+
+priv fn post_edit_failure(
+    pe: PlannedDotEdit, index: TargetIndex, outcome: Option<SiteOutcome>,
+) -> Option<str> {
+    let want = canon_symbol_key(pe.to)
+    let to_spell = blood.print.escape_path(pe.to)
+    match outcome {
+        .Some(.Resolved { symbol, is_trait_op, target_id, .. }) => {
+            if symbol != want {
+                .Some("post-rename call `.${pe.new_leaf}(...)` would resolve to `${blood.print.escape_path(symbol)}` instead of `$to_spell`")
+            } else if is_trait_op || !matches_unique_pub(index, want, target_id) {
+                .Some("post-rename call `.${pe.new_leaf}(...)` resolves to a non-public or distinct declaration instead of `$to_spell`")
+            } else {
+                .None
+            }
+        }
+        .Some(.Unchecked) => .Some("enclosing definition failed to check after renaming `.${pe.old_member}(...)` to `$to_spell`")
+        .Some(.Ambiguous) => .Some("post-rename call `.${pe.new_leaf}(...)` is ambiguous (expected `$to_spell`)")
+        .Some(.InQuote) => .Some("post-rename call `.${pe.new_leaf}(...)` is inside a `quote` expression")
+        .Some(.Unresolved) | .None => .Some("post-rename call `.${pe.new_leaf}(...)` did not resolve to `$to_spell`")
+    }
+}
+
+priv fn drop_failed_edits(
+    ops: [blood.ingest.DeltaOp], drops: [(PlannedDotEdit, str)],
+    mut drafts: Map<u64, blood.rewrite.Migration.FilePlan>,
+) {
+    if drops.len() == 0 { return }
+    let by_oi = Map.new<u64, Vec<u64>>()
+    for i in 0..drops.len() { by_oi.push_entry(drops[i].0.oi, i) }
+    for (oi, idxs) in (move by_oi).into_entries() {
+        let .Upsert { .. } = ops[oi] else { continue }
+        let .Some(fp) = drafts.remove(oi) else { continue }
+        let kill = Set.new<(u64, u64)>()
+        for i in idxs {
+            let (pe, msg) = drops[i]
+            let _ = kill.insert((pe.edit_lo, pe.edit_hi))
+            fp.notes.push(blood.rewrite.Migration.Note {
+                at: .Some(pe.call_lo), symbol: pe.from.clone(), message: msg.clone(),
+            })
+        }
+        let old_edits = std.mem.take(mut fp.edits)
+        let kept: Vec<blood.rewrite.SpanEdit> = Vec.with_capacity(old_edits.len())
+        for e in move old_edits {
+            if !kill.contains((e.lo, e.hi)) { kept.push(move e) }
+        }
+        fp.edits = move kept
+        fp.notes.sort(); fp.notes.dedup()
+        drafts.insert(oi, move fp)
+    }
+}
+
+priv fn fail_remaining_edits(
+    ops: [blood.ingest.DeltaOp], move active: Vec<PlannedDotEdit>, reason: str,
+    mut drafts: Map<u64, blood.rewrite.Migration.FilePlan>,
+) -> (Vec<RewriteBlockedJson>, u64) {
+    let blocked: Vec<RewriteBlockedJson> = []
+    let drops: Vec<(PlannedDotEdit, str)> = []
+    for pe in move active {
+        let .Upsert { unit } = ops[pe.oi] else { continue }
+        if pe.is_local_move {
+            blocked.push(to_blocked_json(unit.path, unit.text, .Some(pe.call_lo), pe.from, reason))
+        } else {
+            drops.push((move pe, reason.clone()))
+        }
+    }
+    let count = drops.len()
+    drop_failed_edits(ops, drops.view_of(), mut drafts)
+    (blocked, count)
+}
+
+/// Build the spliced overlay and shifted `SiteQuery` for one post-edit verification round.
+priv fn build_verify_round(
+    ops: [blood.ingest.DeltaOp], scan_order: [u64], filters: [(str, str)],
+    drafts: Map<u64, blood.rewrite.Migration.FilePlan>, active: [PlannedDotEdit],
+    fmt: blood.diag.RenderFormat,
+) -> Result<(Vec<Qv2Override>, SiteQuery, Vec<Option<CallSiteKey>>), blood.diag.Rendered> {
+    let overrides: Vec<Qv2Override> = []
+    let edit_idx = Map.new<u64, FileEditIndex>()
+    for oi in scan_order {
+        let .Upsert { unit } = ops[oi] else { continue }
+        if !matches_any_filter(unit.path, filters) { continue }
+        let .Some(fp) = drafts.get_view(oi) else { continue }
+        if fp.edits.len() == 0 { continue }
+        let next = match (try blood.rewrite.apply_span_edits(unit.text, fp.edits.clone())) {
+            .Ok(s) => s
+            .Err(blood.rewrite.Error { message, .. }) => {
+                return .Err(rewrite_error("invalid_edit", "`${unit.path}`: $message", fmt, 1))
+            }
+        }
+        overrides.push(Qv2Override { path: unit.path.clone(), text: next })
+        edit_idx.insert(oi, build_file_edit_index(fp.edits.view_of()))
+    }
+    let q = SiteQuery {}
+    let keys: Vec<Option<CallSiteKey>> = Vec.with_capacity(active.len())
+    for pe in active {
+        let .Upsert { unit } = ops[pe.oi] else { keys.push(.None); continue }
+        let shifted: Option<(u64, u64)> = match edit_idx.get_view(pe.oi) {
+            .Some(idx) => shift_deferred_span(idx, pe.call_lo, pe.call_hi)
+            .None => .None
+        }
+        let .Some((nlo, nhi)) = shifted else { keys.push(.None); continue }
+        let key = CallSiteKey { path: unit.path.clone(), lo: nlo, hi: nhi, member: pe.new_leaf.clone() }
+        let _ = q.paths.insert(unit.path.clone())
+        let _ = q.members.insert(pe.new_leaf.clone())
+        let _ = q.targets.insert(canon_symbol_key(pe.to))
+        let _ = q.sites.insert(key.clone())
+        keys.push(.Some(key))
+    }
+    .Ok((overrides, q, keys))
+}
+
+/// Re-check every surviving checkable dot-member edit in a spliced `CheckCore` overlay after
+/// `verify_staged_plan`, requiring each rewritten site to resolve to its intended unique public
+/// destination with no check issue on the enclosing definition. Drops failing `.Merge` edits (along
+/// with sibling `.Merge` edits in the same definition so a reverted outer call cannot silently
+/// rebind through a still-rewritten inner call) and re-checks survivors; blocks failing `.Local`
+/// `.Move` edits. Returns `(blocked, extra_retained_notes)`.
+priv fn verify_plan_dot_calls(
+    root: str, move raw_program: Option<blood.drive_core.PkgProgram>,
+    digests: std.BTreeMap<str, blood_core.ContentDigest>, ops: [blood.ingest.DeltaOp],
+    scan_order: [u64], filters: [(str, str)], move planned: Vec<PlannedDotEdit>,
+    pre_unattributed: bool, fmt: blood.diag.RenderFormat,
+    mut session: Option<DotCheckSession>,
+    mut drafts: Map<u64, blood.rewrite.Migration.FilePlan>,
+) -> Result<(Vec<RewriteBlockedJson>, u64), blood.diag.Rendered> needs { std.os.Libc } {
+    if planned.len() == 0 { return .Ok(([], 0u64)) }
+    let (active, dropped) = partition_surviving_edits(move planned, drafts)
+    if active.len() == 0 { return .Ok(([], dropped)) }
+    let .Some(program) = move raw_program else {
+        let (blk, n) = fail_remaining_edits(ops, move active, "could not verify post-rename dot call", mut drafts)
+        return .Ok((blk, dropped + n))
+    }
+    let .Some(ds) = std.mem.take(mut session) else {
+        let (blk, n) = fail_remaining_edits(ops, move active, "could not verify post-rename dot call", mut drafts)
+        return .Ok((blk, dropped + n))
+    }
+    let DotCheckSession { env, lease, scratch_db } = move ds
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        defer release_cli_store_lease(move lease)
+        defer { if scratch_db is .Some(dir) { std.os.remove_all(dir) ?? () } }
+        for round in 0..MAX_DOT_VERIFY_ROUNDS {
+            if active.len() == 0 { break }
+            let last_round = round + 1 == MAX_DOT_VERIFY_ROUNDS
+            let (overrides, query, keys) = match build_verify_round(
+                ops, scan_order, filters, drafts, active.view_of(), fmt,
+            ) {
+                .Ok(v) => v
+                .Err(err) => return .Err(err)
+            }
+            let cand = match prepare_rewrite_read(mut env, root, program.clone(), overrides, fmt) {
+                .Ok(r) => r
+                .Err(.StageRejected { observed, .. }) => {
+                    if check_call_digests(program, observed, digests, fmt) is .Err(err) { return .Err(err) }
+                    let (blk, n) = fail_remaining_edits(
+                        ops, move active, "candidate overlay failed to stage for post-rename dot-call check", mut drafts,
+                    )
+                    return .Ok((blk, dropped + n))
+                }
+                .Err(.Fatal(err)) => return .Err(err)
+            }
+            if check_call_digests(cand.program, cand.observed, digests, fmt) is .Err(err) {
+                cand.cs.close()
+                return .Err(err)
+            }
+            let (bad_ids, post_unattributed) = collect_issue_ids(cand.cs)
+            if post_unattributed && !pre_unattributed {
+                cand.cs.close()
+                let (blk, n) = fail_remaining_edits(
+                    ops, move active, "candidate overlay reported an unattributed check error after rename", mut drafts,
+                )
+                return .Ok((blk, dropped + n))
+            }
+            let index = match (try build_target_index(mut cand.cs, cand.entries.view_of(), query, .None)) {
+                .Ok(v) => v
+                .Err(fault) => { cand.cs.close(); return .Err(query_fault_error(fault, fmt)) }
+            }
+            let out_res = try collect_site_outcomes(mut cand, query, index.entry_at, bad_ids)
+            cand.cs.close()
+            let outcomes = match out_res {
+                .Ok(v) => v
+                .Err(fault) => return .Err(query_fault_error(fault, fmt))
+            }
+
+            let kept: Vec<PlannedDotEdit> = []
+            let round_drops: Vec<(PlannedDotEdit, str)> = []
+            let round_blocked: Vec<RewriteBlockedJson> = []
+            let dropped_defs = Set.new<blood_core.DefId>()
+            let cur = std.mem.take(mut active)
+            let i: u64 = 0
+            for pe in move cur {
+                let outcome: Option<SiteOutcome> = match keys[i] {
+                    .Some(k) => outcomes.get_cloned(k)
+                    .None => .None
+                }
+                i += 1
+                match post_edit_failure(pe, index, outcome) {
+                    .None => kept.push(move pe)
+                    .Some(msg) => if pe.is_local_move {
+                        if ops[pe.oi] is .Upsert { unit } {
+                            round_blocked.push(to_blocked_json(unit.path, unit.text, .Some(pe.call_lo), pe.from, msg))
+                        }
+                        if !last_round { kept.push(move pe) }
+                    } else {
+                        let _ = dropped_defs.insert(pe.owner_def)
+                        round_drops.push((move pe, msg))
+                    }
+                }
+            }
+            if round_drops.len() > 0 {
+                let next_active: Vec<PlannedDotEdit> = []
+                for pe in move kept {
+                    if !pe.is_local_move && dropped_defs.contains(pe.owner_def) {
+                        round_drops.push((move pe, "skipped alongside another failed post-rename dot call in the same definition"))
+                    } else {
+                        next_active.push(move pe)
+                    }
+                }
+                dropped += round_drops.len()
+                drop_failed_edits(ops, round_drops.view_of(), mut drafts)
+                if !last_round {
+                    active = move next_active
+                    continue
+                }
+                let (blk, n) = fail_remaining_edits(
+                    ops, move next_active,
+                    "post-rename dot-call verification did not settle within $MAX_DOT_VERIFY_ROUNDS rounds",
+                    mut drafts,
+                )
+                round_blocked.append_move(move blk)
+                return .Ok((round_blocked, dropped + n))
+            }
+            if round_blocked.len() > 0 { return .Ok((round_blocked, dropped)) }
+            break
+        }
+        .Ok(([], dropped))
+    }
 }

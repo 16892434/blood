@@ -972,13 +972,14 @@ priv fn build_rewrite_plan_with_std(
         for th in fp.moved_decls { let _ = moved_decls.insert(th) }
         drafts.insert(oi, move fp)
     }
-    let (retained_dot_notes, dot_edit_spans) = match settle_plan_dot_calls(
-        mut disk, root, move raw_program, check_opts, used_retired_overlay, digests,
+    let (dot_settled, dot_session) = match settle_plan_dot_calls(
+        mut disk, root, raw_program, check_opts, used_retired_overlay, digests,
         active_migration, plan, ops, scan_order.view_of(), filters, fmt, mut drafts,
     ) {
         .Ok(pair) => pair
         .Err(err) => return .Err(err)
     }
+    defer close_check_session(mut dot_session)
     for oi in scan_order {
         let .Upsert { unit } = ops[oi] else { continue }
         let .Some(fp) = drafts.get_view(oi) else { continue }
@@ -1025,6 +1026,16 @@ priv fn build_rewrite_plan_with_std(
     }
     if post_blocked.len() > 0 { return .Ok(finish_blocked_plan(move digests, ops, drafts, filters, move post_blocked)) }
 
+    let (dot_blocked, extra_dot_notes) = match verify_plan_dot_calls(
+        root, move raw_program, digests, ops, scan_order.view_of(), filters,
+        move dot_settled.planned, dot_settled.pre_unattributed, fmt, mut dot_session, mut drafts,
+    ) {
+        .Ok(pair) => pair
+        .Err(err) => return .Err(err)
+    }
+    if dot_blocked.len() > 0 { return .Ok(finish_blocked_plan(move digests, ops, drafts, filters, move dot_blocked)) }
+    let retained_dot_notes = dot_settled.retained + extra_dot_notes
+
     let retired_remaining = false
     if retired_policy is .OverlayExternal { probe: .CheckRemaining, .. } {
         let has_absent_dest = for dest in plan.external_destinations {
@@ -1045,7 +1056,6 @@ priv fn build_rewrite_plan_with_std(
         }
     }
 
-    retained_dot_notes += count_dropped_edits(dot_edit_spans.view_of(), drafts)
     let files: std.BTreeMap<str, PlannedFile> = std.BTreeMap.new()
     for oi in scan_order {
         let .Upsert { unit } = ops[oi] else { continue }

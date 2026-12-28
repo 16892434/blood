@@ -494,7 +494,8 @@ pub fn Migration.Plan.scan_file(
 /// `verify_file`, draining `file.dot_calls` and replacing each entry's conservative fallback
 /// finding. Returns the number of retained non-blocking `.Rename` dot-call notes in `.Selected`
 /// files (including any newly dropped on span overlap). Fails with `Error` (`.Resolve`) if
-/// `verdicts.len() != file.dot_calls.len()` or an entry does not belong to `plan`/`file`.
+/// `verdicts.len() != file.dot_calls.len()`, or if an entry's rule/item index is out of range, its
+/// rule mode/endpoints mismatch `plan`, or its span falls outside a tracked item of `file`.
 pub fn Migration.Plan.settle_dot_calls(
     plan: Migration.Plan,
     mut file: Migration.FilePlan,
@@ -506,7 +507,20 @@ pub fn Migration.Plan.settle_dot_calls(
     }
     for dc in file.dot_calls {
         if dc.rule_idx >= plan.rename_list.len() || dc.item >= file.orig_items.len() {
-            fail Error { kind: .Resolve, message: "dot-call entry does not belong to this plan or file" }
+            fail Error { kind: .Resolve, message: "dot-call entry index is out of range for this plan or file" }
+        }
+        let entry = plan.rename_list[dc.rule_idx]
+        let orig = file.orig_items[dc.item]
+        let role_ok = match dc.role {
+            .Move { to, .. } => entry.mode is .Move && entry.to == to
+            .Merge { to, .. } => entry.mode is .Merge && entry.to == to
+            .StrandedOwner => !(entry.mode is .Blocked)
+        }
+        if !role_ok || entry.from != dc.fallback_symbol || !orig.tracked
+            || dc.call_lo >= dc.call_hi
+            || dc.call_lo < orig.span.lo.to_u64() || dc.call_hi > orig.span.hi.to_u64()
+        {
+            fail Error { kind: .Resolve, message: "dot-call entry does not match this plan rule or tracked item" }
         }
     }
     if file.dot_calls.len() == 0 { return 0u64 }
@@ -759,7 +773,7 @@ priv fn verify_item(
                 if check_untouched_captures(plan, remap, orig.refs.view_of(), post_refs.view_of(), post_by_lo, active, mut vs) {
                     push_unique_u64(mut vs.extra_items, item)
                 }
-                check_new_dot_candidates(plan, remap, surf, orig.dots.view_of(), active, pres, mut vs)
+                check_new_dot_candidates(plan, remap, surf, orig.dots.view_of(), ais, active, pres, mut vs)
                 // Catch remaining resolve-time shifts with no `RefSite` (e.g. synthetic refs).
                 if ais.len() == 0 && vs.round.notes.len() == before_n && vs.round.blocked.len() == before_b {
                     let same = match (orig.def_bytes, encode_def(pres.draft.def)) {
@@ -1597,45 +1611,26 @@ priv fn verify_dot_members(
     } else { false }
     if !has_dot { return }
     let post_dots = source_dot_calls(surf, vs.cand_expr_count, pres, mut vs.dot_spans)
+    let by_member_hi = Map.with_capacity<u64, Vec<u64>>(post_dots.len())
+    for si in 0..post_dots.len() {
+        if post_dots[si].member_hi is .Some(mhi) { by_member_hi.push_entry(mhi.to_u64(), si) }
+    }
     for ai in ais {
         let sp = active[ai]
         let ci = sp.index
         let c = vs.candidates[ci]
         if c.state is .Dropped || !(c.kind is .DotMember) { continue }
         let (_, want_leaf) = split_qualified(plan.rename_list[c.rule_idx].to)
-        let still_dot = for sd in post_dots {
-            if sd.member == want_leaf && sd.member_hi is .Some(mhi)
-                && mhi.to_u64() == sp.new_hi && sp.new_lo >= sd.lo && sp.new_hi <= sd.hi
-            {
-                break true
-            }
-        } else { false }
+        let still_dot = match by_member_hi.get_view(sp.new_hi) {
+            .Some(rows) => for si in rows.view_of() {
+                let sd = post_dots[si]
+                if sd.member == want_leaf && sp.new_lo >= sd.lo && sp.new_hi <= sd.hi { break true }
+            } else { false }
+            .None => false
+        }
         if !still_dot {
             fail_candidate(plan, ci, vs.mode, "replacement no longer resolves as a receiver dot call here", mut vs)
         }
-    }
-}
-
-priv fn active_dot_member_at(
-    active: [ActiveSpan], candidates: [CandidateEdit], sd: SourceDotCall,
-) -> Option<u64> {
-    let .Some(mhi) = sd.member_hi else { return .None }
-    let end = mhi.to_u64()
-    for sp in active {
-        let c = candidates[sp.index]
-        if c.kind is .DotMember && !(c.state is .Dropped)
-            && sp.new_hi == end && sp.new_lo >= sd.lo && sp.new_hi <= sd.hi
-        {
-            return .Some(sp.index)
-        }
-    }
-    .None
-}
-
-priv fn is_slice_bytes_pair(a: str, b: str) -> bool {
-    match (blood.resolve.dot_builtin_owner(a), blood.resolve.dot_builtin_owner(b)) {
-        (.Some(.Slice), .Some(.Bytes)) | (.Some(.Bytes), .Some(.Slice)) => true
-        _ => false
     }
 }
 
@@ -1652,25 +1647,38 @@ priv fn dot_move_owner(entry: RenameEntry, remap: Map<blood.Hash, blood.Hash>, d
 /// (e.g. moving `app.box_norm -> app.Box.norm` over a trait-dispatched `b.norm()`).
 priv fn check_new_dot_candidates(
     plan: Migration.Plan, remap: Map<blood.Hash, blood.Hash>, surf: blood.Surface,
-    pre_dots: [RecordedDot], active: [ActiveSpan], pres: blood.resolve.Presented, mut vs: VerifyState,
+    pre_dots: [RecordedDot], ais: [u64], active: [ActiveSpan],
+    pres: blood.resolve.Presented, mut vs: VerifyState,
 ) {
     if pres.draft.dots.len() == 0 || pres.draft.open.len() == 0 { return }
-    let added: Vec<u64> = []
+    let added_by_member = Map.new<str, Vec<u64>>()
     for di in 0..pres.draft.dots.len() {
         let dc = pres.draft.dots[di]
         if blood.resolve.dot_is_trait_fallback(dc) { continue }
         let seen = for d in pre_dots {
             if d.member == dc.member && remap_hash(remap, d.target) == dc.target && remap_owner(remap, d.owner) == dc.owner { break true }
         } else { false }
-        if !seen { added.push(di) }
+        if !seen { added_by_member.push_entry(dc.member.clone(), di) }
     }
-    if added.len() == 0 { return }
+    if added_by_member.len() == 0 { return }
+    // Index only this item's active `.DotMember` endpoints so file-wide cost stays linear in edits.
+    let dot_by_new_hi = Map.new<u64, u64>()
+    for ai in ais {
+        let sp = active[ai]
+        let c = vs.candidates[sp.index]
+        if c.kind is .DotMember && !(c.state is .Dropped) { dot_by_new_hi.insert(sp.new_hi, ai) }
+    }
     for sd in source_dot_calls(surf, vs.cand_expr_count, pres, mut vs.dot_spans) {
-        let at = unshift_offset(active, sd.lo)
-        let rewritten_ci = active_dot_member_at(active, vs.candidates.view_of(), sd)
-        for di in added {
+        let .Some(dis) = added_by_member.get_view(sd.member) else { continue }
+        let rewritten_ci: Option<u64> = match sd.member_hi {
+            .Some(mhi) => match dot_by_new_hi.get_cloned(mhi.to_u64()) {
+                .Some(ai) if active[ai].new_lo >= sd.lo && active[ai].new_hi <= sd.hi => .Some(active[ai].index)
+                _ => .None
+            }
+            .None => .None
+        }
+        for di in dis.view_of() {
             let dc = pres.draft.dots[di]
-            if dc.member != sd.member { continue }
             if find_dot_move(plan, remap, dc) is .Some(ri) {
                 let e = plan.rename_list[ri]
                 if rewritten_ci is .Some(ci) {
@@ -1678,11 +1686,9 @@ priv fn check_new_dot_candidates(
                     if c_ri == ri { continue }
                     let (c_owner, _) = split_qualified(plan.rename_list[c_ri].to)
                     let d_owner = dot_move_owner(e, remap, dc)
-                    if canon_dest_key(c_owner) != canon_dest_key(d_owner) && !is_slice_bytes_pair(c_owner, d_owner) {
-                        continue
-                    }
+                    if canon_dest_key(c_owner) != canon_dest_key(d_owner) { continue }
                 }
-                vs.round.skip(e, at, "renaming to `${e.to_spell}` would add a companion candidate for receiver dot call `.${sd.member}(...)`")
+                vs.round.skip(e, unshift_offset(active, sd.lo), "renaming to `${e.to_spell}` would add a companion candidate for receiver dot call `.${sd.member}(...)`")
             }
         }
     }

@@ -19,15 +19,28 @@ test "settle_dot_calls validates verdict length and ownership and preserves unse
     assert bad_len is .Err(Error { kind: .Resolve, .. })
     assert fp.dot_calls.len() == 1
 
-    // Foreign `DotCall` with out-of-range `rule_idx` fails with `.Resolve`.
+    // Out-of-range `item` (empty `FilePlan`) fails with `.Resolve`.
+    let empty_fp = Migration.FilePlan { dot_calls: fp.dot_calls.clone() }
+    let bad_item = try plan.settle_dot_calls(mut empty_fp, .Selected, [.OtherTarget])
+    assert bad_item is .Err(Error { kind: .Resolve, .. })
+
+    // Out-of-range `rule_idx` (valid 1-item `FilePlan`, `rule_idx == 1`) fails with `.Resolve`.
     let two_plan = make_plan_fixture(
         "Migration { rules: [.Rename { from: \"app.Box.other\", to: \"app.Box.o2\" }, .Rename { from: \"app.Box.old\", to: \"app.Box.fresh\" }] }",
         names, Map.new(),
     )?
     let fp2 = two_plan.scan_file(src, unit, mut session) { surf => project_names(names, surf) }?
-    let foreign = Migration.FilePlan { dot_calls: fp2.dot_calls.clone() }
-    let bad_own = try plan.settle_dot_calls(mut foreign, .Selected, [.OtherTarget])
-    assert bad_own is .Err(Error { kind: .Resolve, .. })
+    let bad_rule = try plan.settle_dot_calls(mut fp2, .Selected, [.OtherTarget])
+    assert bad_rule is .Err(Error { kind: .Resolve, .. })
+
+    // Foreign 1-rule plan with matching indices (`rule_idx == 0`, `item == 0`) but different `to`.
+    let alt_plan = make_plan_fixture(
+        "Migration { rules: [.Rename { from: \"app.Box.old\", to: \"app.Box.alt\" }] }",
+        names, Map.new(),
+    )?
+    let fp_alt = alt_plan.scan_file(src, unit, mut session) { surf => project_names(names, surf) }?
+    let bad_alt = try plan.settle_dot_calls(mut fp_alt, .Selected, [.OtherTarget])
+    assert bad_alt is .Err(Error { kind: .Resolve, .. })
 
     // Skipping `settle_dot_calls` keeps the conservative fallback finding across `verify_file`.
     let (post, remap) = post_names_fixture(names, plan)
