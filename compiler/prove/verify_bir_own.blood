@@ -77,6 +77,9 @@ pub struct OwnMemo {
     counted_var_kids: Map<u64, i64> = Map.new()
     counted_var_types_len: u64 = 0u64
     has_entry: bool = true
+    priv single_unit_own: bool = false
+    priv defer_fork_layouts: bool = false
+    priv fork_refs: ForkModRefs = .Unbuilt
 }
 
 pub fn own_memo(m: compiler.BirModule) -> OwnMemo {
@@ -117,10 +120,10 @@ priv enum OwnPlaceKind { Read, Mutate, Write, Interior }
 /// What an instruction's shape says about the place it moves, stores or builds, so the
 /// ownership walk reads one tag instead of re-matching `BirOp`.
 @derive(Eq, Copy)
-priv enum OwnOpTag { None, DropSlot, TakeSlot, StoreWhole, StoreProjected, StrConst, StrSlice, BufDropFrom, BufTake, BufRefill }
+priv enum OwnOpTag { None, DropSlot, TakeSlot, StoreWhole, StoreProjected, StrConst, StrSlice, BufDropFrom }
 
-priv struct OwnPlaceUse { place: compiler.BirPlace, kind: OwnPlaceKind, mut_idx: u32 = std.u32.MAX, arg_idx: u32 = 0, run: bool = false, prefix: bool = false }
-priv struct OwnPlaces { uses: Vec<OwnPlaceUse>, at: Vec<u64>, k0: Vec<u64>, state_root: buf<u32>, whole_write: buf<u32>, proj_drop: buf<bool>, op_tag: buf<OwnOpTag>, has_buf_drop_from: bool, has_buf_take: bool, has_indirect_buf_take: bool, has_str_const: bool }
+priv struct OwnPlaceUse { place: compiler.BirPlace, kind: OwnPlaceKind, mut_idx: u32 = std.u32.MAX, arg_idx: u32 = 0, run: bool = false }
+priv struct OwnPlaces { uses: Vec<OwnPlaceUse>, at: Vec<u64>, k0: Vec<u64>, state_root: buf<u32>, whole_write: buf<u32>, proj_drop: buf<bool>, op_tag: buf<OwnOpTag>, has_buf_drop_from: bool, has_str_const: bool }
 
 @inline priv fn own_slot_place(slot: u32) -> compiler.BirPlace { compiler.BirPlace { root: slot, projections: [] } }
 @inline priv fn own_put(mut out: Vec<OwnPlaceUse>, place: compiler.BirPlace, kind: OwnPlaceKind) { out.push(OwnPlaceUse { place: place.clone(), kind }) }
@@ -218,16 +221,12 @@ priv fn own_push_inst_places(inst: compiler.BirInst, caps: VbCapMap, made: Vec<b
         | compiler.BirOp.AtomicLoad { target: compiler.AtomTarget.Place { place }, .. } | compiler.BirOp.AtomicAddr { place, .. } => own_put(mut out, place, OwnPlaceKind.Read)
         compiler.BirOp.SwapPlaces { a, b } => { own_put(mut out, a, OwnPlaceKind.Mutate); own_put(mut out, b, OwnPlaceKind.Mutate) }
         compiler.BirOp.BufLen { source, .. } => if source is compiler.BirBufRead.Place { place } { own_put(mut out, place, OwnPlaceKind.Read) }
-        compiler.BirOp.BufGet { source, take, .. } => {
-            if take { op_tag = OwnOpTag.BufTake }
-            if source is compiler.BirBufRead.Place { place } { own_put(mut out, place, if take { OwnPlaceKind.Mutate } else { OwnPlaceKind.Read }) }
-        }
+        compiler.BirOp.BufGet { source, take, .. } => if source is compiler.BirBufRead.Place { place } { own_put(mut out, place, if take { OwnPlaceKind.Mutate } else { OwnPlaceKind.Read }) }
         compiler.BirOp.BufSlice { place, writable, .. } => own_put(mut out, place, if writable { OwnPlaceKind.Mutate } else { OwnPlaceKind.Read })
         compiler.BirOp.TakeSlot { slot, .. } => { op_sr = slot; op_tag = OwnOpTag.TakeSlot; own_put(mut out, own_slot_place(slot), OwnPlaceKind.Mutate) }
         compiler.BirOp.TakeRec { owner: slot, .. } => own_put(mut out, own_slot_place(slot), OwnPlaceKind.Mutate)
         compiler.BirOp.BufDropFrom { place, .. } => { op_tag = OwnOpTag.BufDropFrom; own_put(mut out, place, OwnPlaceKind.Mutate) }
-        compiler.BirOp.BufSet { place, taken, .. } => { if taken { op_tag = OwnOpTag.BufRefill }; own_put(mut out, place, OwnPlaceKind.Mutate) }
-        compiler.BirOp.LaneOp { place: Option.Some { value: place }, .. } | compiler.BirOp.CryptoSha256Blocks { state: place, .. } | compiler.BirOp.CryptoAesCtrXor { dst: place, .. } | compiler.BirOp.CryptoGhashBlocks { tag: place, .. } | compiler.BirOp.CryptoSha512Blocks { state: place, .. } | compiler.BirOp.CryptoSha1Blocks { state: place, .. } | compiler.BirOp.StrPush { place, .. } | compiler.BirOp.StoreLe { place, .. } | compiler.BirOp.VolatileZero { place }
+        compiler.BirOp.LaneOp { place: Option.Some { value: place }, .. } | compiler.BirOp.CryptoSha256Blocks { state: place, .. } | compiler.BirOp.CryptoAesCtrXor { dst: place, .. } | compiler.BirOp.CryptoGhashBlocks { tag: place, .. } | compiler.BirOp.CryptoSha512Blocks { state: place, .. } | compiler.BirOp.CryptoSha1Blocks { state: place, .. } | compiler.BirOp.StrPush { place, .. } | compiler.BirOp.StoreLe { place, .. } | compiler.BirOp.VolatileZero { place } | compiler.BirOp.BufSet { place, .. }
         | compiler.BirOp.BufPush { place, .. } | compiler.BirOp.BufPushWithinCap { place, .. } | compiler.BirOp.BufPop { place, .. } | compiler.BirOp.BufTruncate { place, .. }
         | compiler.BirOp.BufCopyBytes { place, .. } | compiler.BirOp.BufGrowU8 { place, .. } => own_put(mut out, place, OwnPlaceKind.Mutate)
         compiler.BirOp.StorePlace { place, .. } => {
@@ -260,6 +259,7 @@ priv fn own_push_inst_places(inst: compiler.BirInst, caps: VbCapMap, made: Vec<b
         | compiler.BirOp.RtMemcpy | compiler.BirOp.RtMemmove | compiler.BirOp.RtMemcmp | compiler.BirOp.RtAlloc | compiler.BirOp.RtFree | compiler.BirOp.RtFreeGuarded
         | compiler.BirOp.RtAtomicLoadU64 | compiler.BirOp.RtAtomicStoreU64 | compiler.BirOp.RtAtomicAddI64 | compiler.BirOp.RtStateGet | compiler.BirOp.RtStateSet
         | compiler.BirOp.RtTrap | compiler.BirOp.RtStrParts | compiler.BirOp.RtStrFromParts | compiler.BirOp.RtJobParts | compiler.BirOp.RtBufFromParts | compiler.BirOp.AtomicFence | compiler.BirOp.CellLoad
+        | .Fork
         | compiler.BirOp.CellStore | .VolatileLoad | .VolatileStore | compiler.BirOp.Park | compiler.BirOp.BufIntoStr | compiler.BirOp.LaneOp => ()
         compiler.BirOp.StrConst => { op_tag = OwnOpTag.StrConst }
         compiler.BirOp.StrSlice => { op_tag = OwnOpTag.StrSlice }
@@ -307,7 +307,7 @@ priv fn own_push_inst_places(inst: compiler.BirInst, caps: VbCapMap, made: Vec<b
                 let at = out[i].place.clone()
                 for pi: u64 in 0..at.projections.len() {
                     if at.projections[pi] is compiler.BirProj.Index || at.projections[pi] is compiler.BirProj.Deref {
-                        out.push(OwnPlaceUse { place: compiler.BirPlace { root: at.root, projections: [at.projections[k] for k: u64 in 0..pi] }, kind: OwnPlaceKind.Read, prefix: true })
+                        own_put(mut out, compiler.BirPlace { root: at.root, projections: [at.projections[k] for k: u64 in 0..pi] }, OwnPlaceKind.Read)
                     }
                 }
             }
@@ -354,8 +354,6 @@ priv fn own_places(f: compiler.BirFunction, caps: VbCapMap) -> OwnPlaces {
     let proj_drop = std.buf.new<bool>()
     let op_tag = std.buf.filled<OwnOpTag>(total_insts, OwnOpTag.None)
     let has_buf_drop_from = false
-    let has_buf_take = false
-    let has_indirect_buf_take = false
     let has_str_const = false
     let has_caps = caps.all.len() > 0
     let entry_made = own_caps_made_at_entry(f, caps)
@@ -368,7 +366,7 @@ priv fn own_places(f: compiler.BirFunction, caps: VbCapMap) -> OwnPlaces {
             for inst in f.blocks[bi].insts {
                 let (sr, ww, pd, tag) = own_push_inst_places(inst, caps, empty_made, f.call_muts, mut uses)
                 state_root.set(k, sr); whole_write.set(k, ww); if pd { if proj_drop.len() == 0 { proj_drop = std.buf.filled<bool>(total_insts, false) }; proj_drop.set(k, true) }; op_tag.set(k, tag)
-                if tag is OwnOpTag.BufDropFrom { has_buf_drop_from = true } else if tag is OwnOpTag.BufTake { has_buf_take = true; if !has_indirect_buf_take && inst.op is compiler.BirOp.BufGet { source: compiler.BirBufRead.Place { place }, .. } && !own_direct_path(place) { has_indirect_buf_take = true } } else if tag is OwnOpTag.BufRefill { has_buf_take = true } else if tag is OwnOpTag.StrConst { has_str_const = true }
+                if tag is OwnOpTag.BufDropFrom { has_buf_drop_from = true } else if tag is OwnOpTag.StrConst { has_str_const = true }
                 at.push(uses.len()); k += 1
             }
         } else {
@@ -376,7 +374,7 @@ priv fn own_places(f: compiler.BirFunction, caps: VbCapMap) -> OwnPlaces {
             for inst in f.blocks[bi].insts {
                 let (sr, ww, pd, tag) = own_push_inst_places(inst, caps, made, f.call_muts, mut uses)
                 state_root.set(k, sr); whole_write.set(k, ww); if pd { if proj_drop.len() == 0 { proj_drop = std.buf.filled<bool>(total_insts, false) }; proj_drop.set(k, true) }; op_tag.set(k, tag)
-                if tag is OwnOpTag.BufDropFrom { has_buf_drop_from = true } else if tag is OwnOpTag.BufTake { has_buf_take = true; if !has_indirect_buf_take && inst.op is compiler.BirOp.BufGet { source: compiler.BirBufRead.Place { place }, .. } && !own_direct_path(place) { has_indirect_buf_take = true } } else if tag is OwnOpTag.BufRefill { has_buf_take = true } else if tag is OwnOpTag.StrConst { has_str_const = true }
+                if tag is OwnOpTag.BufDropFrom { has_buf_drop_from = true } else if tag is OwnOpTag.StrConst { has_str_const = true }
                 at.push(uses.len()); k += 1
                 if inst.op is compiler.BirOp.MakeStackFn { captures, .. } {
                     for a in captures { if a is compiler.BirCallArg.ByPlace { if next < made.len() { made[next] = true }; next += 1 } }
@@ -384,7 +382,7 @@ priv fn own_places(f: compiler.BirFunction, caps: VbCapMap) -> OwnPlaces {
             }
         }
     }
-    OwnPlaces { uses, at, k0, state_root, whole_write, proj_drop, op_tag, has_buf_drop_from, has_buf_take, has_indirect_buf_take, has_str_const }
+    OwnPlaces { uses, at, k0, state_root, whole_write, proj_drop, op_tag, has_buf_drop_from, has_str_const }
 }
 
 // --- Type classification tables (cached once per module in `OwnMemo`) ---
@@ -2927,7 +2925,7 @@ priv fn own_check_leaving(m: compiler.BirModule, f: compiler.BirFunction, own: c
     }
 }
 
-priv fn verify_bir_own_lenders(m: compiler.BirModule, f: compiler.BirFunction, cfg: BirCfg, own: compiler.FnOwnership, tracked: Vec<bool>, pl: OwnPlaces, ind_places: Vec<compiler.BirPlace>, slot_flags: buf<u8>, move live_in: Vec<u64>, reg_words: u64, move die_vals: Vec<u32>, move die_start: Vec<u64>, move die_end: Vec<u64>, mut om: OwnMemo) fails { OwnInvalid } {
+priv fn verify_bir_own_lenders(m: compiler.BirModule, f: compiler.BirFunction, cfg: BirCfg, own: compiler.FnOwnership, tracked: Vec<bool>, pl: OwnPlaces, slot_flags: buf<u8>, move live_in: Vec<u64>, reg_words: u64, move die_vals: Vec<u32>, move die_start: Vec<u64>, move die_end: Vec<u64>, mut om: OwnMemo) fails { OwnInvalid } {
     let nr = f.reg_types.len(); let ns = f.slots.len(); let nb = f.blocks.len()
     if om.value_nominals.len() == 0 && m.types.len() > 0 { om.value_nominals = own_value_nominal_types(m, om.abi) }
     let tb = om.borrow_types; let vn = om.value_nominals; let cap0_regs = if pl.has_str_const { own_cap0_str_regs(m, f, cfg, own) } else { Vec.filled(nr, false) }; let cap0 = own_cap0_str_slots_with(m, f, pl, cap0_regs)
@@ -2975,10 +2973,6 @@ priv fn verify_bir_own_lenders(m: compiler.BirModule, f: compiler.BirFunction, c
     // `OwnershipOp.Lend` markers: (loan, loan spec), for the lent place itself and every lender its
     // root slot held in `sloans` when the loan began.
     let entry_m: Vec<Vec<(u32, u32)>> = Vec.filled(nb, Vec.new<(u32, u32)>())
-    // Indirect `BufGet { take: true }` markers: (ind_places idx, loan spec), keeping a slice or
-    // deref slot's lenders protected until the matching `BufSet { taken: true }` or `BufDropFrom`.
-    let has_ind_take = ind_places.len() > 0
-    let entry_tm: Vec<Vec<(u32, u32)>> = if has_ind_take { Vec.filled(nb, Vec.new<(u32, u32)>()) } else { [] }
     if nb > 0 {
         reached[0] = true; dirty[0] = true
         for si: u64 in 0..ns {
@@ -3005,11 +2999,10 @@ priv fn verify_bir_own_lenders(m: compiler.BirModule, f: compiler.BirFunction, c
             lt_load(mut rloans, entry_r[bi]); lt_load(mut sloans, entry_s[bi])
             if lay.any_s_split { lt_load(mut root_loans, entry_root[bi]) }
             let marks = entry_m[bi].clone()
-            let tmarks: Vec<(u32, u32)> = if has_ind_take { entry_tm[bi].clone() } else { [] }
             let insts = f.blocks[bi].insts; let ni = insts.len()
             for ii: u64 in 0..ni {
                 let k = pl.k0[bi] + ii; let inst_cur = insts[ii]
-                if rloans.active.len() > 0 || sloans.active.len() > 0 || marks.len() > 0 || tmarks.len() > 0 {
+                if rloans.active.len() > 0 || sloans.active.len() > 0 || marks.len() > 0 {
                     let pdr = own_proj_drop_root(inst_cur, (pl.proj_drop.len() > 0 && pl.proj_drop.get(k)), pl.op_tag.get(k))
                     for pi: u64 in pl.at[k]..pl.at[k + 1] {
                         let u = pl.uses[pi]
@@ -3023,20 +3016,6 @@ priv fn verify_bir_own_lenders(m: compiler.BirModule, f: compiler.BirFunction, c
                             // a write to the lent root that is not plain kills its entry loan too.
                             for (_, sid) in marks {
                                 if own_check_kill_word(m, f, arena, u, std.u32.MAX, sid.to_u64() >> 6, 1u64 << (sid.to_u64() & 63), interior, false, plain) { fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.LenderKilled) }
-                            }
-                        }
-                        // An open indirect buffer-take hole forbids every aliasing read, write,
-                        // mutate, or interior use of its lender, ignoring `call_muts` (an `Inout`
-                        // callee may still read the hole) and `excl_mask`.
-                        if tmarks.len() > 0 && !u.prefix {
-                            for (_, sid) in tmarks {
-                                let sp = arena.specs[sid.to_u64()]
-                                if blood.place.bir_places_alias(u.place, sp.lender)
-                                    && !(sp.kind is .Referent { .. } && own_plain_write(m, f, mut om, u.place))
-                                    && !(u.kind is OwnPlaceKind.Write && !(sp.kind is .Capture { .. }) && own_repoints_view(m, f, u.place, sp.lender, true))
-                                {
-                                    fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.LenderKilled)
-                                }
                             }
                         }
                     }
@@ -3281,31 +3260,6 @@ priv fn verify_bir_own_lenders(m: compiler.BirModule, f: compiler.BirFunction, c
                     || own_unloaned(m, f, own, tb, tracked, rloans, lay, cap0_regs, inst_cur, d1) {
                     fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.BorrowWithoutLoan)
                 }
-                if has_ind_take {
-                    let tag = pl.op_tag.get(k)
-                    if tag is OwnOpTag.BufTake && sloans.active.len() > 0
-                        && inst_cur.op is compiler.BirOp.BufGet { source: compiler.BirBufRead.Place { place }, take: true, .. }
-                        && !own_direct_path(place)
-                    {
-                        if own_find_place(ind_places, place) is Option.Some(pid) {
-                            let (slo, shi, _, _) = own_place_leaves_ty(lay, om.leaf_types, f, place)
-                            for ru: u64 in slo..shi {
-                                if lt_has(sloans, ru.to_u32()) {
-                                    own_mark_buf_take_word(mut tmarks, arena, pid, place.root, 0, sloans.w0.get(ru))
-                                    if sloans.has_overflow { for oi: u64 in 0..sloans.rows[ru].len() { own_mark_buf_take_word(mut tmarks, arena, pid, place.root, oi + 1, sloans.rows[ru][oi]) } }
-                                }
-                            }
-                        }
-                    } else if tmarks.len() > 0 && (tag is OwnOpTag.BufRefill | OwnOpTag.BufDropFrom) {
-                        // `own_check_buf_take_drops` ran first, so a `BufRefill` here strictly
-                        // closes a single `One { index }` hole on every incoming path.
-                        let closed: Option<u32> = match inst_cur.op {
-                            compiler.BirOp.BufSet { place, taken: true, .. } | compiler.BirOp.BufDropFrom { place, .. } => own_find_place(ind_places, place)
-                            _ => Option.None
-                        }
-                        if closed is Option.Some(pid) { tmarks = [p for p in tmarks if p.0 != pid] }
-                    }
-                }
                 if rloans.active.len() > 0 { for di: u64 in rdie_start[k]..rdie_end[k] { lt_clear(mut rloans, rdie_vals[di]) } }
                 if sloans.active.len() > 0 { for di: u64 in sdie_start[k]..sdie_end[k] { lt_clear(mut sloans, sdie_vals[di]) } }
             }
@@ -3329,13 +3283,13 @@ priv fn verify_bir_own_lenders(m: compiler.BirModule, f: compiler.BirFunction, c
                     let _ = sparse_merge(mut entry_s[ti], sloans, slot_live_in, slot_words, ti, lay.n_sleaves, true)
                     if lay.any_s_split { let _ = sparse_merge(mut entry_root[ti], root_loans, root_live_in, root_words, ti, ns, true) }
                     if marks.len() > 0 { entry_m[ti] = marks.clone() }
-                    if has_ind_take && tmarks.len() > 0 { entry_tm[ti] = tmarks.clone() }
                 } else {
                     let tch = sparse_merge(mut entry_r[ti], rloans, rlive_in, rwords, ti, lay.n_rleaves, false)
                     if sparse_merge(mut entry_s[ti], sloans, slot_live_in, slot_words, ti, lay.n_sleaves, false) { tch = true }
                     if lay.any_s_split && sparse_merge(mut entry_root[ti], root_loans, root_live_in, root_words, ti, ns, false) { tch = true }
-                    if own_merge_marks(mut entry_m[ti], marks) { tch = true }
-                    if has_ind_take && own_merge_marks(mut entry_tm[ti], tmarks) { tch = true }
+                    for p in marks {
+                        if !(for q in entry_m[ti] { if q.0 == p.0 && q.1 == p.1 { break true } } else { false }) { entry_m[ti].push(p); tch = true }
+                    }
                     if tch { dirty[ti] = true; ch = true }
                 }
             }
@@ -5828,293 +5782,6 @@ priv fn own_buf_given_up(f: compiler.BirFunction, own: compiler.FnOwnership, blk
 priv fn own_drained(blk: compiler.BirBlock, ii: u64, root: u32) -> Option<compiler.BirPlace> {
     if ii > 0 && blk.insts[ii - 1].op is compiler.BirOp.BufDropFrom { place, .. } && place.root == root { Option.Some { value: place.clone() } } else { Option.None }
 }
-
-/// Maximum `blocks * tracked_places` cells allocated by `own_check_buf_take_drops`.
-priv const OWN_BUF_TAKE_CELL_CAP: u64 = 1u64 << 21
-
-/// Flat per-place state for an open `BufGet { take: true }` hole on reached blocks:
-/// `Clean` and `One { index }` are incomparable below `Many` (`join(x, y) = Many` when `x != y`),
-/// so `BufSet { taken: true }` only closes a hole that is open at the exact same index register on
-/// every incoming path.
-@derive(Copy, Eq)
-priv enum BufTakeState { Clean, One { index: u32 }, Many }
-
-@inline priv fn own_bt_join(a: BufTakeState, b: BufTakeState) -> BufTakeState {
-    if a == b { a } else { BufTakeState.Many }
-}
-
-priv fn own_find_place(places: Vec<compiler.BirPlace>, want: compiler.BirPlace) -> Option<u32> {
-    for i: u64 in 0..places.len() {
-        if own_place_eq(places[i], want) { return Option.Some(i.to_u32()) }
-    }
-    Option.None
-}
-
-priv fn own_mark_buf_take_word(mut tmarks: Vec<(u32, u32)>, arena: LoanArena, pid: u32, self_root: u32, wi: u64, bits: u64) {
-    let mask = bits
-    while mask != 0 {
-        let tz = mask.trailing_zeros(); mask = mask & (mask - 1)
-        let sid = (wi * 64 + tz).to_u32()
-        let sp = arena.specs[sid.to_u64()]
-        // Same-root entry loans are already enforced by `own_check_buf_take_drops`; keeping them
-        // here would block the matching `BufSet { taken: true }` on a `mut` slice parameter.
-        if sp.kind is .Referent { role: .Entry } && sp.lender.root == self_root { continue }
-        own_mark(mut tmarks, pid, sid)
-    }
-}
-
-priv fn own_merge_marks(mut dst: Vec<(u32, u32)>, src: Vec<(u32, u32)>) -> bool {
-    let changed = false
-    for p in src {
-        if !(for q in dst { if q.0 == p.0 && q.1 == p.1 { break true } } else { false }) {
-            dst.push(p)
-            changed = true
-        }
-    }
-    changed
-}
-
-/// Fails with `HoleAtDrop` if any non-prefix, non-projected-drop-root entry in `pl.uses[lo..hi]`
-/// aliases a currently open `BufGet { take: true }` place.
-priv fn own_bt_check_uses(
-    f: compiler.BirFunction, pl: OwnPlaces, lo: u64, hi: u64, pdr: u32,
-    places: Vec<compiler.BirPlace>, cur: Vec<BufTakeState>, bi: u64, ii: u64,
-) fails { OwnInvalid } {
-    let np = places.len()
-    for pi: u64 in lo..hi {
-        let u = pl.uses[pi]
-        if u.prefix || own_skip_pdr_write(pdr, u) { continue }
-        for p: u64 in 0..np {
-            if !(cur[p] is BufTakeState.Clean) && blood.place.bir_places_alias(u.place, places[p]) {
-                fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.HoleAtDrop)
-            }
-        }
-    }
-}
-
-/// Whether a `Take` of `at` (covering direct open `BufGet { take: true }` place `taken`) into `dst`
-/// is consumed solely by staging into a whole slot immediately drained by `BufDropFrom` on the
-/// matching suffix (the shape emitted by `write_buf_drop_from_intrinsic`).
-priv fn own_buf_take_feeds_drain(
-    cfg: BirCfg, pl: OwnPlaces, bi: u64, blk: compiler.BirBlock, ob: compiler.BlockOwnership,
-    ii: u64, dst: u32, at: compiler.BirPlace, taken: compiler.BirPlace, mut rbuf: Vec<u32>,
-) -> bool {
-    if !own_direct_path(taken) || !own_place_prefix(at, taken) { return false }
-    if ob.insts[ii].unused_def is Option.Some { value: u } && u == dst { return false }
-    let kbase = pl.k0[bi]
-    let alen = at.projections.len()
-    let need = taken.projections.len() - alen
-    for j: u64 in (ii + 1)..blk.insts.len() {
-        let inst = blk.insts[j]
-        if inst.op is compiler.BirOp.StorePlace { place: sp, src } && src == dst && sp.projections.len() == 0 {
-            let consumed = inst.ownership is Option.Some { value: compiler.OwnershipOp.Fill { src: compiler.BirValueUse.Consume { reg }, .. } } && reg == dst
-            if !consumed || !ob.insts[j].single_use_dead.contains(dst) || j + 1 >= blk.insts.len() { return false }
-            let compiler.BirOp.BufDropFrom { place: dp, .. } = blk.insts[j + 1].op else { return false }
-            if dp.root != sp.root || dp.projections.len() != need { return false }
-            for k: u64 in 0..need {
-                if !own_proj_eq(dp.projections[k], taken.projections[alen + k]) { return false }
-            }
-            return true
-        }
-        if ob.insts[j].dead_uses.contains(dst) { return false }
-        let (d0, d1) = own_cfg_defs(cfg, inst, kbase + j)
-        if own_is_opt_reg(d0, d1, dst) { return false }
-        let (r0, r1) = own_read_range(cfg, kbase + j, inst, mut rbuf)
-        for ri: u64 in r0..r1 {
-            if own_read_reg(cfg, rbuf, ri) == dst { return false }
-        }
-    }
-    false
-}
-
-/// Rejects any aliasing place use (via `pl.uses` from the exhaustive `own_push_inst_places`),
-/// unmatched `BufSet { taken: true }`, and `Return`/`Interrupt` while a `BufGet { take: true }`
-/// hole may remain open. Allowed transitions are `BufGet { take: true }`, a matching-index
-/// `BufSet { taken: true }` from `One { index }`, `BufDropFrom`, and a direct drain-feeding `Take`.
-/// `Trap` exits skip `cleanup_slots` and may leave a hole open; indirect holes crossing `Index` or
-/// `Deref` also hold their lender roots live in `verify_bir_own_lenders`. Structural boundary:
-/// `BufDropFrom.start` is not proved to cover every taken index, and repeated takes at the same
-/// index are not rejected (only `BufSet { taken: true }` requires an equal index register).
-priv fn own_check_buf_take_drops(f: compiler.BirFunction, cfg: BirCfg, own: compiler.FnOwnership, pl: OwnPlaces) -> Vec<compiler.BirPlace> fails { OwnInvalid } {
-    let nb = f.blocks.len()
-    if nb == 0 { return [] }
-    if cfg.succ_off.len() != nb + 1 { fail own_fail(f, 0, 0, OwnRule.Dimensions) }
-    let places: Vec<compiler.BirPlace> = []
-    let first_refill: Option<(u32, u32)> = Option.None
-    for bi: u64 in 0..nb {
-        if cfg.reachable.len() == nb && !cfg.reachable.get(bi) { continue }
-        let kbase = pl.k0[bi]
-        let insts = f.blocks[bi].insts
-        for ii: u64 in 0..insts.len() {
-            let tag = pl.op_tag.get(kbase + ii)
-            if tag is OwnOpTag.BufRefill {
-                if first_refill is Option.None { first_refill = Option.Some((bi.to_u32(), ii.to_u32())) }
-                continue
-            }
-            if !(tag is OwnOpTag.BufTake) { continue }
-            if insts[ii].op is compiler.BirOp.BufGet { source, take: true, .. } {
-                match source {
-                    compiler.BirBufRead.Place { place } => {
-                        if own_find_place(places, place) is Option.None { places.push(place.clone()) }
-                    }
-                    compiler.BirBufRead.Const { .. } => fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.BorrowedWrite)
-                }
-            }
-        }
-    }
-    let np = places.len()
-    if np == 0 {
-        if first_refill is Option.Some((rbi, rii)) { fail own_fail(f, rbi, rii, OwnRule.HoleAtDrop) }
-        return []
-    }
-    if np > OWN_BUF_TAKE_CELL_CAP / nb { fail own_fail(f, 0, 0, OwnRule.Dimensions) }
-    let entry = Vec.filled(nb * np, BufTakeState.Clean)
-    let seen = Vec.filled(nb, false)
-    let dirty = Vec.filled(nb, false)
-    seen[0] = true
-    dirty[0] = true
-    let cur = Vec.filled(np, BufTakeState.Clean)
-    let rbuf: Vec<u32> = []
-    loop {
-        let any_dirty = false
-        for bi: u64 in 0..nb {
-            if !dirty[bi] { continue }
-            dirty[bi] = false
-            let base = bi * np
-            let open_count: u64 = 0
-            for p: u64 in 0..np {
-                let st = entry[base + p]
-                cur[p] = st
-                if !(st is BufTakeState.Clean) { open_count += 1 }
-            }
-            let blk = f.blocks[bi]
-            let ob = own.blocks[bi]
-            let kbase = pl.k0[bi]
-            let ni = blk.insts.len()
-            for ii: u64 in 0..ni {
-                let k = kbase + ii
-                let tag = pl.op_tag.get(k)
-                if open_count == 0 && !(tag is OwnOpTag.BufTake | OwnOpTag.BufRefill) { continue }
-                let inst = blk.insts[ii]
-                let u0 = pl.at[k]
-                let u1 = pl.at[k + 1]
-                if tag is OwnOpTag.BufTake && inst.op is compiler.BirOp.BufGet { source: compiler.BirBufRead.Place { place }, index, take: true, .. } {
-                    // `pl.uses[u0]` is the `BufGet` place; also check any trailing `ownership` use.
-                    if open_count > 0 && u0 + 1 < u1 { own_bt_check_uses(f, pl, u0 + 1, u1, std.u32.MAX, places, cur, bi, ii)? }
-                    for p: u64 in 0..np {
-                        if own_place_eq(places[p], place) {
-                            if cur[p] is BufTakeState.Clean {
-                                cur[p] = BufTakeState.One { index }
-                                open_count += 1
-                            } else {
-                                cur[p] = BufTakeState.Many
-                            }
-                        } else if !(cur[p] is BufTakeState.Clean) && blood.place.bir_places_alias(places[p], place) {
-                            fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.HoleAtDrop)
-                        }
-                    }
-                } else if tag is OwnOpTag.BufRefill && inst.op is compiler.BirOp.BufSet { place, index, taken: true, .. } {
-                    let Option.Some(mp32) = own_find_place(places, place) else { fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.HoleAtDrop) }
-                    let mp = mp32.to_u64()
-                    let ok_idx = cur[mp] is BufTakeState.One { index: open_idx } && open_idx == index
-                    if !ok_idx { fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.HoleAtDrop) }
-                    for q: u64 in 0..np {
-                        if q != mp && !(cur[q] is BufTakeState.Clean) && blood.place.bir_places_alias(places[q], place) {
-                            fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.HoleAtDrop)
-                        }
-                    }
-                    if u0 + 1 < u1 { own_bt_check_uses(f, pl, u0 + 1, u1, std.u32.MAX, places, cur, bi, ii)? }
-                    cur[mp] = BufTakeState.Clean
-                    open_count -= 1
-                } else if tag is OwnOpTag.BufDropFrom && inst.op is compiler.BirOp.BufDropFrom { place, .. } {
-                    if u0 + 1 < u1 { own_bt_check_uses(f, pl, u0 + 1, u1, std.u32.MAX, places, cur, bi, ii)? }
-                    for p: u64 in 0..np {
-                        if cur[p] is BufTakeState.Clean { continue }
-                        if own_place_eq(places[p], place) {
-                            cur[p] = BufTakeState.Clean
-                            open_count -= 1
-                        } else if blood.place.bir_places_alias(places[p], place) {
-                            fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.HoleAtDrop)
-                        }
-                    }
-                } else {
-                    let take_at: Option<(u32, compiler.BirPlace)> = match inst.op {
-                        compiler.BirOp.TakeSlot { dst, slot } => match inst.ownership {
-                            Option.None => Option.Some((dst, own_slot_place(slot)))
-                            Option.Some { value: compiler.OwnershipOp.Take { dst: td, access } } if td == dst => {
-                                let at = vb_mem_place(access)
-                                if at.root == slot && at.projections.len() == 0 { Option.Some((dst, at)) } else { Option.None }
-                            }
-                            _ => Option.None
-                        }
-                        compiler.BirOp.LoadPlace { dst, place } => match inst.ownership {
-                            Option.Some { value: compiler.OwnershipOp.Take { dst: td, access } } if td == dst => {
-                                let at = vb_mem_place(access)
-                                if own_place_eq(at, place) { Option.Some((dst, at)) } else { Option.None }
-                            }
-                            _ => Option.None
-                        }
-                        _ => Option.None
-                    }
-                    if take_at is Option.Some((dst, at)) {
-                        for p: u64 in 0..np {
-                            if !(cur[p] is BufTakeState.Clean) && blood.place.bir_places_alias(at, places[p]) {
-                                if !own_buf_take_feeds_drain(cfg, pl, bi, blk, ob, ii, dst, at, places[p], mut rbuf) {
-                                    fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.HoleAtDrop)
-                                }
-                                cur[p] = BufTakeState.Clean
-                                open_count -= 1
-                            }
-                        }
-                    }
-                    if open_count > 0 {
-                        let pdr = own_inst_pdr(pl, inst, k)
-                        own_bt_check_uses(f, pl, u0, u1, pdr, places, cur, bi, ii)?
-                    }
-                }
-                if open_count > 0 {
-                    let (d0, d1) = own_cfg_defs(cfg, inst, k)
-                    if d0 is Option.Some || d1 is Option.Some {
-                        for p: u64 in 0..np {
-                            if cur[p] is BufTakeState.One { index } && own_is_opt_reg(d0, d1, index) {
-                                cur[p] = BufTakeState.Many
-                            }
-                        }
-                    }
-                }
-            }
-            if open_count > 0 && own_exits_to_caller(blk.term) {
-                fail own_fail(f, bi.to_u32(), ni.to_u32(), OwnRule.HoleAtReturn)
-            }
-            let s0 = cfg.succ_off.get(bi).to_u64()
-            let s1 = cfg.succ_off.get(bi + 1).to_u64()
-            for si: u64 in s0..s1 {
-                let ti = cfg.succ_to.get(si).to_u64()
-                if ti >= nb { continue }
-                let tbase = ti * np
-                if !seen[ti] {
-                    seen[ti] = true
-                    for p: u64 in 0..np { entry[tbase + p] = cur[p] }
-                    dirty[ti] = true
-                    any_dirty = true
-                } else {
-                    let changed = false
-                    for p: u64 in 0..np {
-                        let next = own_bt_join(entry[tbase + p], cur[p])
-                        if next != entry[tbase + p] {
-                            entry[tbase + p] = next
-                            changed = true
-                        }
-                    }
-                    if changed { dirty[ti] = true; any_dirty = true }
-                }
-            }
-        }
-        if !any_dirty { break }
-    }
-    if !pl.has_indirect_buf_take { return [] }
-    [p.clone() for p in places if !own_direct_path(p)]
-}
 /// `std.sync.Ordering.AcqRel` discriminant shared with `compiler/check/conc.blood` (`C_ORD_ACQ_REL`).
 priv const OWN_CD_ORD_ACQ_REL: u64 = 3u64
 /// Maximum single-def `Copy` chain length followed when matching fork-cleanup provenance.
@@ -6294,14 +5961,7 @@ priv fn own_cd_slot_exclusive(f: compiler.BirFunction, pl: OwnPlaces, bi: u64, i
 /// True when `ty` is a `std.Result<T, E>`-shaped 2-variant enum (`Ok { value }`, `Err { error }`),
 /// matching `conc_fork`'s outcome box payload type.
 priv fn own_cd_result_enum_ok(m: compiler.BirModule, abi: compiler.AbiMemo, ty: u32) -> bool {
-    if ty.to_u64() >= m.types.len() { return false }
-    let compiler.BirTypeNode.Enum { def } = m.types[ty.to_u64()] else { return false }
-    let Option.Some { value: ei } = compiler.memo_enum_row(abi, def) else { return false }
-    if ei.to_u64() >= m.enums.len() { return false }
-    let ed = m.enums[ei.to_u64()]
-    !ed.linear && ed.repr is compiler.BirRepr.Default && ed.variants.len() == 2u64
-        && ed.variants[0].name == "Ok" && ed.variants[0].fields.len() == 1u64 && ed.variants[0].fields[0].name == "value"
-        && ed.variants[1].name == "Err" && ed.variants[1].fields.len() == 1u64 && ed.variants[1].fields[0].name == "error"
+    fk_result_ok(m, abi, ty, true)
 }
 
 priv fn own_cd_is_addr_setup(m: compiler.BirModule, f: compiler.BirFunction, cfg: BirCfg, inst: compiler.BirInst) -> bool {
@@ -6379,7 +6039,7 @@ priv fn own_cd_is_barrier(op: compiler.BirOp) -> bool {
         compiler.BirOp.Call | compiler.BirOp.CallFn | compiler.BirOp.CCall
         | compiler.BirOp.MakeFn | compiler.BirOp.MakeStackFn
         | compiler.BirOp.CellLoad | compiler.BirOp.CellStore
-        | .VolatileLoad | .VolatileStore
+        | .VolatileLoad | .VolatileStore | .Fork
         | compiler.BirOp.AtomicLoad | compiler.BirOp.AtomicStore
         | compiler.BirOp.AtomicRmw | compiler.BirOp.AtomicCmpXchg
         | compiler.BirOp.AtomicFence | compiler.BirOp.AtomicAddr
@@ -7389,16 +7049,7 @@ priv fn own_cd_is_layout_ref(m: compiler.BirModule, def: u32) -> bool {
 }
 
 priv fn own_cd_is_cancel_token(m: compiler.BirModule, abi: compiler.AbiMemo, ty: u32) -> bool {
-    if ty.to_u64() >= m.types.len() { return false }
-    let compiler.BirTypeNode.Struct { def } = m.types[ty.to_u64()] else { return false }
-    if !own_cd_is_layout_ref(m, def) { return false }
-    let Option.Some { value: si } = compiler.memo_struct_row(abi, def) else { return false }
-    if si.to_u64() >= m.structs.len() { return false }
-    let sd = m.structs[si.to_u64()]
-    !sd.linear && !sd.interior_mut && sd.repr is compiler.BirRepr.Default && sd.align == 0u32
-        && sd.fields.len() == 2u64
-        && sd.fields[0].name == "cancel_addr" && own_cd_is_u64(m, sd.fields[0].ty)
-        && sd.fields[1].name == "parent_addr" && own_cd_is_u64(m, sd.fields[1].ty)
+    fk_nom_row(m, abi, ty, .Struct) is .At(si) && fk_token_shape_ok(m, m.structs[si])
 }
 
 priv fn own_cd_fn_unwrap_copy(g: compiler.BirFunction, db: buf<u32>, di: buf<u32>, dm: buf<bool>, reg: u32) -> u32 {
@@ -8271,39 +7922,20 @@ priv fn own_cd_job_parts_use_ok(g: compiler.BirFunction, pl: OwnPlaces, db: buf<
     }
     true
 }
-priv fn own_cd_is_task_inner(m: compiler.BirModule, abi: compiler.AbiMemo, idef: u32, opt_payload_ty: u32) -> bool {
-    if !own_cd_is_layout_ref(m, idef) { return false }
-    let Option.Some { value: isi } = compiler.memo_struct_row(abi, idef) else { return false }
-    if isi.to_u64() >= m.structs.len() { return false }
-    let isd = m.structs[isi.to_u64()]
-    if isd.linear || isd.interior_mut || isd.fields.len() != 4u64 { return false }
-    if isd.fields[0].name != "cancel_addr" || !own_cd_is_u64(m, isd.fields[0].ty)
-        || isd.fields[1].name != "task_id" || !own_cd_is_u64(m, isd.fields[1].ty)
-        || isd.fields[2].name != "cell" || !own_cd_is_u64(m, isd.fields[2].ty)
-        || isd.fields[3].name != "outcome" { return false }
-    let oty = isd.fields[3].ty
-    if oty.to_u64() >= m.types.len() { return false }
-    let compiler.BirTypeNode.Enum { def: edef } = m.types[oty.to_u64()] else { return false }
-    if opt_payload_ty == std.u32.MAX { return true }
-    let Option.Some { value: ei } = compiler.memo_enum_row(abi, edef) else { return false }
-    if ei.to_u64() >= m.enums.len() { return false }
-    let ed = m.enums[ei.to_u64()]
-    ed.variants.len() == 2u64
-        && ed.variants[0].name == "None" && ed.variants[0].fields.len() == 0u64
-        && ed.variants[1].name == "Some" && ed.variants[1].fields.len() == 1u64
-        && compiler.same_bir_ty(m, ed.variants[1].fields[0].ty, opt_payload_ty)
+priv fn own_cd_task_outcome(opt_payload_ty: u32) -> TaskOutcome {
+    if opt_payload_ty == std.u32.MAX { .AnyEnum } else { .Payload(opt_payload_ty) }
 }
 
-priv fn own_cd_is_task(m: compiler.BirModule, abi: compiler.AbiMemo, rdef: u32, opt_payload_ty: u32) -> bool {
-    if !own_cd_is_layout_ref(m, rdef) { return false }
-    let Option.Some { value: rsi } = compiler.memo_struct_row(abi, rdef) else { return false }
-    if rsi.to_u64() >= m.structs.len() { return false }
-    let rs = m.structs[rsi.to_u64()]
-    if !rs.linear || rs.interior_mut || rs.copy || rs.fields.len() != 1u64 || rs.fields[0].name != "inner" { return false }
-    let in_ty = rs.fields[0].ty
-    in_ty.to_u64() < m.types.len()
-        && m.types[in_ty.to_u64()] is compiler.BirTypeNode.Struct { def: idef }
-        && own_cd_is_task_inner(m, abi, idef, opt_payload_ty)
+priv fn own_cd_is_task_inner(
+    m: compiler.BirModule, abi: compiler.AbiMemo, idef: u32, opt_payload_ty: u32,
+) -> bool {
+    fk_task_inner_ok(m, abi, idef, own_cd_task_outcome(opt_payload_ty), true)
+}
+
+priv fn own_cd_is_task(
+    m: compiler.BirModule, abi: compiler.AbiMemo, rdef: u32, opt_payload_ty: u32,
+) -> bool {
+    fk_task_def_ok(m, abi, rdef, own_cd_task_outcome(opt_payload_ty), true)
 }
 
 priv fn own_cd_fn_is_option_none(g: compiler.BirFunction, db: buf<u32>, di: buf<u32>, dm: buf<bool>, reach0: buf<bool>, use_bi: u64, use_ii: u64, reg: u32, depth: u32) -> bool {
@@ -10571,9 +10203,10 @@ priv fn own_cd_fn_refs_ok(m: compiler.BirModule, mut abi: compiler.AbiMemo, g: c
 /// `Tasks.fork`-shaped `Call` for a worker), and paired with the opposite-role closure capturing
 /// the same `cell_slot` and matching `CellDrop` `Result` payload type.
 /// Note: single-unit verification (`m.functions.len() == 0`) has no caller body and returns `true`.
-priv fn own_cd_module_ok(m: compiler.BirModule, mut abi: compiler.AbiMemo, has_entry: bool, f: compiler.BirFunction, is_thunk: bool, slot_ty: u32) -> bool {
+priv fn own_cd_module_ok(m: compiler.BirModule, mut abi: compiler.AbiMemo, has_entry: bool,
+    single_unit_own: bool, f: compiler.BirFunction, is_thunk: bool, slot_ty: u32) -> bool {
     let worker_has_tok = !is_thunk && own_cd_fn_cell_drop_info(f).3
-    if m.functions.len() == 0u64 { return true }
+    if single_unit_own || m.functions.len() == 0u64 { return true }
     if has_entry && f.def == m.entry { return false }
     for rt in m.runtime {
         if rt.def == f.def { return false }
@@ -10600,7 +10233,10 @@ priv fn own_cd_module_ok(m: compiler.BirModule, mut abi: compiler.AbiMemo, has_e
 /// bodies are present) direct calls, `MakeFn`, `CCall` callbacks, `m.runtime` entries, escaping or
 /// looped/duplicate closure sinks, or uncoupled `cell_l` allocations. Callers separately propagate
 /// `cd_done` with logical OR across CFG joins.
-priv fn own_cell_drop(m: compiler.BirModule, f: compiler.BirFunction, cfg: BirCfg, own: compiler.FnOwnership, pl: OwnPlaces, mut abi: compiler.AbiMemo, has_entry: bool, bi: u64, ob: compiler.BlockOwnership, blk: compiler.BirBlock, ii: u64, at: compiler.BirPlace) -> bool {
+priv fn own_cell_drop(m: compiler.BirModule, f: compiler.BirFunction, cfg: BirCfg,
+    own: compiler.FnOwnership, pl: OwnPlaces, mut abi: compiler.AbiMemo, has_entry: bool,
+    single_unit_own: bool, bi: u64, ob: compiler.BlockOwnership, blk: compiler.BirBlock, ii: u64,
+    at: compiler.BirPlace) -> bool {
     if ii < 2u64 || ii + 1u64 >= blk.insts.len() || at.projections.len() != 0u64 { return false }
     if !(f.export_name is Option.None) || !(f.fails is Option.None) || f.signal_safe || f.always_inline || f.needs.len() != 0u64 || f.wired.len() != 0u64 { return false }
     if !own_cd_is_unit(m, f.return_type) || f.params.len() == 0u64 || f.slots.len() < 2u64 { return false }
@@ -10623,10 +10259,10 @@ priv fn own_cell_drop(m: compiler.BirModule, f: compiler.BirFunction, cfg: BirCf
     if dst != src || !own_cd_is_payload_addr(m, f, cfg, addr) { return false }
     if !own_cd_slot_unwritten(f, pl, 0u32) || !own_cd_slot_exclusive(f, pl, bi, ii, at.root) { return false }
     if own_cd_drop_thunk(m, f, cfg, bi, ii, at.root) {
-        return own_cd_module_ok(m, mut abi, has_entry, f, true, slot_ty)
+        return own_cd_module_ok(m, mut abi, has_entry, single_unit_own, f, true, slot_ty)
     }
     if own_cd_box_put(m, abi, f, cfg, own, pl, bi, ii, slot_ty) {
-        return own_cd_module_ok(m, mut abi, has_entry, f, false, slot_ty)
+        return own_cd_module_ok(m, mut abi, has_entry, single_unit_own, f, false, slot_ty)
     }
     false
 }
@@ -10815,6 +10451,7 @@ fn own_transfers_cell(op: compiler.BirOp, reg: u32) -> bool {
         | compiler.BirOp.LaneOp | compiler.BirOp.CryptoSha256Blocks | compiler.BirOp.CryptoAesCtrXor | compiler.BirOp.CryptoGhashBlocks | compiler.BirOp.CryptoSha512Blocks | compiler.BirOp.CryptoSha1Blocks | compiler.BirOp.RtJobParts | compiler.BirOp.RtBufFromParts | compiler.BirOp.TypeSize
         | compiler.BirOp.RtCellAddr | compiler.BirOp.CurrentTid | compiler.BirOp.TargetOs | compiler.BirOp.RtSlicePtr | compiler.BirOp.Crc32Ieee | compiler.BirOp.CarryArith
         | .VolatileLoad | .VolatileStore => false
+        .Fork { step } => fork_consumed_reg(step) is .Some(r) && r == reg
     }
 }
 
@@ -11070,7 +10707,6 @@ priv fn verify_bir_own_cfg_stats(m: compiler.BirModule, f: compiler.BirFunction,
         if !need_lenders && own_borrowing_reg(f, own, om.borrow_types, i.to_u32()) { need_lenders = true }
     }
     let pl = own_places(f, caps)
-    if pl.has_indirect_buf_take { need_lenders = true }
     let str_const: Vec<bool> = if pl.has_str_const { Vec.filled(nr, false) } else { [] }
     for bi: u64 in 0..nb {
         let blk = f.blocks[bi]; let ob = own.blocks[bi]; let ni = blk.insts.len()
@@ -11224,6 +10860,16 @@ priv fn verify_bir_own_cfg_stats(m: compiler.BirModule, f: compiler.BirFunction,
                 if eu >= nr { fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.Dimensions) }
                 if any_tracked && tracked[eu] && !compiler.can_move_reg(own, info, elem) && !(pl.has_str_const && compiler.reg_is_static_str(m, f, own, elem)) {
                     fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.LivenessMismatch)
+                }
+            }
+            if insts[ii].op is .Fork { step } && fork_consumed_reg(step) is .Some(reg) {
+                if own_consume_ok(own, info, nr, tracked, any_tracked, reg) is .Some(rule) {
+                    fail own_fail(f, bi.to_u32(), ii.to_u32(), rule)
+                }
+                let ty = f.reg_types[reg.to_u64()]
+                let lk = own_linear_kind(om.linear_types, ty)
+                if ty.to_u64() >= m.types.len() || (!om.defer_fork_layouts && lk == 2u8) {
+                    fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.Dimensions)
                 }
             }
             if reg_words > 0 {
@@ -11457,7 +11103,9 @@ priv fn verify_bir_own_cfg_stats(m: compiler.BirModule, f: compiler.BirFunction,
                         let at = vb_mem_place(access); own_slot_bound(f, bi, ii, at.root, ns)?
                         own_req_write_access(m, om.abi, f, access, bi, ii)?
                         if is_drop && has_cell_drop && f.slots[at.root.to_u64()].ownership is compiler.BirSlotOwn.CellDrop {
-                            let cd_ok = !cd_done && (cd_ok_k == k || own_cell_drop(m, f, cfg, own, pl, mut om.abi, om.has_entry, bi, ob, blk, ii, at))
+                            let cd_ok = !cd_done && (cd_ok_k == k || own_cell_drop(m, f, cfg, own,
+                                pl, mut om.abi, om.has_entry, om.single_unit_own, bi, ob, blk, ii,
+                                at))
                             if !cd_ok {
                                 let rule = if has_lin && own_linear_lost_slot(m, f, own, mut om, holes, path_it, states, mixed, at, true) { OwnRule.LinearAtExit } else { OwnRule.SlotMismatch }
                                 fail own_fail(f, bi.to_u32(), ii.to_u32(), rule)
@@ -11810,8 +11458,7 @@ priv fn verify_bir_own_cfg_stats(m: compiler.BirModule, f: compiler.BirFunction,
             if exit_leak.get(bi) { fail own_fail(f, bi.to_u32(), f.blocks[bi].insts.len().to_u32(), OwnRule.LinearAtExit) }
         }
     }
-    let ind_takes: Vec<compiler.BirPlace> = if pl.has_buf_take { own_check_buf_take_drops(f, cfg, own, pl)? } else { [] }
-    if need_lenders { verify_bir_own_lenders(m, f, cfg, own, tracked, pl, ind_takes, slot_flags, move live_in, reg_words, move die_vals, move die_start, move die_end, mut om)? }
+    if need_lenders { verify_bir_own_lenders(m, f, cfg, own, tracked, pl, slot_flags, move live_in, reg_words, move die_vals, move die_start, move die_end, mut om)? }
     OwnVerifyStats {
         peak_paths: path_it.peak_paths,
         peak_pend_holes: pend_holes.peak_nodes,
