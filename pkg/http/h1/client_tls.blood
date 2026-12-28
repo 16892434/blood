@@ -380,10 +380,48 @@ priv fn reactor_wire_record_len(rx: std.bytes.Bytes, at: tls.Phase) -> Result<Op
     Result.Ok(Option.Some(REACTOR_TLS_HEADER_LEN + body_len))
 }
 
+priv fn reactor_bytes_release(mut b: std.bytes.Bytes) {
+    if b.cap() > 0u64 {
+        b.zeroize()
+        b = std.bytes.Bytes.new()
+    }
+}
+
+/// Clears the shared ciphertext receive scratch buffer between slots, releasing its backing block
+/// only if a rare multi-record `NeedMore` grew it past a single maximum TLS 1.2 record.
+priv fn reactor_scratch_reset(mut scratch: std.bytes.Bytes) {
+    if scratch.cap() > REACTOR_TLS_MAX_RECORD {
+        reactor_bytes_release(mut scratch)
+    } else {
+        scratch.clear()
+    }
+}
+
+/// Spills any unconsumed ciphertext tail from `scratch` into `w.rx` (when `keep_tail` is set),
+/// resets `scratch` so no bytes can bleed to the next slot, and releases `w.rx` once empty.
+priv fn reactor_wire_finish_rx(mut w: ReactorWire, mut scratch: std.bytes.Bytes, keep_tail: bool) {
+    if keep_tail && scratch.len() > 0u64 {
+        w.rx.push_bytes(scratch.view_of())
+    }
+    reactor_scratch_reset(mut scratch)
+    if !keep_tail || w.rx.len() == 0u64 {
+        reactor_bytes_release(mut w.rx)
+    }
+}
+
 priv fn reactor_wire_clear(mut w: ReactorWire) {
-    w.rx.zeroize()
-    w.tx.zeroize()
+    reactor_bytes_release(mut w.rx)
+    reactor_bytes_release(mut w.tx)
     w.tx_at = 0u64
+}
+
+priv fn reactor_rx_needs_recv(rx: std.bytes.Bytes) -> bool {
+    match reactor_wire_record_len(rx, tls.Phase.Connected) {
+        .Ok(.Some(need)) => rx.len() < need,
+        .Ok(.None) => true,
+        // Let the caller enter `read`/`advance` immediately to report `RecordOverflow`.
+        .Err(_) => false,
+    }
 }
 
 priv fn ReactorWire.wants_write(w: ReactorWire) -> bool { w.tx_at < w.tx.len() }
@@ -392,14 +430,7 @@ priv fn ReactorWire.pending_write(w: ReactorWire) -> u64 {
     if w.tx_at < w.tx.len() { w.tx.len() - w.tx_at } else { 0u64 }
 }
 
-priv fn ReactorWire.needs_recv(w: ReactorWire) -> bool {
-    match reactor_wire_record_len(w.rx, tls.Phase.Connected) {
-        .Ok(.Some(need)) => w.rx.len() < need,
-        .Ok(.None) => true,
-        // Let the caller enter `read`/`advance` immediately to report `RecordOverflow`.
-        .Err(_) => false,
-    }
-}
+priv fn ReactorWire.needs_recv(w: ReactorWire) -> bool { reactor_rx_needs_recv(w.rx) }
 
 priv fn ReactorWire.drain(mut w: ReactorWire) -> Result<bool, tls.Error> needs { std.sys.Net } {
     while w.tx_at < w.tx.len() {
@@ -423,14 +454,35 @@ priv fn ReactorWire.drain(mut w: ReactorWire) -> Result<bool, tls.Error> needs {
             },
         }
     }
-    w.tx.clear()
+    reactor_bytes_release(mut w.tx)
     w.tx_at = 0u64
     Result.Ok(true)
 }
 
-priv fn ReactorWire.recv_more(mut w: ReactorWire) -> ReactorWireRecv needs { std.sys.Net } {
-    try {
-        let n: u64 = std.sys.Net.recv_upto(w.fd, mut w.rx, REACTOR_TLS_MAX_RECORD)?
+/// Bounds a single `recv_upto` so a partial record finishes inside one `REACTOR_TLS_MAX_RECORD`
+/// scratch allocation without growing it, while still allowing progress up to
+/// `REACTOR_TLS_MAX_RX_BUF` if a backend requests more than one record.
+priv fn reactor_wire_recv_limit(cur_len: u64) -> u64 {
+    let room: u64 = if cur_len < REACTOR_TLS_MAX_RX_BUF { REACTOR_TLS_MAX_RX_BUF - cur_len } else { 0u64 }
+    if cur_len < REACTOR_TLS_MAX_RECORD {
+        std.num.min<u64>(REACTOR_TLS_MAX_RECORD - cur_len, room)
+    } else {
+        std.num.min<u64>(REACTOR_TLS_MAX_RECORD, room)
+    }
+}
+
+/// Receives ciphertext through the shared `scratch` buffer so `w.rx` never reserves an idle
+/// `REACTOR_TLS_MAX_RECORD` block per connection.
+///
+/// Invariant: at most one of `w.rx` and `scratch` is non-empty on entry and exit. When `w.rx` is
+/// empty, bytes stay in `scratch` for zero-copy decoding; when `w.rx` already holds a partial
+/// record, only the newly received bytes are appended to `w.rx` and `scratch` is cleared.
+priv fn reactor_wire_recv_step(mut w: ReactorWire, mut scratch: std.bytes.Bytes) -> ReactorWireRecv needs { std.sys.Net } {
+    let use_wire: bool = w.rx.len() > 0u64
+    let cur_len: u64 = if use_wire { w.rx.len() } else { scratch.len() }
+    let limit: u64 = reactor_wire_recv_limit(cur_len)
+    let got: ReactorWireRecv = try {
+        let n: u64 = std.sys.Net.recv_upto(w.fd, mut scratch, limit)?
         if n == 0u64 { ReactorWireRecv.Eof } else { ReactorWireRecv.Got { n } }
     } catch {
         fault => {
@@ -441,6 +493,13 @@ priv fn ReactorWire.recv_more(mut w: ReactorWire) -> ReactorWireRecv needs { std
             }
         },
     }
+    if use_wire {
+        if got is ReactorWireRecv.Got { .. } {
+            w.rx.push_bytes(scratch.view_of())
+        }
+        scratch.clear()
+    }
+    got
 }
 
 priv fn ReactorWire.close(move w: ReactorWire) needs { std.sys.Net } {
@@ -502,19 +561,37 @@ pub fn ReactorTlsHandshake.close(move hs: ReactorTlsHandshake) needs { std.sys.N
 
 pub fn ReactorTlsHandshake.advance(move hs: ReactorTlsHandshake) -> ReactorTlsDrive
     needs { std.sys.Net, ClientTls } fails { tls.Error } {
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    defer scratch.zeroize()
+    reactor_tls_handshake_advance(move hs, mut scratch)?
+}
+
+priv fn reactor_tls_handshake_advance(move hs: ReactorTlsHandshake, mut scratch: std.bytes.Bytes) -> ReactorTlsDrive
+    needs { std.sys.Net, ClientTls } fails { tls.Error } {
+    scratch.clear()
+    defer reactor_scratch_reset(mut scratch)
     let no_io_steps: u64 = 0u64
     loop {
         if hs.wire.wants_write() {
             match hs.wire.drain() {
                 .Ok(true) => { no_io_steps = 0u64 },
-                .Ok(false) => return ReactorTlsDrive.Waiting { hs },
+                .Ok(false) => {
+                    reactor_wire_finish_rx(mut hs.wire, mut scratch, true)
+                    return ReactorTlsDrive.Waiting { hs }
+                },
                 .Err(err) => {
                     hs.close()
                     fail err.clone()
                 },
             }
         }
-        if reactor_wire_record_len(hs.wire.rx, tls.Phase.ServerHello) is .Err(err) {
+        let use_wire: bool = hs.wire.rx.len() > 0u64
+        let frame_res: Result<Option<u64>, tls.Error> = if use_wire {
+            reactor_wire_record_len(hs.wire.rx, tls.Phase.ServerHello)
+        } else {
+            reactor_wire_record_len(scratch, tls.Phase.ServerHello)
+        }
+        if frame_res is .Err(err) {
             hs.close()
             fail err
         }
@@ -524,12 +601,29 @@ pub fn ReactorTlsHandshake.advance(move hs: ReactorTlsHandshake) -> ReactorTlsDr
         }
         no_io_steps += 1u64
 
-        let before_rx: u64 = hs.wire.rx.len()
+        let before_rx: u64 = if use_wire { hs.wire.rx.len() } else { scratch.len() }
         let before_tx: u64 = hs.wire.tx.len()
-        let res: Result<ClientTlsStep, ClientTlsError> = try {
-            Result.Ok(ClientTls.step(hs.handle, mut hs.wire.rx, mut hs.wire.tx)?)
-        } catch {
-            err => Result.Err(err),
+        let res: Result<ClientTlsStep, ClientTlsError> = if use_wire {
+            try {
+                Result.Ok(ClientTls.step(hs.handle, mut hs.wire.rx, mut hs.wire.tx)?)
+            } catch {
+                err => Result.Err(err),
+            }
+        } else {
+            try {
+                Result.Ok(ClientTls.step(hs.handle, mut scratch, mut hs.wire.tx)?)
+            } catch {
+                err => Result.Err(err),
+            }
+        }
+        let after_rx: u64 = if use_wire { hs.wire.rx.len() } else { scratch.len() }
+        let after_needs_recv: bool = if use_wire {
+            reactor_rx_needs_recv(hs.wire.rx)
+        } else {
+            reactor_rx_needs_recv(scratch)
+        }
+        if use_wire && after_rx == 0u64 {
+            reactor_bytes_release(mut hs.wire.rx)
         }
         match res {
             .Err(err) => {
@@ -545,6 +639,7 @@ pub fn ReactorTlsHandshake.advance(move hs: ReactorTlsHandshake) -> ReactorTlsDr
                         fail err.clone()
                     }
                 }
+                reactor_wire_finish_rx(mut hs.wire, mut scratch, true)
                 let ReactorTlsHandshake { handle, wire } = move hs
                 return ReactorTlsDrive.Open {
                     stream: ReactorTlsStream {
@@ -560,19 +655,22 @@ pub fn ReactorTlsHandshake.advance(move hs: ReactorTlsHandshake) -> ReactorTlsDr
                 if hs.wire.tx.len() > before_tx {
                     continue
                 }
-                if hs.wire.rx.len() < before_rx && !hs.wire.needs_recv() {
+                if after_rx < before_rx && !after_needs_recv {
                     continue
                 }
-                if hs.wire.rx.len() >= REACTOR_TLS_MAX_RX_BUF {
+                if after_rx >= REACTOR_TLS_MAX_RX_BUF {
                     hs.close()
                     fail tls.Error.Protocol { rule: tls.Rule.RecordOverflow, at: tls.Phase.ServerHello }
                 }
-                match hs.wire.recv_more() {
+                match reactor_wire_recv_step(mut hs.wire, mut scratch) {
                     ReactorWireRecv.Got { .. } => {
                         no_io_steps = 0u64
                         continue
                     },
-                    ReactorWireRecv.Blocked => return ReactorTlsDrive.Waiting { hs },
+                    ReactorWireRecv.Blocked => {
+                        reactor_wire_finish_rx(mut hs.wire, mut scratch, true)
+                        return ReactorTlsDrive.Waiting { hs }
+                    },
                     ReactorWireRecv.Eof => {
                         hs.close()
                         fail tls.Error.Truncated { at: tls.Phase.ServerHello }
@@ -616,8 +714,11 @@ pub fn ReactorTlsStream.readable(s: ReactorTlsStream) -> u64 needs { std.sys.Net
 priv fn reactor_tls_read_inner(
     move s: ReactorTlsStream,
     mut plain: std.bytes.Bytes,
+    mut scratch: std.bytes.Bytes,
     allow_socket: bool,
 ) -> (ReactorTlsStream, tls.io.Flow) needs { std.sys.Net, ClientTls } {
+    scratch.clear()
+    defer reactor_scratch_reset(mut scratch)
     if !s.alive {
         return (s, tls.io.Flow.Failed { error: tls.Error.Protocol { rule: tls.Rule.SeqOverflow, at: tls.Phase.Connected } })
     }
@@ -636,18 +737,46 @@ priv fn reactor_tls_read_inner(
     }
     let handled: u64 = 0u64
     loop {
-        if reactor_wire_record_len(s.wire.rx, tls.Phase.Connected) is .Err(error) {
-            reactor_tls_fail_stream(mut s)
-            return (s, tls.io.Flow.Failed { error: error.clone() })
+        let use_wire: bool = s.wire.rx.len() > 0u64
+        let cur_len: u64 = if use_wire { s.wire.rx.len() } else { scratch.len() }
+        let frame_res: Result<Option<u64>, tls.Error> = if use_wire {
+            reactor_wire_record_len(s.wire.rx, tls.Phase.Connected)
+        } else {
+            reactor_wire_record_len(scratch, tls.Phase.Connected)
         }
-        if s.wire.rx.len() > 0u64 && !s.wire.needs_recv() {
-            let before_rx: u64 = s.wire.rx.len()
+        let has_full: bool = match frame_res {
+            .Err(error) => {
+                reactor_tls_fail_stream(mut s)
+                return (s, tls.io.Flow.Failed { error: error.clone() })
+            },
+            .Ok(.Some(need)) => cur_len >= need,
+            .Ok(.None) => false,
+        }
+        if has_full {
+            let before_rx: u64 = cur_len
             let before_tx: u64 = s.wire.tx.len()
             let before_plain: u64 = plain.len()
-            let res: Result<ClientTlsOpen, ClientTlsError> = try {
-                Result.Ok(ClientTls.open_record(s.handle, mut s.wire.rx, mut plain, mut s.wire.tx)?)
-            } catch {
-                err => Result.Err(err),
+            let res: Result<ClientTlsOpen, ClientTlsError> = if use_wire {
+                try {
+                    Result.Ok(ClientTls.open_record(s.handle, mut s.wire.rx, mut plain, mut s.wire.tx)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+            } else {
+                try {
+                    Result.Ok(ClientTls.open_record(s.handle, mut scratch, mut plain, mut s.wire.tx)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+            }
+            let after_rx: u64 = if use_wire { s.wire.rx.len() } else { scratch.len() }
+            let after_needs_recv: bool = if use_wire {
+                reactor_rx_needs_recv(s.wire.rx)
+            } else {
+                reactor_rx_needs_recv(scratch)
+            }
+            if use_wire && after_rx == 0u64 {
+                reactor_bytes_release(mut s.wire.rx)
             }
             match res {
                 .Err(err) => {
@@ -671,9 +800,10 @@ priv fn reactor_tls_read_inner(
                     match opened {
                         ClientTlsOpen.Data => {
                             if produced > 0u64 {
+                                reactor_wire_finish_rx(mut s.wire, mut scratch, true)
                                 return (s, tls.io.Flow.Moved { n: produced })
                             }
-                            if s.wire.rx.len() == before_rx && !queued_tx {
+                            if after_rx == before_rx && !queued_tx {
                                 reactor_tls_fail_stream(mut s)
                                 return (s, tls.io.Flow.Failed { error: tls.Error.Protocol { rule: tls.Rule.BadRecord, at: tls.Phase.Connected } })
                             }
@@ -686,14 +816,14 @@ priv fn reactor_tls_read_inner(
                         },
                         ClientTlsOpen.PeerClosed => {
                             s.peer_closed = true
-                            s.wire.rx.clear()
+                            reactor_wire_finish_rx(mut s.wire, mut scratch, false)
                             if produced > 0u64 {
                                 return (s, tls.io.Flow.Moved { n: produced })
                             }
                             return (s, tls.io.Flow.Ended)
                         },
                         ClientTlsOpen.Handled => {
-                            if s.wire.rx.len() == before_rx && !queued_tx {
+                            if after_rx == before_rx && !queued_tx {
                                 reactor_tls_fail_stream(mut s)
                                 return (s, tls.io.Flow.Failed { error: tls.Error.Protocol { rule: tls.Rule.BadRecord, at: tls.Phase.Connected } })
                             }
@@ -705,10 +835,10 @@ priv fn reactor_tls_read_inner(
                             continue
                         },
                         ClientTlsOpen.NeedMore => {
-                            if s.wire.rx.len() < before_rx && !s.wire.needs_recv() {
+                            if after_rx < before_rx && !after_needs_recv {
                                 continue
                             }
-                            if s.wire.rx.len() == before_rx && !queued_tx && !s.wire.needs_recv() {
+                            if after_rx == before_rx && !queued_tx && !after_needs_recv {
                                 reactor_tls_fail_stream(mut s)
                                 return (s, tls.io.Flow.Failed { error: tls.Error.Protocol { rule: tls.Rule.BadRecord, at: tls.Phase.Connected } })
                             }
@@ -718,15 +848,20 @@ priv fn reactor_tls_read_inner(
             }
         }
         if !allow_socket {
+            reactor_wire_finish_rx(mut s.wire, mut scratch, true)
             return (s, tls.io.Flow.Blocked)
         }
-        if s.wire.rx.len() >= REACTOR_TLS_MAX_RX_BUF {
+        let recv_len: u64 = if s.wire.rx.len() > 0u64 { s.wire.rx.len() } else { scratch.len() }
+        if recv_len >= REACTOR_TLS_MAX_RX_BUF {
             reactor_tls_fail_stream(mut s)
             return (s, tls.io.Flow.Failed { error: tls.Error.Protocol { rule: tls.Rule.RecordOverflow, at: tls.Phase.Connected } })
         }
-        match s.wire.recv_more() {
+        match reactor_wire_recv_step(mut s.wire, mut scratch) {
             ReactorWireRecv.Got { .. } => continue,
-            ReactorWireRecv.Blocked => return (s, tls.io.Flow.Blocked),
+            ReactorWireRecv.Blocked => {
+                reactor_wire_finish_rx(mut s.wire, mut scratch, true)
+                return (s, tls.io.Flow.Blocked)
+            },
             ReactorWireRecv.Eof => {
                 reactor_tls_fail_stream(mut s)
                 return (s, tls.io.Flow.Failed { error: tls.Error.Truncated { at: tls.Phase.Connected } })
@@ -739,14 +874,25 @@ priv fn reactor_tls_read_inner(
     }
 }
 
+priv fn reactor_tls_stream_read(
+    move s: ReactorTlsStream,
+    mut plain: std.bytes.Bytes,
+    mut scratch: std.bytes.Bytes,
+) -> (ReactorTlsStream, tls.io.Flow) needs { std.sys.Net, ClientTls } {
+    reactor_tls_read_inner(move s, mut plain, mut scratch, true)
+}
+
 pub fn ReactorTlsStream.read(move s: ReactorTlsStream, mut plain: std.bytes.Bytes) -> (ReactorTlsStream, tls.io.Flow)
     needs { std.sys.Net, ClientTls } {
-    reactor_tls_read_inner(move s, mut plain, true)
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    defer scratch.zeroize()
+    reactor_tls_read_inner(move s, mut plain, mut scratch, true)
 }
 
 pub fn ReactorTlsStream.read_buffered(move s: ReactorTlsStream, mut plain: std.bytes.Bytes) -> (ReactorTlsStream, tls.io.Flow)
     needs { std.sys.Net, ClientTls } {
-    reactor_tls_read_inner(move s, mut plain, false)
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    reactor_tls_read_inner(move s, mut plain, mut scratch, false)
 }
 
 pub fn ReactorTlsStream.write(move s: ReactorTlsStream, data: [u8]) -> (ReactorTlsStream, tls.io.Flow)
@@ -849,7 +995,7 @@ pub fn ReactorTlsStream.shutdown_write(move s: ReactorTlsStream) -> ReactorTlsSh
         if handle != 0u64 { ClientTls.close(handle) }
         false
     }
-    wire.rx.clear()
+    reactor_bytes_release(mut wire.rx)
     if !queued {
         wire.close()
         return ReactorTlsShutdown.Failed { error: tls.Error.Protocol { rule: tls.Rule.SeqOverflow, at: tls.Phase.Connected } }

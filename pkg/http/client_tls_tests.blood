@@ -1,0 +1,348 @@
+/// Unit tests for `ReactorWire` / `ReactorTlsHandshake` / `ReactorTlsStream` shared receive
+/// scratch buffering, TLS 1.2 record framing, zero cross-slot bleed, and buffer release on drain.
+namespace http
+
+/// Minimal pass-through `ClientTls` test backend framing raw 5-byte TLS records:
+/// - content type `0x16`: handshake; `step` expects one complete record and establishes (or fails
+///   when the first payload byte is `0xff`).
+/// - content type `0x17`: application data; copies payload verbatim to `plain` (or fails when the
+///   first payload byte is `0xff`).
+/// - content type `0x15`: `close_notify`; returns `PeerClosed`.
+priv layer CtFakeTls: ClientTls {
+    fn uses_platform_roots() -> bool { true }
+
+    fn open(
+        _host: ClientTlsHost,
+        _port: u16,
+        _alpn: [str],
+        _roots: ClientTlsRoots,
+        _seed: [u8; 32],
+        _now: std.time.Timestamp,
+    ) -> u64 fails { ClientTlsError } {
+        1u64
+    }
+
+    fn step(_handle: u64, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> ClientTlsStep fails { ClientTlsError } {
+        if rx.len() == 0u64 { return ClientTlsStep.NeedMore }
+        if rx.len() < 5u64 { return ClientTlsStep.NeedMore }
+        let v: [u8] = rx.view_of()
+        let body_len: u64 = (v[3u64].to_u64() << 8u64) | v[4u64].to_u64()
+        let total: u64 = 5u64 + body_len
+        if rx.len() < total { return ClientTlsStep.NeedMore }
+        if body_len > 0u64 && v[5u64] == 0xffu8 {
+            fail ClientTlsError.of(TlsErrorKind.Handshake)
+        }
+        rx.consume(total)
+        // Emit a small client Finished flight.
+        tx.push_bytes([0x16u8, 0x03u8, 0x03u8, 0x00u8, 0x02u8, 0x46u8, 0x4eu8])
+        ClientTlsStep.Established { alpn: Option.Some("http/1.1") }
+    }
+
+    fn open_record(
+        _handle: u64,
+        mut rx: std.bytes.Bytes,
+        mut plain: std.bytes.Bytes,
+        mut _tx: std.bytes.Bytes,
+    ) -> ClientTlsOpen fails { ClientTlsError } {
+        if rx.len() < 5u64 { return ClientTlsOpen.NeedMore }
+        let v: [u8] = rx.view_of()
+        let ctype: u8 = v[0u64]
+        let body_len: u64 = (v[3u64].to_u64() << 8u64) | v[4u64].to_u64()
+        let total: u64 = 5u64 + body_len
+        if rx.len() < total { return ClientTlsOpen.NeedMore }
+        if ctype == 0x15u8 {
+            rx.consume(total)
+            return ClientTlsOpen.PeerClosed
+        }
+        if body_len > 0u64 && v[5u64] == 0xffu8 {
+            // Leave bytes in `rx` on failure to verify the caller still clears shared scratch.
+            fail ClientTlsError.of(TlsErrorKind.Protocol)
+        }
+        plain.push_bytes(v[5u64..total])
+        rx.consume(total)
+        ClientTlsOpen.Data
+    }
+
+    fn seal_pair(_handle: u64, head: [u8], body: [u8], mut tx: std.bytes.Bytes) fails { ClientTlsError } {
+        let n: u64 = head.len() + body.len()
+        tx.push_byte(0x17u8)
+        tx.push_byte(0x03u8)
+        tx.push_byte(0x03u8)
+        tx.push_byte(((n >> 8u64) & 0xffu64).to_u8())
+        tx.push_byte((n & 0xffu64).to_u8())
+        tx.push_bytes(head)
+        tx.push_bytes(body)
+    }
+
+    fn close_notify(_handle: u64, mut tx: std.bytes.Bytes) -> bool {
+        tx.push_bytes([0x15u8, 0x03u8, 0x03u8, 0x00u8, 0x02u8, 0x01u8, 0x00u8])
+        true
+    }
+
+    fn close(_handle: u64) {}
+}
+
+priv fn ct_make_record(ctype: u8, payload: [u8]) -> std.bytes.Bytes {
+    let n: u64 = payload.len()
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5u64 + n)
+    b.push_byte(ctype)
+    b.push_byte(0x03u8)
+    b.push_byte(0x03u8)
+    b.push_byte(((n >> 8u64) & 0xffu64).to_u8())
+    b.push_byte((n & 0xffu64).to_u8())
+    b.push_bytes(payload)
+    b
+}
+
+priv fn ct_make_stream(move fd: std.os.Fd) -> ReactorTlsStream {
+    ReactorTlsStream {
+        handle: 1u64,
+        wire: reactor_wire_new(move fd),
+        alpn: Option.Some("http/1.1"),
+        alive: true,
+        peer_closed: false,
+    }
+}
+
+priv fn ct_send_all(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } {
+    let res = try std.sys.Net.send(fd, data)
+    assert res is .Ok(())
+}
+
+test "reactor TLS complete and coalesced reads retain zero idle rx capacity" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CtFakeTls } {
+        std.sim.TapeCtrl.seed(201)
+        let (listener, port) = outbound_listen_local()?
+        defer orc_close_fd(move listener)
+        let (client_fd, server_fd) = connect_nonblocking_pair(listener, port)?
+        defer orc_close_fd(move server_fd)
+
+        let stream = ct_make_stream(move client_fd)
+        let scratch = std.bytes.Bytes.new()
+        let plain = std.bytes.Bytes.new()
+
+        // 1. Single complete record: decoded directly from shared scratch, 0 per-conn rx cap.
+        let rec1 = ct_make_record(0x17u8, "hello-sse")
+        ct_send_all(server_fd, rec1.view_of())
+        let (s1, f1) = reactor_tls_stream_read(move stream, mut plain, mut scratch)
+        assert f1 == tls.io.Flow.Moved { n: 9u64 }
+        assert plain.view_of() == b"hello-sse"
+        assert s1.wire.rx.len() == 0u64
+        assert s1.wire.rx.cap() == 0u64
+        assert scratch.len() == 0u64
+        assert scratch.cap() <= REACTOR_TLS_MAX_RECORD
+
+        // 2. Two coalesced records: tail spills tightly into wire.rx, then releases back to 0.
+        let both = std.bytes.Bytes.new()
+        let r_a = ct_make_record(0x17u8, "one")
+        let r_b = ct_make_record(0x17u8, "two")
+        both.push_bytes(r_a.view_of())
+        both.push_bytes(r_b.view_of())
+        ct_send_all(server_fd, both.view_of())
+
+        plain.clear()
+        let (s2, f2) = reactor_tls_stream_read(move s1, mut plain, mut scratch)
+        assert f2 == tls.io.Flow.Moved { n: 3u64 }
+        assert plain.view_of() == b"one"
+        assert s2.wire.rx.len() == r_b.len()
+        assert s2.wire.rx.cap() < REACTOR_TLS_MAX_RECORD
+        assert scratch.len() == 0u64
+
+        plain.clear()
+        let (s3, f3) = s2.read_buffered(mut plain)
+        assert f3 == tls.io.Flow.Moved { n: 3u64 }
+        assert plain.view_of() == b"two"
+        assert s3.wire.rx.len() == 0u64
+        assert s3.wire.rx.cap() == 0u64
+
+        s3.close()
+        scratch.zeroize()
+    }
+}
+
+test "reactor TLS 1-byte split record spills tightly and releases rx capacity once complete" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CtFakeTls } {
+        std.sim.TapeCtrl.seed(202)
+        let (listener, port) = outbound_listen_local()?
+        defer orc_close_fd(move listener)
+        let (client_fd, server_fd) = connect_nonblocking_pair(listener, port)?
+        defer orc_close_fd(move server_fd)
+
+        let stream = ct_make_stream(move client_fd)
+        let scratch = std.bytes.Bytes.new()
+        let plain = std.bytes.Bytes.new()
+        let rec = ct_make_record(0x17u8, "split-payload")
+        let rv = rec.view_of()
+
+        ct_send_all(server_fd, rv[0u64..1u64])
+        let (s1, f1) = reactor_tls_stream_read(move stream, mut plain, mut scratch)
+        assert f1 == tls.io.Flow.Blocked
+        assert s1.wire.rx.len() == 1u64
+        assert s1.wire.rx.cap() < REACTOR_TLS_MAX_RECORD
+        assert scratch.len() == 0u64
+
+        ct_send_all(server_fd, rv[1u64..rv.len()])
+        let (s2, f2) = reactor_tls_stream_read(move s1, mut plain, mut scratch)
+        assert f2 == tls.io.Flow.Moved { n: 13u64 }
+        assert plain.view_of() == b"split-payload"
+        assert s2.wire.rx.len() == 0u64
+        assert s2.wire.rx.cap() == 0u64
+        assert scratch.len() == 0u64
+
+        s2.close()
+        scratch.zeroize()
+    }
+}
+
+test "reactor TLS preserves TLS 1.2 18437-byte record framing and rejects 18438" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CtFakeTls } {
+        std.sim.TapeCtrl.seed(203)
+        let (listener, port) = outbound_listen_local()?
+        defer orc_close_fd(move listener)
+        let (client_fd, server_fd) = connect_nonblocking_pair(listener, port)?
+        defer orc_close_fd(move server_fd)
+
+        let stream = ct_make_stream(move client_fd)
+        let scratch = std.bytes.Bytes.new()
+        let plain = std.bytes.Bytes.new()
+
+        // 18,432-byte payload -> 18,437-byte TLS 1.2 record (above TLS 1.3's 16,645-byte cap).
+        let payload = std.bytes.Bytes.zeroed(REACTOR_TLS_MAX_CIPHER)
+        let rec = ct_make_record(0x17u8, payload.view_of())
+        assert rec.len() == REACTOR_TLS_MAX_RECORD
+        let rv = rec.view_of()
+
+        // Split past TLS 1.3's max record size across two reads.
+        ct_send_all(server_fd, rv[0u64..17_000u64])
+        let (s1, f1) = reactor_tls_stream_read(move stream, mut plain, mut scratch)
+        assert f1 == tls.io.Flow.Blocked
+        assert s1.wire.rx.len() == 17_000u64
+        assert scratch.len() == 0u64
+        assert scratch.cap() <= REACTOR_TLS_MAX_RECORD
+
+        ct_send_all(server_fd, rv[17_000u64..rv.len()])
+        let (s2, f2) = reactor_tls_stream_read(move s1, mut plain, mut scratch)
+        assert f2 == tls.io.Flow.Moved { n: REACTOR_TLS_MAX_CIPHER }
+        assert plain.len() == REACTOR_TLS_MAX_CIPHER
+        assert s2.wire.rx.cap() == 0u64
+        assert scratch.len() == 0u64
+        assert scratch.cap() <= REACTOR_TLS_MAX_RECORD
+
+        // 18,433-byte payload (0x4801) must fail with RecordOverflow and leave scratch empty.
+        let bad_hdr: [u8; 5] = [0x17u8, 0x03u8, 0x03u8, 0x48u8, 0x01u8]
+        ct_send_all(server_fd, bad_hdr)
+        let (s3, f3) = reactor_tls_stream_read(move s2, mut plain, mut scratch)
+        assert f3 is tls.io.Flow.Failed { error: tls.Error.Protocol { rule: tls.Rule.RecordOverflow, .. } }
+        assert s3.wire.rx.cap() == 0u64
+        assert scratch.len() == 0u64
+
+        s3.close()
+        scratch.zeroize()
+    }
+}
+
+test "reactor TLS error and EOF leave shared scratch empty with no cross-slot bleed" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CtFakeTls } {
+        std.sim.TapeCtrl.seed(204)
+        let (listener, port) = outbound_listen_local()?
+        defer orc_close_fd(move listener)
+        let scratch = std.bytes.Bytes.new()
+
+        // 1. Stream open_record failure leaves unconsumed bytes in rx -> scratch must be cleared.
+        {
+            let (c_fd, s_fd) = connect_nonblocking_pair(listener, port)?
+            defer orc_close_fd(move s_fd)
+            let bad = ct_make_record(0x17u8, [0xffu8, 0x41u8, 0x42u8])
+            ct_send_all(s_fd, bad.view_of())
+            let plain = std.bytes.Bytes.new()
+            let (s, f) = reactor_tls_stream_read(ct_make_stream(move c_fd), mut plain, mut scratch)
+            assert f is tls.io.Flow.Failed { .. }
+            assert s.wire.rx.cap() == 0u64
+            assert scratch.len() == 0u64
+            s.close()
+        }
+
+        // 2. Stream EOF after a partial header -> scratch must be cleared.
+        {
+            let (c_fd, s_fd) = connect_nonblocking_pair(listener, port)?
+            ct_send_all(s_fd, [0x17u8, 0x03u8])
+            orc_close_fd(move s_fd)
+            let plain = std.bytes.Bytes.new()
+            let (s, f) = reactor_tls_stream_read(ct_make_stream(move c_fd), mut plain, mut scratch)
+            assert f is tls.io.Flow.Failed { error: tls.Error.Truncated { .. } }
+            assert s.wire.rx.cap() == 0u64
+            assert scratch.len() == 0u64
+            s.close()
+        }
+
+        // 3. Handshake failure (via `fail`) -> defer must still clear scratch.
+        {
+            let (c_fd, s_fd) = connect_nonblocking_pair(listener, port)?
+            defer orc_close_fd(move s_fd)
+            let bad_hs = ct_make_record(0x16u8, [0xffu8, 0x01u8])
+            ct_send_all(s_fd, bad_hs.view_of())
+            let hs = ReactorTlsHandshake { handle: 1u64, wire: reactor_wire_new(move c_fd) }
+            let res: Result<ReactorTlsDrive, tls.Error> = try reactor_tls_handshake_advance(move hs, mut scratch)
+            match move res {
+                .Err(_) => (),
+                .Ok(ReactorTlsDrive.Waiting { hs: rem }) => { rem.close(); assert false },
+                .Ok(ReactorTlsDrive.Open { stream: rem }) => { rem.close(); assert false },
+            }
+            assert scratch.len() == 0u64
+        }
+
+        // 4. Subsequent healthy slot reusing the same scratch sees only its own record.
+        {
+            let (c_fd, s_fd) = connect_nonblocking_pair(listener, port)?
+            defer orc_close_fd(move s_fd)
+            let ok = ct_make_record(0x17u8, "clean")
+            ct_send_all(s_fd, ok.view_of())
+            let plain = std.bytes.Bytes.new()
+            let (s, f) = reactor_tls_stream_read(ct_make_stream(move c_fd), mut plain, mut scratch)
+            assert f == tls.io.Flow.Moved { n: 5u64 }
+            assert plain.view_of() == b"clean"
+            assert s.wire.rx.cap() == 0u64
+            assert scratch.len() == 0u64
+            s.close()
+        }
+
+        scratch.zeroize()
+    }
+}
+
+test "reactor TLS releases tx on full drain and handshake leaves zero idle capacity" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CtFakeTls } {
+        std.sim.TapeCtrl.seed(205)
+        let (listener, port) = outbound_listen_local()?
+        defer orc_close_fd(move listener)
+        let (client_fd, server_fd) = connect_nonblocking_pair(listener, port)?
+        defer orc_close_fd(move server_fd)
+
+        let scratch = std.bytes.Bytes.new()
+        let hs_rec = ct_make_record(0x16u8, "SH")
+        ct_send_all(server_fd, hs_rec.view_of())
+        let hs = ReactorTlsHandshake { handle: 1u64, wire: reactor_wire_new(move client_fd) }
+        let driven = reactor_tls_handshake_advance(move hs, mut scratch)?
+        let stream: ReactorTlsStream = match move driven {
+            ReactorTlsDrive.Open { stream } => stream,
+            ReactorTlsDrive.Waiting { hs: rem } => {
+                rem.close()
+                assert false
+                return
+            },
+        }
+        assert stream.wire.rx.cap() == 0u64
+        assert stream.wire.tx.cap() == 0u64
+        assert scratch.len() == 0u64
+
+        // write_pair seals into tx and drains immediately -> tx capacity released back to 0.
+        let body = std.bytes.Bytes.zeroed(4096u64)
+        let (s1, wf) = stream.write_pair("POST / HTTP/1.1\r\n\r\n", body.view_of())
+        assert wf == tls.io.Flow.Moved { n: 19u64 + 4096u64 }
+        assert !s1.wants_write()
+        assert s1.wire.tx.cap() == 0u64
+
+        s1.close()
+        scratch.zeroize()
+    }
+}
