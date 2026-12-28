@@ -1,16 +1,19 @@
 /* Minimal C11 memory-BIO shim for pkg/tls/openssl (OpenSSL 3.0+, TLS 1.3 client only).
  *
- * Isolation and safety properties:
+ * Isolation and ownership properties:
  * - Suppresses implicit OpenSSL config loading via OPENSSL_init_crypto(OPENSSL_INIT_NO_LOAD_CONFIG)
  *   before creating any context (OpenSSL 3.0's SSL_CTX_new_ex otherwise opens OPENSSL_CONF or the
  *   system openssl.cnf on first init). Never calls OPENSSL_init_ssl, OSSL_LIB_CTX_load_config,
  *   SSL_CTX_set_default_verify_paths, or X509_STORE_set_default_paths*.
  * - Creates one OSSL_LIB_CTX per provider context with only the "default" provider loaded, and one
  *   SSL_CTX per connection with an explicit X509_STORE populated solely by add_anchor.
- * - Exposes only generation-checked (slot, gen) handles (gen skips 0 and retires at UINT32_MAX).
- *   g_lock guards only handle-table and refcount metadata and is never held across OpenSSL calls.
+ * - Returns opaque heap pointers owned exclusively by live.blood's mutex-guarded SlotMap, which
+ *   enforces handle generations, single-caller exclusion per connection, deferred close, and
+ *   context teardown only after every connection and in-flight open finishes.
  * - Never retains borrowed caller slice pointers past return, never prints, and never aborts/exits.
- * - Clears the thread-local OpenSSL error queue on entry and before exit of every OpenSSL call.
+ * - Clears the thread-local OpenSSL error queue on entry and calls ERR_clear_error followed by
+ *   OPENSSL_thread_stop_ex on every exit path that touches a non-default OSSL_LIB_CTX so persistent
+ *   worker threads may safely outlive a provider scope.
  */
 
 #ifndef _POSIX_C_SOURCE
@@ -18,7 +21,6 @@
 #endif
 
 #include <limits.h>
-#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -53,8 +55,6 @@ enum {
 
     STATUS_ERR_INVALID_ARG = -1,
     STATUS_ERR_NOMEM = -2,
-    STATUS_ERR_HANDLE = -3,
-    STATUS_ERR_BUSY = -4,
     STATUS_ERR_STATE = -5,
     STATUS_ERR_BUF_TOO_SMALL = -6,
     STATUS_ERR_TLS = -7
@@ -137,14 +137,10 @@ enum {
     STATE_FAILED = 4
 };
 
-#define NO_SLOT UINT32_MAX
-#define RECORD_HEADER_LEN 5u
 #define MAX_PLAIN_RECORD 16384u
-#define MAX_CIPHER_RECORD (MAX_PLAIN_RECORD + 256u)
 #define MAX_WRITE_CHUNK (MAX_PLAIN_RECORD * 64u)
 #define MAX_DNS_LEN 253u
 #define MAX_ALPN_PROTO_LEN 255u
-#define MAX_ALPN_WIRE_LEN 0xfffdu
 #define MAX_CERT_LIST_BYTES 65536L
 /* Matches pkg/tls X509_MAX_DEPTH = 8 (1 leaf + up to 7 intermediates below the anchor). */
 #define MAX_VERIFY_DEPTH 7
@@ -153,16 +149,9 @@ enum {
 static const char TLS13_CIPHERSUITES[] =
     "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256";
 static const char TLS13_GROUPS[] = "X25519:P-256:P-384";
-static const uint16_t DEFAULT_SIG_CODES[MAX_SIG_SCHEMES] = {
-    0x0403u, 0x0503u, 0x0807u,
-    0x0804u, 0x0805u, 0x0806u,
-    0x0809u, 0x080au, 0x080bu
-};
-
-typedef struct {
-    uint32_t slot;
-    uint32_t gen;
-} raw_handle;
+/* Matches tls.SIG_CERT_ONLY (RFC 8446 section 4.2.3): offered for certificate signatures only;
+ * OpenSSL and map_peer_sig_scheme both reject RSASSA-PKCS1-v1_5 in TLS 1.3 CertificateVerify. */
+static const char CERT_ONLY_SIGALGS[] = ":rsa_pkcs1_sha256:rsa_pkcs1_sha384:rsa_pkcs1_sha512";
 
 typedef struct {
     uint32_t kind;
@@ -191,20 +180,19 @@ typedef struct {
     uint32_t peer_closed;
 } raw_open_out;
 
-_Static_assert(sizeof(raw_handle) == 8u, "raw_handle ABI size");
+_Static_assert(sizeof(void *) <= sizeof(uint64_t), "opaque handle fits in u64");
 _Static_assert(sizeof(raw_error) == 16u, "raw_error ABI size");
 _Static_assert(sizeof(raw_step_out) == 40u, "raw_step_out ABI size");
 _Static_assert(offsetof(raw_step_out, suite_code) == 32u, "raw_step_out suite_code offset");
 _Static_assert(sizeof(raw_open_out) == 32u, "raw_open_out ABI size");
 
-typedef struct {
+typedef struct blood_tls_ctx {
     OSSL_LIB_CTX *libctx;
     OSSL_PROVIDER *default_prov;
-    uint64_t refs;
-} tls_ctx;
+} blood_tls_ctx;
 
-typedef struct {
-    tls_ctx *ctx;
+typedef struct blood_tls_conn {
+    OSSL_LIB_CTX *libctx; /* borrowed from owning blood_tls_ctx; outlives this connection */
     SSL_CTX *ssl_ctx;
     SSL *ssl;
     BIO *rbio; /* owned by ssl once SSL_set_bio runs */
@@ -215,28 +203,15 @@ typedef struct {
     uint8_t verify_depth;
     uint8_t rx_alert_seen;
     uint8_t rx_alert_code;
+    uint8_t saw_app_data;
     uint8_t peer_closed;
     uint8_t state;
-} tls_conn;
+} blood_tls_conn;
 
-typedef struct {
-    void *ptr;
-    uint32_t gen;
-    uint32_t next_free;
-    uint8_t busy;
-    uint8_t closing;
-    uint8_t retired;
-} handle_slot;
-
-typedef struct {
-    handle_slot *slots;
-    uint32_t cap;
-    uint32_t free_head;
-} handle_table;
-
-static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-static handle_table g_ctxs = { NULL, 0u, NO_SLOT };
-static handle_table g_conns = { NULL, 0u, NO_SLOT };
+static void leave_libctx(OSSL_LIB_CTX *libctx) {
+    ERR_clear_error();
+    if (libctx != NULL) OPENSSL_thread_stop_ex(libctx);
+}
 
 static void set_proto_err(raw_error *err, uint32_t rule, uint32_t phase) {
     if (err == NULL) return;
@@ -266,107 +241,23 @@ static void clear_err(raw_error *err) {
     if (err != NULL) memset(err, 0, sizeof(*err));
 }
 
-/* Caller holds g_lock. */
-static handle_slot *table_lookup(handle_table *t, uint32_t slot, uint32_t gen) {
-    if (gen == 0u || slot >= t->cap) return NULL;
-    handle_slot *s = &t->slots[slot];
-    if (s->retired || s->gen != gen || s->ptr == NULL || s->closing) return NULL;
-    return s;
-}
-
-/* Caller holds g_lock. */
-static int table_insert(handle_table *t, void *ptr, raw_handle *out) {
-    if (t->free_head == NO_SLOT) {
-        if (t->cap >= NO_SLOT) return 0;
-        uint32_t new_cap = (t->cap == 0u) ? 16u
-            : (t->cap > NO_SLOT / 2u ? NO_SLOT : t->cap * 2u);
-        size_t alloc_count = (size_t)new_cap;
-        if (alloc_count > SIZE_MAX / sizeof(handle_slot)) return 0;
-        handle_slot *grown = realloc(t->slots, alloc_count * sizeof(handle_slot));
-        if (grown == NULL) return 0;
-        t->slots = grown;
-        for (uint32_t i = t->cap; i < new_cap; i++) {
-            memset(&t->slots[i], 0, sizeof(handle_slot));
-            t->slots[i].gen = 1u;
-            t->slots[i].next_free = (i + 1u < new_cap) ? (i + 1u) : NO_SLOT;
-        }
-        t->free_head = t->cap;
-        t->cap = new_cap;
-    }
-    uint32_t idx = t->free_head;
-    handle_slot *s = &t->slots[idx];
-    t->free_head = s->next_free;
-    s->ptr = ptr;
-    s->next_free = NO_SLOT;
-    s->busy = 0u;
-    s->closing = 0u;
-    out->slot = idx;
-    out->gen = s->gen;
-    return 1;
-}
-
-/* Caller holds g_lock. Zeroes the slot, skips gen 0, and retires on UINT32_MAX. */
-static void table_retire_or_free(handle_table *t, uint32_t idx) {
-    handle_slot *s = &t->slots[idx];
-    uint32_t gen = s->gen;
-    memset(s, 0, sizeof(*s));
-    if (gen == 0u || gen == UINT32_MAX) {
-        s->gen = 0u;
-        s->next_free = NO_SLOT;
-        s->retired = 1u;
-    } else {
-        s->gen = gen + 1u;
-        s->next_free = t->free_head;
-        t->free_head = idx;
-    }
-}
-
-static void ctx_destroy(tls_ctx *ctx) {
+static void ctx_destroy(blood_tls_ctx *ctx) {
     if (ctx == NULL) return;
+    /* Stop per-thread state (such as DRBGs) while the provider is still loaded, then again
+     * right before freeing libctx in case unloading touched thread-local state. */
+    leave_libctx(ctx->libctx);
     if (ctx->default_prov != NULL) (void)OSSL_PROVIDER_unload(ctx->default_prov);
-    if (ctx->libctx != NULL) OSSL_LIB_CTX_free(ctx->libctx);
+    if (ctx->libctx != NULL) {
+        leave_libctx(ctx->libctx);
+        OSSL_LIB_CTX_free(ctx->libctx);
+    }
+    ERR_clear_error();
     OPENSSL_cleanse(ctx, sizeof(*ctx));
     free(ctx);
 }
 
-static void ctx_unref(tls_ctx *ctx) {
-    if (ctx == NULL) return;
-    int destroy = 0;
-    if (pthread_mutex_lock(&g_lock) != 0) return;
-    if (ctx->refs > 0u) {
-        ctx->refs -= 1u;
-        destroy = (ctx->refs == 0u);
-    }
-    (void)pthread_mutex_unlock(&g_lock);
-    if (destroy) ctx_destroy(ctx);
-}
-
-static int32_t ctx_retain(uint32_t slot, uint32_t gen, tls_ctx **out) {
-    *out = NULL;
-    if (pthread_mutex_lock(&g_lock) != 0) return STATUS_ERR_HANDLE;
-    handle_slot *s = table_lookup(&g_ctxs, slot, gen);
-    int32_t rc = STATUS_ERR_HANDLE;
-    if (s != NULL) {
-        if (s->busy) {
-            rc = STATUS_ERR_BUSY;
-        } else {
-            tls_ctx *ctx = (tls_ctx *)s->ptr;
-            if (ctx->refs < UINT64_MAX) {
-                ctx->refs += 1u;
-                *out = ctx;
-                rc = STATUS_OK;
-            } else {
-                rc = STATUS_ERR_NOMEM;
-            }
-        }
-    }
-    (void)pthread_mutex_unlock(&g_lock);
-    return rc;
-}
-
-static void conn_destroy(tls_conn *c) {
+static void conn_destroy(blood_tls_conn *c) {
     if (c == NULL) return;
-    tls_ctx *ctx = c->ctx;
     if (c->wbio != NULL) (void)BIO_reset(c->wbio);
     if (c->ssl != NULL) SSL_free(c->ssl);
     if (c->ssl_ctx != NULL) SSL_CTX_free(c->ssl_ctx);
@@ -376,45 +267,6 @@ static void conn_destroy(tls_conn *c) {
     }
     OPENSSL_cleanse(c, sizeof(*c));
     free(c);
-    ctx_unref(ctx);
-}
-
-static int32_t conn_acquire(uint32_t slot, uint32_t gen, tls_conn **out) {
-    *out = NULL;
-    if (pthread_mutex_lock(&g_lock) != 0) return STATUS_ERR_HANDLE;
-    handle_slot *s = table_lookup(&g_conns, slot, gen);
-    int32_t rc = STATUS_ERR_HANDLE;
-    if (s != NULL) {
-        if (s->busy) {
-            rc = STATUS_ERR_BUSY;
-        } else {
-            s->busy = 1u;
-            *out = (tls_conn *)s->ptr;
-            rc = STATUS_OK;
-        }
-    }
-    (void)pthread_mutex_unlock(&g_lock);
-    return rc;
-}
-
-static void conn_release(uint32_t slot, uint32_t gen) {
-    tls_conn *to_free = NULL;
-    if (pthread_mutex_lock(&g_lock) != 0) return;
-    if (gen != 0u && slot < g_conns.cap) {
-        handle_slot *s = &g_conns.slots[slot];
-        if (!s->retired && s->gen == gen && s->ptr != NULL) {
-            s->busy = 0u;
-            if (s->closing) {
-                to_free = (tls_conn *)s->ptr;
-                table_retire_or_free(&g_conns, slot);
-            }
-        }
-    }
-    (void)pthread_mutex_unlock(&g_lock);
-    if (to_free != NULL) {
-        conn_destroy(to_free);
-        ERR_clear_error();
-    }
 }
 
 static int fits_time_t(int64_t secs, time_t *out) {
@@ -432,66 +284,49 @@ static int fits_time_t(int64_t secs, time_t *out) {
     return 1;
 }
 
-static int validate_alpn_wire(const uint8_t *alpn, size_t len) {
-    if (len == 0u) return 1;
-    if (alpn == NULL || len > MAX_ALPN_WIRE_LEN || len > (size_t)UINT_MAX) return 0;
-    size_t off = 0u;
-    while (off < len) {
-        size_t plen = (size_t)alpn[off];
-        if (plen == 0u || plen > len - off - 1u) return 0;
-        off += 1u + plen;
-    }
-    return 1;
-}
-
 static int alpn_wire_contains(const uint8_t *wire, size_t wire_len,
                               const uint8_t *proto, size_t proto_len) {
     size_t off = 0u;
     while (off < wire_len) {
         size_t plen = (size_t)wire[off];
+        if (plen > wire_len - off - 1u) return 0;
         if (plen == proto_len && memcmp(wire + off + 1u, proto, plen) == 0) return 1;
         off += 1u + plen;
     }
     return 0;
 }
 
-static const char *sig_code_name(uint16_t code, unsigned int *bit_out) {
+static const char *sig_code_name(uint16_t code) {
     switch (code) {
-        case 0x0403u: *bit_out = 0u; return "ecdsa_secp256r1_sha256";
-        case 0x0503u: *bit_out = 1u; return "ecdsa_secp384r1_sha384";
-        case 0x0807u: *bit_out = 2u; return "ed25519";
-        case 0x0804u: *bit_out = 3u; return "rsa_pss_rsae_sha256";
-        case 0x0805u: *bit_out = 4u; return "rsa_pss_rsae_sha384";
-        case 0x0806u: *bit_out = 5u; return "rsa_pss_rsae_sha512";
-        case 0x0809u: *bit_out = 6u; return "rsa_pss_pss_sha256";
-        case 0x080au: *bit_out = 7u; return "rsa_pss_pss_sha384";
-        case 0x080bu: *bit_out = 8u; return "rsa_pss_pss_sha512";
+        case 0x0403u: return "ecdsa_secp256r1_sha256";
+        case 0x0503u: return "ecdsa_secp384r1_sha384";
+        case 0x0807u: return "ed25519";
+        case 0x0804u: return "rsa_pss_rsae_sha256";
+        case 0x0805u: return "rsa_pss_rsae_sha384";
+        case 0x0806u: return "rsa_pss_rsae_sha512";
+        case 0x0809u: return "rsa_pss_pss_sha256";
+        case 0x080au: return "rsa_pss_pss_sha384";
+        case 0x080bu: return "rsa_pss_pss_sha512";
         default: return NULL;
     }
 }
 
 static int format_sigalgs(const uint16_t *codes, size_t count, char *buf, size_t cap) {
-    if (count == 0u) {
-        codes = DEFAULT_SIG_CODES;
-        count = MAX_SIG_SCHEMES;
-    } else if (codes == NULL || count > MAX_SIG_SCHEMES) {
-        return 0;
-    }
-    unsigned int seen = 0u;
+    if (codes == NULL || count == 0u || count > MAX_SIG_SCHEMES) return 0;
     size_t pos = 0u;
     for (size_t i = 0u; i < count; i++) {
-        unsigned int bit = 0u;
-        const char *name = sig_code_name(codes[i], &bit);
-        if (name == NULL || (seen & (1u << bit)) != 0u) return 0;
-        seen |= (1u << bit);
+        const char *name = sig_code_name(codes[i]);
+        if (name == NULL) return 0;
         size_t nlen = strlen(name);
-        size_t need = nlen + (i > 0u ? 1u : 0u) + 1u;
-        if (need > cap - pos) return 0;
+        size_t need = nlen + (i > 0u ? 1u : 0u);
+        if (need >= cap - pos) return 0;
         if (i > 0u) buf[pos++] = ':';
         memcpy(buf + pos, name, nlen);
         pos += nlen;
     }
-    buf[pos] = '\0';
+    size_t suffix_len = sizeof(CERT_ONLY_SIGALGS) - 1u;
+    if (suffix_len + 1u > cap - pos) return 0;
+    memcpy(buf + pos, CERT_ONLY_SIGALGS, suffix_len + 1u);
     return 1;
 }
 
@@ -500,7 +335,7 @@ static int verify_record_cb(int preverify_ok, X509_STORE_CTX *xctx) {
     if (!preverify_ok && xctx != NULL) {
         int idx = SSL_get_ex_data_X509_STORE_CTX_idx();
         SSL *ssl = (idx >= 0) ? (SSL *)X509_STORE_CTX_get_ex_data(xctx, idx) : NULL;
-        tls_conn *c = (ssl != NULL) ? (tls_conn *)SSL_get_app_data(ssl) : NULL;
+        blood_tls_conn *c = (ssl != NULL) ? (blood_tls_conn *)SSL_get_app_data(ssl) : NULL;
         if (c != NULL) {
             int depth = X509_STORE_CTX_get_error_depth(xctx);
             c->verify_err = X509_STORE_CTX_get_error(xctx);
@@ -512,7 +347,7 @@ static int verify_record_cb(int preverify_ok, X509_STORE_CTX *xctx) {
 
 static void info_alert_cb(const SSL *ssl, int where, int ret) {
     if ((where & SSL_CB_READ_ALERT) != SSL_CB_READ_ALERT || ssl == NULL) return;
-    tls_conn *c = (tls_conn *)SSL_get_app_data(ssl);
+    blood_tls_conn *c = (blood_tls_conn *)SSL_get_app_data(ssl);
     if (c == NULL) return;
     int level = (ret >> 8) & 0xff;
     int desc = ret & 0xff;
@@ -523,7 +358,20 @@ static void info_alert_cb(const SSL *ssl, int where, int ret) {
     }
 }
 
-static uint32_t current_phase(const tls_conn *c, uint32_t fallback) {
+/* Marks authenticated inbound TLS 1.3 application-data records so empty ones report STATUS_DATA. */
+static void msg_record_cb(int write_p, int version, int content_type,
+                          const void *buf, size_t len, SSL *ssl, void *arg) {
+    (void)version;
+    (void)arg;
+    if (write_p == 0 && content_type == SSL3_RT_INNER_CONTENT_TYPE &&
+        len == 1u && buf != NULL && ssl != NULL &&
+        ((const uint8_t *)buf)[0] == SSL3_RT_APPLICATION_DATA) {
+        blood_tls_conn *c = (blood_tls_conn *)SSL_get_app_data(ssl);
+        if (c != NULL) c->saw_app_data = 1u;
+    }
+}
+
+static uint32_t current_phase(const blood_tls_conn *c, uint32_t fallback) {
     if (c->state == STATE_ESTABLISHED) return PHASE_CONNECTED;
     switch (SSL_get_state(c->ssl)) {
         case TLS_ST_BEFORE:
@@ -701,7 +549,8 @@ static uint32_t map_ssl_reason(int reason, uint32_t phase) {
     }
 }
 
-static void capture_ssl_error(const tls_conn *c, int ssl_err, uint32_t fallback, raw_error *err) {
+static void capture_ssl_error(const blood_tls_conn *c, int ssl_err,
+                              uint32_t fallback, raw_error *err) {
     uint32_t phase = current_phase(c, fallback);
     int ssl_reason = 0;
     unsigned long code = 0;
@@ -741,29 +590,6 @@ static void capture_ssl_error(const tls_conn *c, int ssl_err, uint32_t fallback,
         return;
     }
     set_proto_err(err, map_ssl_reason(ssl_reason, phase), phase);
-}
-
-/* Returns bytes to feed for the next TLS record: 0 if partial, 5 if invalid header, else whole. */
-static size_t next_record_len(const uint8_t *rx, size_t rx_len,
-                              int *bad_hdr, uint32_t *bad_rule) {
-    *bad_hdr = 0;
-    *bad_rule = RULE_BAD_RECORD;
-    if (rx_len < RECORD_HEADER_LEN) return 0u;
-    uint8_t kind = rx[0];
-    size_t body = ((size_t)rx[3] << 8) | (size_t)rx[4];
-    size_t max_body = (kind == 23u) ? MAX_CIPHER_RECORD : MAX_PLAIN_RECORD;
-    if (kind < 20u || kind > 23u || (body == 0u && kind != 23u)) {
-        *bad_hdr = 1;
-        *bad_rule = RULE_BAD_RECORD;
-        return RECORD_HEADER_LEN;
-    }
-    if (body > max_body) {
-        *bad_hdr = 1;
-        *bad_rule = RULE_RECORD_OVERFLOW;
-        return RECORD_HEADER_LEN;
-    }
-    if (rx_len - RECORD_HEADER_LEN < body) return 0u;
-    return RECORD_HEADER_LEN + body;
 }
 
 static int asn1_time_to_unix(const ASN1_TIME *t, int64_t *out) {
@@ -829,7 +655,7 @@ static uint16_t map_peer_sig_scheme(SSL *ssl, const X509 *leaf) {
     return 0u;
 }
 
-static int extract_peer_info(tls_conn *c, uint8_t *alpn_out, size_t alpn_cap,
+static int extract_peer_info(blood_tls_conn *c, uint8_t *alpn_out, size_t alpn_cap,
                              raw_step_out *out, raw_error *err) {
     if (SSL_version(c->ssl) != TLS1_3_VERSION) {
         set_proto_err(err, RULE_VERSION_DOWNGRADE, PHASE_SERVER_HELLO);
@@ -920,7 +746,7 @@ static int extract_peer_info(tls_conn *c, uint8_t *alpn_out, size_t alpn_cap,
     return 1;
 }
 
-static int ssl_write_all(tls_conn *c, const uint8_t *data, size_t len, raw_error *err) {
+static int ssl_write_all(blood_tls_conn *c, const uint8_t *data, size_t len, raw_error *err) {
     size_t off = 0u;
     while (off < len) {
         size_t chunk = len - off;
@@ -939,72 +765,43 @@ static int ssl_write_all(tls_conn *c, const uint8_t *data, size_t len, raw_error
     return 1;
 }
 
-int32_t blood_tls_ctx_new(raw_handle *out) {
-    if (out == NULL) return STATUS_ERR_INVALID_ARG;
-    out->slot = 0u;
-    out->gen = 0u;
+blood_tls_ctx *blood_tls_ctx_new(void) {
     if (OPENSSL_init_crypto(OPENSSL_INIT_NO_LOAD_CONFIG, NULL) != 1) {
         ERR_clear_error();
-        return STATUS_ERR_TLS;
+        return NULL;
     }
     ERR_clear_error();
-    tls_ctx *ctx = calloc(1u, sizeof(*ctx));
+    blood_tls_ctx *ctx = calloc(1u, sizeof(*ctx));
     if (ctx == NULL) {
         ERR_clear_error();
-        return STATUS_ERR_NOMEM;
+        return NULL;
     }
-    ctx->refs = 1u;
     ctx->libctx = OSSL_LIB_CTX_new();
     if (ctx->libctx == NULL) {
         ctx_destroy(ctx);
-        ERR_clear_error();
-        return STATUS_ERR_TLS;
+        return NULL;
     }
     ctx->default_prov = OSSL_PROVIDER_load(ctx->libctx, "default");
     if (ctx->default_prov == NULL) {
         ctx_destroy(ctx);
-        ERR_clear_error();
-        return STATUS_ERR_TLS;
+        return NULL;
     }
-    int inserted = 0;
-    if (pthread_mutex_lock(&g_lock) == 0) {
-        inserted = table_insert(&g_ctxs, ctx, out);
-        (void)pthread_mutex_unlock(&g_lock);
-    }
-    if (!inserted) {
-        ctx_destroy(ctx);
-        ERR_clear_error();
-        return STATUS_ERR_NOMEM;
-    }
-    ERR_clear_error();
-    return STATUS_OK;
+    leave_libctx(ctx->libctx);
+    return ctx;
 }
 
-void blood_tls_ctx_free(uint32_t slot, uint32_t gen) {
-    tls_ctx *ctx = NULL;
-    if (pthread_mutex_lock(&g_lock) != 0) return;
-    handle_slot *s = table_lookup(&g_ctxs, slot, gen);
-    if (s != NULL) {
-        ctx = (tls_ctx *)s->ptr;
-        table_retire_or_free(&g_ctxs, slot);
-    }
-    (void)pthread_mutex_unlock(&g_lock);
-    if (ctx != NULL) {
-        ERR_clear_error();
-        ctx_unref(ctx);
-        ERR_clear_error();
-    }
+void blood_tls_ctx_free(blood_tls_ctx *ctx) {
+    if (ctx == NULL) return;
+    ctx_destroy(ctx);
 }
 
 static int configure_server_name(SSL *ssl, X509_VERIFY_PARAM *param,
                                  uint32_t name_kind, const uint8_t *name, size_t name_len) {
+    if (name == NULL) return 0;
     X509_VERIFY_PARAM_set_hostflags(
         param, X509_CHECK_FLAG_NEVER_CHECK_SUBJECT | X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
     if (name_kind == NAME_KIND_DNS) {
-        if (name == NULL || name_len == 0u || name_len > MAX_DNS_LEN ||
-            memchr(name, '\0', name_len) != NULL) {
-            return 0;
-        }
+        if (name_len == 0u || name_len > MAX_DNS_LEN) return 0;
         char host[MAX_DNS_LEN + 1u];
         memcpy(host, name, name_len);
         host[name_len] = '\0';
@@ -1013,83 +810,65 @@ static int configure_server_name(SSL *ssl, X509_VERIFY_PARAM *param,
         OPENSSL_cleanse(host, name_len + 1u);
         return ok;
     }
-    if (name_kind == NAME_KIND_IP4) {
-        /* RFC 6066: never send SNI for IP literals. */
-        return name != NULL && name_len == 4u &&
-               X509_VERIFY_PARAM_set1_ip(param, name, 4u) == 1;
+    /* RFC 6066: never send SNI for IP literals. */
+    if (name_kind == NAME_KIND_IP4 && name_len == 4u) {
+        return X509_VERIFY_PARAM_set1_ip(param, name, 4u) == 1;
     }
-    if (name_kind == NAME_KIND_IP6) {
-        return name != NULL && name_len == 16u &&
-               X509_VERIFY_PARAM_set1_ip(param, name, 16u) == 1;
+    if (name_kind == NAME_KIND_IP6 && name_len == 16u) {
+        return X509_VERIFY_PARAM_set1_ip(param, name, 16u) == 1;
     }
     return 0;
 }
 
-int32_t blood_tls_conn_new(uint32_t ctx_slot, uint32_t ctx_gen,
-                           uint32_t name_kind, const uint8_t *name, size_t name_len,
-                           const uint8_t *alpn_wire, size_t alpn_len,
-                           const uint16_t *sig_codes, size_t sig_count,
-                           int64_t now_secs, raw_handle *out, raw_error *err) {
+blood_tls_conn *blood_tls_conn_new(blood_tls_ctx *ctx,
+                                   uint32_t name_kind, const uint8_t *name, size_t name_len,
+                                   const uint8_t *alpn_wire, size_t alpn_len,
+                                   const uint16_t *sig_codes, size_t sig_count,
+                                   int64_t now_secs, raw_error *err) {
     clear_err(err);
-    if (out == NULL) return STATUS_ERR_INVALID_ARG;
-    out->slot = 0u;
-    out->gen = 0u;
-
+    if (ctx == NULL || ctx->libctx == NULL) {
+        set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CLIENT_HELLO);
+        return NULL;
+    }
     time_t check_time = 0;
-    char sigalgs[256];
-    if (!fits_time_t(now_secs, &check_time) ||
-        !validate_alpn_wire(alpn_wire, alpn_len) ||
+    char sigalgs[320];
+    if (name == NULL ||
+        (alpn_len > 0u && (alpn_wire == NULL || alpn_len > (size_t)UINT_MAX)) ||
+        !fits_time_t(now_secs, &check_time) ||
         !format_sigalgs(sig_codes, sig_count, sigalgs, sizeof(sigalgs))) {
         set_proto_err(err, RULE_ILLEGAL_PARAMETER, PHASE_CLIENT_HELLO);
-        return STATUS_ERR_INVALID_ARG;
-    }
-    if ((name_kind == NAME_KIND_DNS &&
-         (name == NULL || name_len == 0u || name_len > MAX_DNS_LEN ||
-          memchr(name, '\0', name_len) != NULL)) ||
-        (name_kind == NAME_KIND_IP4 && (name == NULL || name_len != 4u)) ||
-        (name_kind == NAME_KIND_IP6 && (name == NULL || name_len != 16u)) ||
-        name_kind > NAME_KIND_IP6) {
-        set_proto_err(err, RULE_ILLEGAL_PARAMETER, PHASE_CLIENT_HELLO);
-        return STATUS_ERR_INVALID_ARG;
+        return NULL;
     }
 
-    tls_ctx *ctx = NULL;
-    int32_t rc = ctx_retain(ctx_slot, ctx_gen, &ctx);
-    if (rc != STATUS_OK) {
-        set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CLIENT_HELLO);
-        return rc;
-    }
-
+    OSSL_LIB_CTX *libctx = ctx->libctx;
     ERR_clear_error();
-    tls_conn *c = calloc(1u, sizeof(*c));
-    if (c == NULL) {
-        ctx_unref(ctx);
-        set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CLIENT_HELLO);
-        ERR_clear_error();
-        return STATUS_ERR_NOMEM;
-    }
-    c->ctx = ctx;
+    uint32_t fail_rule = RULE_INTERNAL_ERROR;
+    blood_tls_conn *c = calloc(1u, sizeof(*c));
+    if (c == NULL) goto fail;
+    c->libctx = libctx;
     c->verify_err = X509_V_OK;
     c->state = STATE_INIT;
 
     if (alpn_len > 0u) {
         c->alpn_wire = malloc(alpn_len);
-        if (c->alpn_wire == NULL) { rc = STATUS_ERR_NOMEM; goto fail; }
+        if (c->alpn_wire == NULL) goto fail;
         memcpy(c->alpn_wire, alpn_wire, alpn_len);
         c->alpn_len = alpn_len;
     }
 
-    c->ssl_ctx = SSL_CTX_new_ex(ctx->libctx, NULL, TLS_client_method());
-    if (c->ssl_ctx == NULL) { rc = STATUS_ERR_TLS; goto fail; }
+    c->ssl_ctx = SSL_CTX_new_ex(libctx, NULL, TLS_client_method());
+    if (c->ssl_ctx == NULL) goto fail;
     if (SSL_CTX_get_security_level(c->ssl_ctx) < 2) {
         SSL_CTX_set_security_level(c->ssl_ctx, 2);
     }
     if (SSL_CTX_set_min_proto_version(c->ssl_ctx, TLS1_3_VERSION) != 1 ||
         SSL_CTX_set_max_proto_version(c->ssl_ctx, TLS1_3_VERSION) != 1 ||
         SSL_CTX_set_ciphersuites(c->ssl_ctx, TLS13_CIPHERSUITES) != 1 ||
-        SSL_CTX_set1_groups_list(c->ssl_ctx, TLS13_GROUPS) != 1 ||
-        SSL_CTX_set1_sigalgs_list(c->ssl_ctx, sigalgs) != 1) {
-        rc = STATUS_ERR_TLS;
+        SSL_CTX_set1_groups_list(c->ssl_ctx, TLS13_GROUPS) != 1) {
+        goto fail;
+    }
+    if (SSL_CTX_set1_sigalgs_list(c->ssl_ctx, sigalgs) != 1) {
+        fail_rule = RULE_ILLEGAL_PARAMETER;
         goto fail;
     }
     /* No session caching or resumption; TLS 1.3 NewSessionTicket records are discarded. */
@@ -1101,27 +880,24 @@ int32_t blood_tls_conn_new(uint32_t ctx_slot, uint32_t ctx_gen,
     SSL_CTX_set_verify_depth(c->ssl_ctx, MAX_VERIFY_DEPTH);
 
     c->ssl = SSL_new(c->ssl_ctx);
-    if (c->ssl == NULL) { rc = STATUS_ERR_TLS; goto fail; }
-    if (SSL_set_app_data(c->ssl, c) != 1) { rc = STATUS_ERR_TLS; goto fail; }
+    if (c->ssl == NULL || SSL_set_app_data(c->ssl, c) != 1) goto fail;
     SSL_set_info_callback(c->ssl, info_alert_cb);
+    SSL_set_msg_callback(c->ssl, msg_record_cb);
     SSL_set_connect_state(c->ssl);
 
     X509_VERIFY_PARAM *param = SSL_get0_param(c->ssl);
-    if (param == NULL ||
-        !configure_server_name(c->ssl, param, name_kind, name, name_len)) {
-        rc = STATUS_ERR_INVALID_ARG;
+    if (param == NULL || !configure_server_name(c->ssl, param, name_kind, name, name_len)) {
+        fail_rule = RULE_ILLEGAL_PARAMETER;
         goto fail;
     }
     X509_VERIFY_PARAM_set_time(param, check_time);
     if (X509_VERIFY_PARAM_set_flags(
             param, X509_V_FLAG_USE_CHECK_TIME | X509_V_FLAG_PARTIAL_CHAIN |
                    X509_V_FLAG_TRUSTED_FIRST) != 1) {
-        rc = STATUS_ERR_TLS;
         goto fail;
     }
-    if (alpn_len > 0u &&
-        SSL_set_alpn_protos(c->ssl, alpn_wire, (unsigned int)alpn_len) != 0) {
-        rc = STATUS_ERR_INVALID_ARG;
+    if (alpn_len > 0u && SSL_set_alpn_protos(c->ssl, alpn_wire, (unsigned int)alpn_len) != 0) {
+        fail_rule = RULE_ILLEGAL_PARAMETER;
         goto fail;
     }
 
@@ -1130,7 +906,6 @@ int32_t blood_tls_conn_new(uint32_t ctx_slot, uint32_t ctx_gen,
     if (rbio == NULL || wbio == NULL) {
         BIO_free(rbio);
         BIO_free(wbio);
-        rc = STATUS_ERR_NOMEM;
         goto fail;
     }
     (void)BIO_set_mem_eof_return(rbio, -1);
@@ -1138,44 +913,35 @@ int32_t blood_tls_conn_new(uint32_t ctx_slot, uint32_t ctx_gen,
     c->rbio = rbio;
     c->wbio = wbio;
 
-    int inserted = 0;
-    if (pthread_mutex_lock(&g_lock) == 0) {
-        inserted = table_insert(&g_conns, c, out);
-        (void)pthread_mutex_unlock(&g_lock);
-    }
-    if (!inserted) { rc = STATUS_ERR_NOMEM; goto fail; }
-
-    ERR_clear_error();
-    return STATUS_OK;
+    leave_libctx(libctx);
+    return c;
 
 fail:
-    set_proto_err(err, rc == STATUS_ERR_INVALID_ARG ? RULE_ILLEGAL_PARAMETER : RULE_INTERNAL_ERROR,
-                  PHASE_CLIENT_HELLO);
+    set_proto_err(err, fail_rule, PHASE_CLIENT_HELLO);
     conn_destroy(c);
-    ERR_clear_error();
-    return rc;
+    leave_libctx(libctx);
+    return NULL;
 }
 
-int32_t blood_tls_conn_add_anchor(uint32_t slot, uint32_t gen,
+int32_t blood_tls_conn_add_anchor(blood_tls_conn *c,
                                   const uint8_t *der, size_t der_len, raw_error *err) {
     clear_err(err);
+    if (c == NULL) {
+        set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CLIENT_HELLO);
+        return STATUS_ERR_INVALID_ARG;
+    }
     if (der == NULL || der_len == 0u || der_len > (size_t)LONG_MAX) {
         set_cert_err(err, CERT_BAD_ENCODING, 0u);
         return STATUS_ERR_INVALID_ARG;
     }
-    tls_conn *c = NULL;
-    int32_t rc = conn_acquire(slot, gen, &c);
-    if (rc != STATUS_OK) {
-        set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CLIENT_HELLO);
-        return rc;
-    }
     ERR_clear_error();
+    int32_t rc = STATUS_OK;
     if (c->state != STATE_INIT) {
         set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CLIENT_HELLO);
         rc = STATUS_ERR_STATE;
         goto done;
     }
-    X509 *cert = X509_new_ex(c->ctx->libctx, NULL);
+    X509 *cert = X509_new_ex(c->libctx, NULL);
     if (cert == NULL) {
         set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CLIENT_HELLO);
         rc = STATUS_ERR_NOMEM;
@@ -1206,31 +972,26 @@ int32_t blood_tls_conn_add_anchor(uint32_t slot, uint32_t gen,
         }
     }
     X509_free(cert);
-    rc = STATUS_OK;
 
 done:
-    ERR_clear_error();
-    conn_release(slot, gen);
+    leave_libctx(c->libctx);
     return rc;
 }
 
-int32_t blood_tls_conn_step(uint32_t slot, uint32_t gen,
-                            const uint8_t *rx, size_t rx_len,
+/* Feeds at most one caller-framed record (or offending 5-byte header) and runs SSL_do_handshake. */
+int32_t blood_tls_conn_step(blood_tls_conn *c,
+                            const uint8_t *rec, size_t rec_len,
                             uint8_t *alpn_out, size_t alpn_cap,
                             raw_step_out *out, raw_error *err) {
     clear_err(err);
-    if (out == NULL || (rx_len > 0u && rx == NULL) || (alpn_cap > 0u && alpn_out == NULL)) {
+    if (c == NULL || out == NULL || (rec_len > 0u && rec == NULL) ||
+        (alpn_cap > 0u && alpn_out == NULL)) {
         set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CLIENT_HELLO);
         return STATUS_ERR_INVALID_ARG;
     }
     memset(out, 0, sizeof(*out));
-    tls_conn *c = NULL;
-    int32_t rc = conn_acquire(slot, gen, &c);
-    if (rc != STATUS_OK) {
-        set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CLIENT_HELLO);
-        return rc;
-    }
     ERR_clear_error();
+    int32_t rc = STATUS_NEED_MORE;
     if (c->state == STATE_INIT) {
         c->state = STATE_HANDSHAKING;
     } else if (c->state != STATE_HANDSHAKING) {
@@ -1240,86 +1001,69 @@ int32_t blood_tls_conn_step(uint32_t slot, uint32_t gen,
         goto done;
     }
 
-    size_t consumed = 0u;
-    int bad_hdr = 0;
-    uint32_t bad_rule = RULE_BAD_RECORD;
-    for (;;) {
-        ERR_clear_error();
-        int hr = SSL_do_handshake(c->ssl);
-        if (hr == 1) {
-            if (!extract_peer_info(c, alpn_out, alpn_cap, out, err)) {
-                (void)BIO_reset(c->wbio);
-                c->state = STATE_FAILED;
-                rc = STATUS_ERR_TLS;
-            } else {
-                if (c->alpn_wire != NULL) {
-                    OPENSSL_cleanse(c->alpn_wire, c->alpn_len);
-                    free(c->alpn_wire);
-                    c->alpn_wire = NULL;
-                    c->alpn_len = 0u;
-                }
-                c->state = STATE_ESTABLISHED;
-                /* Leave wbio buffered so the caller checks the deny set before draining. */
-                rc = STATUS_ESTABLISHED;
-            }
-            break;
-        }
-        int se = SSL_get_error(c->ssl, hr);
-        if (se == SSL_ERROR_WANT_WRITE) {
-            OSSL_HANDSHAKE_STATE st = SSL_get_state(c->ssl);
-            if (st == TLS_ST_CW_CERT || st == TLS_ST_CW_CERT_VRFY || st == TLS_ST_CW_FINISHED) {
-                (void)BIO_reset(c->wbio);
-                c->state = STATE_FAILED;
-                set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_FINISHED);
-                rc = STATUS_ERR_TLS;
-            } else {
-                rc = STATUS_NEED_MORE;
-            }
-            break;
-        }
-        if (se != SSL_ERROR_WANT_READ) {
-            capture_ssl_error(c, se, PHASE_SERVER_HELLO, err);
-            c->state = STATE_FAILED;
-            rc = STATUS_ERR_TLS;
-            break;
-        }
-        if (bad_hdr) {
-            set_proto_err(err, bad_rule, current_phase(c, PHASE_SERVER_HELLO));
-            c->state = STATE_FAILED;
-            rc = STATUS_ERR_TLS;
-            break;
-        }
-        size_t rem = rx_len - consumed;
-        if (rem == 0u) { rc = STATUS_NEED_MORE; break; }
-        size_t take = next_record_len(rx + consumed, rem, &bad_hdr, &bad_rule);
-        if (take == 0u) { rc = STATUS_NEED_MORE; break; }
+    if (rec_len > 0u) {
         size_t written = 0u;
-        if (BIO_write_ex(c->rbio, rx + consumed, take, &written) != 1 || written != take) {
-            consumed += written;
+        if (BIO_write_ex(c->rbio, rec, rec_len, &written) != 1 || written != rec_len) {
+            out->consumed = (uint64_t)written;
             set_proto_err(err, RULE_INTERNAL_ERROR, current_phase(c, PHASE_SERVER_HELLO));
             c->state = STATE_FAILED;
             rc = STATUS_ERR_TLS;
-            break;
+            goto finish;
         }
-        consumed += written;
+        out->consumed = (uint64_t)written;
     }
-    out->consumed = (uint64_t)consumed;
+
+    ERR_clear_error();
+    int hr = SSL_do_handshake(c->ssl);
+    if (hr == 1) {
+        if (!extract_peer_info(c, alpn_out, alpn_cap, out, err)) {
+            (void)BIO_reset(c->wbio);
+            c->state = STATE_FAILED;
+            rc = STATUS_ERR_TLS;
+        } else {
+            if (c->alpn_wire != NULL) {
+                OPENSSL_cleanse(c->alpn_wire, c->alpn_len);
+                free(c->alpn_wire);
+                c->alpn_wire = NULL;
+                c->alpn_len = 0u;
+            }
+            c->state = STATE_ESTABLISHED;
+            /* Leave wbio buffered so the caller checks the deny set before draining. */
+            rc = STATUS_ESTABLISHED;
+        }
+    } else {
+        int se = SSL_get_error(c->ssl, hr);
+        if (se == SSL_ERROR_WANT_READ) {
+            if (err != NULL) err->phase = current_phase(c, PHASE_SERVER_HELLO);
+            rc = STATUS_NEED_MORE;
+        } else if (se == SSL_ERROR_WANT_WRITE) {
+            (void)BIO_reset(c->wbio);
+            c->state = STATE_FAILED;
+            set_proto_err(err, RULE_INTERNAL_ERROR, current_phase(c, PHASE_FINISHED));
+            rc = STATUS_ERR_TLS;
+        } else {
+            capture_ssl_error(c, se, PHASE_SERVER_HELLO, err);
+            c->state = STATE_FAILED;
+            rc = STATUS_ERR_TLS;
+        }
+    }
+
+finish:
     out->tx_pending = (uint64_t)BIO_ctrl_pending(c->wbio);
 
 done:
-    ERR_clear_error();
-    conn_release(slot, gen);
+    leave_libctx(c->libctx);
     return rc;
 }
 
-int32_t blood_tls_conn_chain_cert(uint32_t slot, uint32_t gen, uint32_t index,
+int32_t blood_tls_conn_chain_cert(blood_tls_conn *c, uint32_t index,
                                   uint8_t *out, size_t out_cap, uint64_t *need_len) {
-    if (need_len == NULL || (out_cap > 0u && out == NULL)) return STATUS_ERR_INVALID_ARG;
+    if (c == NULL || need_len == NULL || (out_cap > 0u && out == NULL)) {
+        return STATUS_ERR_INVALID_ARG;
+    }
     *need_len = 0u;
-    tls_conn *c = NULL;
-    int32_t rc = conn_acquire(slot, gen, &c);
-    if (rc != STATUS_OK) return rc;
     ERR_clear_error();
+    int32_t rc = STATUS_OK;
     if (c->state != STATE_ESTABLISHED) { rc = STATUS_ERR_STATE; goto done; }
     STACK_OF(X509) *chain = SSL_get0_verified_chain(c->ssl);
     int count = (chain != NULL) ? sk_X509_num(chain) : 0;
@@ -1335,28 +1079,24 @@ int32_t blood_tls_conn_chain_cert(uint32_t slot, uint32_t gen, uint32_t index,
     rc = (w == n) ? STATUS_OK : STATUS_ERR_TLS;
 
 done:
-    ERR_clear_error();
-    conn_release(slot, gen);
+    leave_libctx(c->libctx);
     return rc;
 }
 
-int32_t blood_tls_conn_open_record(uint32_t slot, uint32_t gen,
-                                   const uint8_t *rx, size_t rx_len,
+/* Feeds at most one caller-framed record (or offending 5-byte header) unless data is buffered. */
+int32_t blood_tls_conn_open_record(blood_tls_conn *c,
+                                   const uint8_t *rec, size_t rec_len,
                                    uint8_t *plain_out, size_t plain_cap,
                                    raw_open_out *out, raw_error *err) {
     clear_err(err);
-    if (out == NULL || plain_out == NULL || plain_cap == 0u || (rx_len > 0u && rx == NULL)) {
+    if (c == NULL || out == NULL || plain_out == NULL || plain_cap == 0u ||
+        (rec_len > 0u && rec == NULL)) {
         set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CONNECTED);
         return STATUS_ERR_INVALID_ARG;
     }
     memset(out, 0, sizeof(*out));
-    tls_conn *c = NULL;
-    int32_t rc = conn_acquire(slot, gen, &c);
-    if (rc != STATUS_OK) {
-        set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CONNECTED);
-        return rc;
-    }
     ERR_clear_error();
+    int32_t rc = STATUS_OK;
     if (c->state != STATE_ESTABLISHED) {
         set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CONNECTED);
         rc = STATUS_ERR_STATE;
@@ -1365,21 +1105,18 @@ int32_t blood_tls_conn_open_record(uint32_t slot, uint32_t gen,
 
     size_t wbio_before = BIO_ctrl_pending(c->wbio);
     int had_buffered = (SSL_has_pending(c->ssl) != 0) || (BIO_ctrl_pending(c->rbio) > 0u);
-    int bad_hdr = 0;
-    uint32_t bad_rule = RULE_BAD_RECORD;
     size_t fed = 0u;
     if (!had_buffered) {
         if (c->peer_closed) {
             rc = STATUS_PEER_CLOSED;
             goto finish;
         }
-        size_t take = (rx_len > 0u) ? next_record_len(rx, rx_len, &bad_hdr, &bad_rule) : 0u;
-        if (take == 0u) {
+        if (rec_len == 0u) {
             rc = STATUS_NEED_MORE;
             goto finish;
         }
         size_t written = 0u;
-        if (BIO_write_ex(c->rbio, rx, take, &written) != 1 || written != take) {
+        if (BIO_write_ex(c->rbio, rec, rec_len, &written) != 1 || written != rec_len) {
             out->consumed = (uint64_t)written;
             set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CONNECTED);
             c->state = STATE_FAILED;
@@ -1392,6 +1129,7 @@ int32_t blood_tls_conn_open_record(uint32_t slot, uint32_t gen,
 
     size_t read_cap = (plain_cap < MAX_PLAIN_RECORD) ? plain_cap : MAX_PLAIN_RECORD;
     size_t read_n = 0u;
+    c->saw_app_data = 0u;
     ERR_clear_error();
     int rr = SSL_read_ex(c->ssl, plain_out, read_cap, &read_n);
     if (rr == 1) {
@@ -1404,30 +1142,29 @@ int32_t blood_tls_conn_open_record(uint32_t slot, uint32_t gen,
             c->peer_closed = 1u;
             rc = STATUS_PEER_CLOSED;
         } else if (se == SSL_ERROR_WANT_READ || se == SSL_ERROR_WANT_WRITE) {
-            if (bad_hdr) {
-                set_proto_err(err, bad_rule, PHASE_CONNECTED);
-                c->state = STATE_FAILED;
-                rc = STATUS_ERR_TLS;
-            } else {
-                int kut = SSL_get_key_update_type(c->ssl);
-                rc = STATUS_OK;
-                if (kut != SSL_KEY_UPDATE_NONE) {
-                    /* OpenSSL queues a peer-requested KeyUpdate until the next write; flush now. */
-                    ERR_clear_error();
-                    int kr = SSL_key_update(c->ssl, kut);
-                    int hr = (kr == 1) ? SSL_do_handshake(c->ssl) : 0;
-                    if (kr != 1 || hr != 1) {
-                        int ke = SSL_get_error(c->ssl, kr == 1 ? hr : kr);
-                        capture_ssl_error(c, ke, PHASE_CONNECTED, err);
-                        c->state = STATE_FAILED;
-                        rc = STATUS_ERR_TLS;
-                    }
+            int kut = SSL_get_key_update_type(c->ssl);
+            if (kut != SSL_KEY_UPDATE_NONE) {
+                /* OpenSSL queues a peer-requested KeyUpdate until the next write; flush now. */
+                ERR_clear_error();
+                int kr = SSL_key_update(c->ssl, kut);
+                int hr = (kr == 1) ? SSL_do_handshake(c->ssl) : 0;
+                if (kr != 1 || hr != 1) {
+                    int ke = SSL_get_error(c->ssl, kr == 1 ? hr : kr);
+                    capture_ssl_error(c, ke, PHASE_CONNECTED, err);
+                    c->state = STATE_FAILED;
+                    rc = STATUS_ERR_TLS;
                 }
-                if (rc == STATUS_OK) {
-                    int drained_buf = had_buffered && SSL_has_pending(c->ssl) == 0 &&
-                                      BIO_ctrl_pending(c->rbio) == 0u;
-                    rc = (fed > 0u || BIO_ctrl_pending(c->wbio) > wbio_before || drained_buf)
-                        ? STATUS_HANDLED : STATUS_NEED_MORE;
+            }
+            if (rc == STATUS_OK) {
+                int rbio_empty = (BIO_ctrl_pending(c->rbio) == 0u);
+                int drained_buf = had_buffered && SSL_has_pending(c->ssl) == 0 && rbio_empty;
+                if (se == SSL_ERROR_WANT_READ && read_n == 0u && c->saw_app_data && rbio_empty) {
+                    out->plain_len = 0u;
+                    rc = STATUS_DATA;
+                } else if (fed > 0u || BIO_ctrl_pending(c->wbio) > wbio_before || drained_buf) {
+                    rc = STATUS_HANDLED;
+                } else {
+                    rc = STATUS_NEED_MORE;
                 }
             }
         } else {
@@ -1443,29 +1180,23 @@ finish:
     out->peer_closed = c->peer_closed;
 
 done:
-    ERR_clear_error();
-    conn_release(slot, gen);
+    leave_libctx(c->libctx);
     return rc;
 }
 
-int32_t blood_tls_conn_seal_pair(uint32_t slot, uint32_t gen,
+int32_t blood_tls_conn_seal_pair(blood_tls_conn *c,
                                  const uint8_t *head, size_t head_len,
                                  const uint8_t *body, size_t body_len,
                                  uint64_t *tx_pending, raw_error *err) {
     clear_err(err);
-    if (tx_pending == NULL || (head_len > 0u && head == NULL) ||
+    if (c == NULL || tx_pending == NULL || (head_len > 0u && head == NULL) ||
         (body_len > 0u && body == NULL)) {
         set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CONNECTED);
         return STATUS_ERR_INVALID_ARG;
     }
     *tx_pending = 0u;
-    tls_conn *c = NULL;
-    int32_t rc = conn_acquire(slot, gen, &c);
-    if (rc != STATUS_OK) {
-        set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CONNECTED);
-        return rc;
-    }
     ERR_clear_error();
+    int32_t rc = STATUS_OK;
     if (c->state != STATE_ESTABLISHED) {
         set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CONNECTED);
         rc = STATUS_ERR_STATE;
@@ -1488,26 +1219,20 @@ int32_t blood_tls_conn_seal_pair(uint32_t slot, uint32_t gen,
     rc = ok ? STATUS_OK : STATUS_ERR_TLS;
 
 done:
-    ERR_clear_error();
-    conn_release(slot, gen);
+    leave_libctx(c->libctx);
     return rc;
 }
 
-int32_t blood_tls_conn_update_keys(uint32_t slot, uint32_t gen, uint32_t request,
+int32_t blood_tls_conn_update_keys(blood_tls_conn *c, uint32_t request,
                                    uint64_t *tx_pending, raw_error *err) {
     clear_err(err);
-    if (tx_pending == NULL || request > 1u) {
+    if (c == NULL || tx_pending == NULL || request > 1u) {
         set_proto_err(err, RULE_ILLEGAL_PARAMETER, PHASE_CONNECTED);
         return STATUS_ERR_INVALID_ARG;
     }
     *tx_pending = 0u;
-    tls_conn *c = NULL;
-    int32_t rc = conn_acquire(slot, gen, &c);
-    if (rc != STATUS_OK) {
-        set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CONNECTED);
-        return rc;
-    }
     ERR_clear_error();
+    int32_t rc = STATUS_OK;
     if (c->state != STATE_ESTABLISHED) {
         set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CONNECTED);
         rc = STATUS_ERR_STATE;
@@ -1521,29 +1246,24 @@ int32_t blood_tls_conn_update_keys(uint32_t slot, uint32_t gen, uint32_t request
         capture_ssl_error(c, se, PHASE_CONNECTED, err);
         c->state = STATE_FAILED;
         rc = STATUS_ERR_TLS;
-    } else {
-        rc = STATUS_OK;
     }
     *tx_pending = (uint64_t)BIO_ctrl_pending(c->wbio);
 
 done:
-    ERR_clear_error();
-    conn_release(slot, gen);
+    leave_libctx(c->libctx);
     return rc;
 }
 
-int32_t blood_tls_conn_take_tx(uint32_t slot, uint32_t gen,
+int32_t blood_tls_conn_take_tx(blood_tls_conn *c,
                                uint8_t *out, size_t out_cap,
                                uint64_t *read_out, uint64_t *rem_out) {
-    if (read_out == NULL || rem_out == NULL || (out_cap > 0u && out == NULL)) {
+    if (c == NULL || read_out == NULL || rem_out == NULL || (out_cap > 0u && out == NULL)) {
         return STATUS_ERR_INVALID_ARG;
     }
     *read_out = 0u;
     *rem_out = 0u;
-    tls_conn *c = NULL;
-    int32_t rc = conn_acquire(slot, gen, &c);
-    if (rc != STATUS_OK) return rc;
     ERR_clear_error();
+    int32_t rc = STATUS_OK;
     size_t pending = BIO_ctrl_pending(c->wbio);
     if (pending > 0u && out_cap > 0u) {
         size_t want = (pending < out_cap) ? pending : out_cap;
@@ -1555,25 +1275,18 @@ int32_t blood_tls_conn_take_tx(uint32_t slot, uint32_t gen,
         *read_out = (uint64_t)got;
     }
     *rem_out = (uint64_t)BIO_ctrl_pending(c->wbio);
-    rc = STATUS_OK;
 
 done:
-    ERR_clear_error();
-    conn_release(slot, gen);
+    leave_libctx(c->libctx);
     return rc;
 }
 
-int32_t blood_tls_conn_shutdown(uint32_t slot, uint32_t gen, uint64_t *tx_pending) {
-    if (tx_pending == NULL) return STATUS_ERR_INVALID_ARG;
+int32_t blood_tls_conn_shutdown(blood_tls_conn *c, uint64_t *tx_pending) {
+    if (c == NULL || tx_pending == NULL) return STATUS_ERR_INVALID_ARG;
     *tx_pending = 0u;
-    tls_conn *c = NULL;
-    int32_t rc = conn_acquire(slot, gen, &c);
-    if (rc != STATUS_OK) return rc;
     ERR_clear_error();
-    if (c->state != STATE_ESTABLISHED) {
-        rc = STATUS_OK;
-        goto done;
-    }
+    int32_t rc = STATUS_OK;
+    if (c->state != STATE_ESTABLISHED) goto done;
     int sr = SSL_shutdown(c->ssl);
     if (sr >= 0 && (SSL_get_shutdown(c->ssl) & SSL_SENT_SHUTDOWN) != 0) {
         c->state = STATE_CLOSED;
@@ -1581,31 +1294,17 @@ int32_t blood_tls_conn_shutdown(uint32_t slot, uint32_t gen, uint64_t *tx_pendin
         rc = STATUS_SHUTDOWN_SENT;
     } else {
         c->state = STATE_FAILED;
-        rc = STATUS_OK;
     }
 
 done:
-    ERR_clear_error();
-    conn_release(slot, gen);
+    leave_libctx(c->libctx);
     return rc;
 }
 
-void blood_tls_conn_free(uint32_t slot, uint32_t gen) {
-    tls_conn *to_free = NULL;
-    if (pthread_mutex_lock(&g_lock) != 0) return;
-    handle_slot *s = table_lookup(&g_conns, slot, gen);
-    if (s != NULL) {
-        if (s->busy) {
-            s->closing = 1u;
-        } else {
-            to_free = (tls_conn *)s->ptr;
-            table_retire_or_free(&g_conns, slot);
-        }
-    }
-    (void)pthread_mutex_unlock(&g_lock);
-    if (to_free != NULL) {
-        ERR_clear_error();
-        conn_destroy(to_free);
-        ERR_clear_error();
-    }
+void blood_tls_conn_free(blood_tls_conn *c) {
+    if (c == NULL) return;
+    OSSL_LIB_CTX *libctx = c->libctx;
+    ERR_clear_error();
+    conn_destroy(c);
+    leave_libctx(libctx);
 }

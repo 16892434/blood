@@ -257,15 +257,22 @@ priv fn make_p256_hs(fx: P256Fixture) -> tls.ServerHandshake fails { tls.ServerC
     make_server_hs([fx.leaf_der.clone()], tls.ServerKey.p256(fx.leaf_key)?, [], [], [], [])?
 }
 
-priv fn make_ed_hs(chain: EdChain) -> tls.ServerHandshake fails { tls.ServerConfigError } {
+priv fn make_ed_hs_names(
+    chain: EdChain,
+    move names: Vec<str>,
+) -> tls.ServerHandshake fails { tls.ServerConfigError } {
     make_server_hs(
         [chain.leaf_der.clone(), chain.inter_der.clone()],
         tls.ServerKey.ed25519(chain.leaf_seed),
-        ["example.test"],
+        move names,
         [],
         [],
         [],
     )?
+}
+
+priv fn make_ed_hs(chain: EdChain) -> tls.ServerHandshake fails { tls.ServerConfigError } {
+    make_ed_hs_names(chain, ["example.test"])?
 }
 
 priv fn expect_open_err(
@@ -285,7 +292,7 @@ priv fn expect_open_err(
 }
 
 priv fn claim_err(
-    state: view std.sync.Mutex<std.SlotMap<ConnSlot>>,
+    state: view std.sync.Mutex<LiveState>,
     issuer: tls.Conn.Issuer,
     c: tls.Conn,
     at: tls.Phase,
@@ -308,38 +315,64 @@ priv fn read_be16(bytes: [u8], at: u64) -> u64 {
     (bytes[at].to_u64() << 8) | bytes[at + 1].to_u64()
 }
 
-/// Returns `Some(true)` if the first TLS record is a ClientHello carrying `server_name` (0x0000),
-/// `Some(false)` if it is a ClientHello without `server_name`, and `None` if malformed.
-priv fn client_hello_has_sni(wire: [u8]) -> Option<bool> {
-    if wire.len() < 44 || wire[0] != 22 || wire[5] != 1 { return .None }
+@derive(Copy)
+priv enum ExtSpan {
+    Malformed,
+    Absent,
+    Found { start: u64, end: u64 },
+}
+
+/// Locates extension `want` inside the first TLS record's ClientHello.
+priv fn client_hello_ext(wire: [u8], want: u64) -> ExtSpan {
+    if wire.len() < 44 || wire[0] != 22 || wire[5] != 1 { return .Malformed }
     let rec_len = read_be16(wire, 3)
-    if wire.len() < 5 + rec_len { return .None }
+    if wire.len() < 5 + rec_len { return .Malformed }
     let end = 5 + rec_len
     // Skip record header (5), handshake header (4), legacy_version (2), random (32).
     let pos: u64 = 43
-    let sid_len = wire[pos].to_u64()
-    pos += 1 + sid_len
-    if pos + 2 > end { return .None }
-    let cs_len = read_be16(wire, pos)
-    pos += 2 + cs_len
-    if pos + 1 > end { return .None }
-    let comp_len = wire[pos].to_u64()
-    pos += 1 + comp_len
-    if pos == end { return .Some(false) }
-    if pos + 2 > end { return .None }
+    pos += 1 + wire[pos].to_u64()
+    if pos + 2 > end { return .Malformed }
+    pos += 2 + read_be16(wire, pos)
+    if pos + 1 > end { return .Malformed }
+    pos += 1 + wire[pos].to_u64()
+    if pos == end { return .Absent }
+    if pos + 2 > end { return .Malformed }
     let ext_len = read_be16(wire, pos)
     pos += 2
-    if pos + ext_len != end { return .None }
+    if pos + ext_len != end { return .Malformed }
     while pos < end {
-        if pos + 4 > end { return .None }
+        if pos + 4 > end { return .Malformed }
         let ext_ty = read_be16(wire, pos)
         let body_len = read_be16(wire, pos + 2)
         pos += 4
-        if pos + body_len > end { return .None }
-        if ext_ty == 0 { return .Some(true) }
+        if pos + body_len > end { return .Malformed }
+        if ext_ty == want { return .Found { start: pos, end: pos + body_len } }
         pos += body_len
     }
-    .Some(false)
+    .Absent
+}
+
+priv fn client_hello_has_sni(wire: [u8]) -> Option<bool> {
+    match client_hello_ext(wire, 0x0000) {
+        .Found { .. } => .Some(true)
+        .Absent => .Some(false)
+        .Malformed => .None
+    }
+}
+
+/// Parses the `signature_algorithms` (0x000d) extension of a ClientHello into wire codes.
+priv fn client_hello_sigalgs(wire: [u8]) -> Option<Vec<u16>> {
+    let .Found { start, end } = client_hello_ext(wire, 0x000d) else { return .None }
+    if start + 2 > end { return .None }
+    let list_len = read_be16(wire, start)
+    if start + 2 + list_len != end || list_len % 2 != 0 { return .None }
+    let out: Vec<u16> = Vec.with_capacity(list_len / 2)
+    let pos = start + 2
+    while pos < end {
+        out.push(read_be16(wire, pos).to_u16())
+        pos += 2
+    }
+    .Some(out)
 }
 
 /// Drives a full client-server TLS 1.3 handshake (including HelloRetryRequest if triggered).
@@ -559,6 +592,7 @@ priv fn worker_roundtrip(
         && tls.Tls.is_alive(conn)
 }
 
+@target(os: "linux")
 test "DNS loopback negotiates TLS 1.3 and exercises seal, open_record, key updates, and close" {
     let fx = make_p256_fixture("example.test", 0x11, 0x22)?
     let roots = make_roots([fx.ca_der.clone()], [])?
@@ -575,6 +609,9 @@ test "DNS loopback negotiates TLS 1.3 and exercises seal, open_record, key updat
         defer abort_server(move server)
 
         assert client_hello_has_sni(ch.view_of()) == .Some(true)
+        let default_sigs = client_hello_sigalgs(ch.view_of()) ?? []
+        assert default_sigs.len() == tls.SIG_SCHEMES.len() + tls.SIG_CERT_ONLY.len()
+        for want in tls.SIG_CERT_ONLY { assert default_sigs.contains(want) }
         assert peer.suite == .Aes128GcmSha256
         assert peer.group == .X25519
         assert peer.scheme == .EcdsaP256Sha256
@@ -679,6 +716,16 @@ test "DNS loopback negotiates TLS 1.3 and exercises seal, open_record, key updat
             assert std.bytes.eq(plain_c.view_of(), "onetwo")
             assert rx_c.is_empty()
 
+            // Empty TLS 1.3 application-data record reports Data with 0 appended bytes.
+            let empty_rec = std.bytes.Bytes.new()
+            empty_rec.reserve(RECORD_OVERHEAD)
+            server.seal_empty(mut empty_rec)?
+            rx_c.push_bytes(empty_rec.view_of())
+            let before_empty = plain_c.len()
+            assert tls.Tls.open_record(conn, mut rx_c, mut plain_c, mut tx_c)? is .Data
+            assert plain_c.len() == before_empty
+            assert rx_c.is_empty()
+
             // Server close_notify sets peer_closed while keeping client alive to answer.
             let srv_close = std.bytes.Bytes.new()
             server.close_notify_in_place(mut srv_close)
@@ -710,15 +757,22 @@ test "DNS loopback negotiates TLS 1.3 and exercises seal, open_record, key updat
         assert cn_plain.is_empty()
         assert srv_saw_close
 
-        // close releases immediately without sending close_notify.
+        // close consumes an established connection with no close_notify appended to prior traffic.
         let opts3 = ConnectOpts { server_name: .Dns { name: "example.test" }, now: test_now() }
         let (conn3, _, server3, _) = connect_p256(fx, roots, opts3)?
         defer abort_server(move server3)
+        assert tls.Tls.is_alive(conn3)
+        let tx3: Vec<u8> = []
+        let seal3 = try tls.Tls.seal(conn3, "before-close", mut tx3)
         tls.Tls.close(move conn3)
-        assert !server3.peer_closed()
+        seal3?
+        let (got3, closed3) = server_drain(mut server3, tx3.view_of())?
+        assert std.bytes.eq(got3.view_of(), "before-close")
+        assert !closed3
     }
 }
 
+@target(os: "linux")
 test "negotiates AES-256-GCM, ChaCha20-Poly1305, and P-256 via HelloRetryRequest" {
     let fx = make_p256_fixture("example.test", 0x11, 0x22)?
     let roots = make_roots([fx.ca_der.clone()], [])?
@@ -749,6 +803,7 @@ test "negotiates AES-256-GCM, ChaCha20-Poly1305, and P-256 via HelloRetryRequest
     }
 }
 
+@target(os: "linux")
 test "IPv4 and IPv6 SAN loopbacks succeed without sending SNI" {
     let fx4 = make_p256_fixture("127.0.0.1", 0x13, 0x23)?
     let roots4 = make_roots([fx4.ca_der.clone()], [])?
@@ -772,20 +827,14 @@ test "IPv4 and IPv6 SAN loopbacks succeed without sending SNI" {
         assert client_hello_has_sni(ch6.view_of()) == .Some(false)
 
         // Wrong IPv4 fails with NameMismatch.
-        let hs_bad = make_server_hs(
-            [fx4.leaf_der.clone()],
-            tls.ServerKey.p256(fx4.leaf_key)?,
-            [],
-            [],
-            [],
-            [],
-        )?
+        let hs_bad = make_p256_hs(fx4)?
         let bad_opts = ConnectOpts { server_name: .Ip4 { addr: 0x7f00_0002 }, now: test_now() }
         let fail4 = expect_client_hs_failure(move hs_bad, roots4, bad_opts)?
         assert fail4.err is .Cert { fault: .NameMismatch, depth: 0 }
     }
 }
 
+@target(os: "linux")
 test "Ed25519 chain, wildcards, pinned anchors, duplicate anchors, and sig_schemes restriction" {
     let chain = make_ed_chain("example.test", .Some("example.test"))
     let roots = make_roots([chain.root_der.clone(), chain.root_der.clone()], [])?
@@ -807,35 +856,23 @@ test "Ed25519 chain, wildcards, pinned anchors, duplicate anchors, and sig_schem
 
     provide { Sys, Live } {
         // 3-tier chain reports chain_len == 2 (leaf + intermediate, excluding root anchor).
-        let hs = make_server_hs(
-            [chain.leaf_der.clone(), chain.inter_der.clone()],
-            tls.ServerKey.ed25519(chain.leaf_seed),
-            ["example.test"],
-            [],
-            [],
-            [],
-        )?
         let opts = ConnectOpts {
             server_name: .Dns { name: "example.test" },
             sig_schemes: [.Ed25519],
             now: test_now(),
         }
-        let (c, peer, s, _) = connect_loopback(move hs, roots, opts)?
+        let (c, peer, s, ed_ch) = connect_loopback(make_ed_hs(chain)?, roots, opts)?
         defer tls.Tls.close(move c)
         defer abort_server(move s)
+        let custom_sigs = client_hello_sigalgs(ed_ch.view_of()) ?? []
+        assert custom_sigs == [0x0807, 0x0401, 0x0501, 0x0601]
+        for want in tls.SIG_CERT_ONLY { assert custom_sigs.contains(want) }
         assert peer.scheme == .Ed25519
         assert peer.chain_len == 2
         assert peer.not_after == ED_NOT_AFTER_SECS
 
         // Trusted intermediate stops the chain early (chain_len == 1).
-        let hs_i = make_server_hs(
-            [chain.leaf_der.clone(), chain.inter_der.clone()],
-            tls.ServerKey.ed25519(chain.leaf_seed),
-            ["example.test"],
-            [],
-            [],
-            [],
-        )?
+        let hs_i = make_ed_hs(chain)?
         let opts_i = ConnectOpts { server_name: .Dns { name: "example.test" }, now: test_now() }
         let (ci, pi, si, _) = connect_loopback(move hs_i, inter_roots, opts_i)?
         defer tls.Tls.close(move ci)
@@ -858,14 +895,7 @@ test "Ed25519 chain, wildcards, pinned anchors, duplicate anchors, and sig_schem
         assert pp.chain_len == 1
 
         // Wildcard matches one leftmost label and rejects multi-label and apex.
-        let hs_w1 = make_server_hs(
-            [wild.leaf_der.clone(), wild.inter_der.clone()],
-            tls.ServerKey.ed25519(wild.leaf_seed),
-            ["*.example.test"],
-            [],
-            [],
-            [],
-        )?
+        let hs_w1 = make_ed_hs_names(wild, ["*.example.test"])?
         let opts_w1 = ConnectOpts {
             server_name: .Dns { name: "api.example.test" },
             now: test_now(),
@@ -874,14 +904,7 @@ test "Ed25519 chain, wildcards, pinned anchors, duplicate anchors, and sig_schem
         defer tls.Tls.close(move cw)
         defer abort_server(move sw)
 
-        let hs_w2 = make_server_hs(
-            [wild.leaf_der.clone(), wild.inter_der.clone()],
-            tls.ServerKey.ed25519(wild.leaf_seed),
-            [],
-            [],
-            [],
-            [],
-        )?
+        let hs_w2 = make_ed_hs_names(wild, [])?
         let opts_w2 = ConnectOpts {
             server_name: .Dns { name: "a.b.example.test" },
             now: test_now(),
@@ -889,14 +912,7 @@ test "Ed25519 chain, wildcards, pinned anchors, duplicate anchors, and sig_schem
         let fw2 = expect_client_hs_failure(move hs_w2, wild_roots, opts_w2)?
         assert fw2.err is .Cert { fault: .NameMismatch, depth: 0 }
 
-        let hs_w3 = make_server_hs(
-            [wild.leaf_der.clone(), wild.inter_der.clone()],
-            tls.ServerKey.ed25519(wild.leaf_seed),
-            [],
-            [],
-            [],
-            [],
-        )?
+        let hs_w3 = make_ed_hs_names(wild, [])?
         let opts_w3 = ConnectOpts { server_name: .Dns { name: "example.test" }, now: test_now() }
         let fw3 = expect_client_hs_failure(move hs_w3, wild_roots, opts_w3)?
         assert fw3.err is .Cert { fault: .NameMismatch, depth: 0 }
@@ -904,14 +920,7 @@ test "Ed25519 chain, wildcards, pinned anchors, duplicate anchors, and sig_schem
         let partial = make_ed_chain("f*.example.test", .Some("f*.example.test"))
         let partial_roots = make_roots([partial.root_der.clone()], [])?
         defer std.sync.Shared.release<tls.TrustStore>(move partial_roots)
-        let hs_pw = make_server_hs(
-            [partial.leaf_der.clone(), partial.inter_der.clone()],
-            tls.ServerKey.ed25519(partial.leaf_seed),
-            [],
-            [],
-            [],
-            [],
-        )?
+        let hs_pw = make_ed_hs_names(partial, [])?
         let opts_pw = ConnectOpts {
             server_name: .Dns { name: "foo.example.test" },
             now: test_now(),
@@ -920,14 +929,7 @@ test "Ed25519 chain, wildcards, pinned anchors, duplicate anchors, and sig_schem
         assert fpw.err is .Cert { fault: .NameMismatch, depth: 0 }
 
         // sig_schemes restriction rejects mismatched server key with handshake_failure (40).
-        let hs_mm1 = make_server_hs(
-            [chain.leaf_der.clone(), chain.inter_der.clone()],
-            tls.ServerKey.ed25519(chain.leaf_seed),
-            ["example.test"],
-            [],
-            [],
-            [],
-        )?
+        let hs_mm1 = make_ed_hs(chain)?
         let opts_mm1 = ConnectOpts {
             server_name: .Dns { name: "example.test" },
             sig_schemes: [.EcdsaP256Sha256],
@@ -936,14 +938,7 @@ test "Ed25519 chain, wildcards, pinned anchors, duplicate anchors, and sig_schem
         let fmm1 = expect_client_hs_failure(move hs_mm1, roots, opts_mm1)?
         assert fmm1.err is .Alert { code: 40, .. }
 
-        let hs_mm2 = make_server_hs(
-            [fx_p256.leaf_der.clone()],
-            tls.ServerKey.p256(fx_p256.leaf_key)?,
-            ["example.test"],
-            [],
-            [],
-            [],
-        )?
+        let hs_mm2 = make_p256_hs(fx_p256)?
         let opts_mm2 = ConnectOpts {
             server_name: .Dns { name: "example.test" },
             sig_schemes: [.Ed25519],
@@ -963,6 +958,7 @@ test "Ed25519 chain, wildcards, pinned anchors, duplicate anchors, and sig_schem
     }
 }
 
+@target(os: "linux")
 test "rejects empty store, untrusted CA, expired, not-yet-valid, wrong host, and CN-only certs" {
     let fx = make_p256_fixture("example.test", 0x16, 0x26)?
     let other_fx = make_p256_fixture("example.test", 0x17, 0x27)?
@@ -1024,14 +1020,7 @@ test "rejects empty store, untrusted CA, expired, not-yet-valid, wrong host, and
         assert f_host.err is .Cert { fault: .NameMismatch, depth: 0 }
 
         // CN-only certificate (no SAN) is rejected even though CN matches the requested host.
-        let hs_cn = make_server_hs(
-            [cn_only.leaf_der.clone(), cn_only.inter_der.clone()],
-            tls.ServerKey.ed25519(cn_only.leaf_seed),
-            [],
-            [],
-            [],
-            [],
-        )?
+        let hs_cn = make_ed_hs_names(cn_only, [])?
         let f_cn = expect_client_hs_failure(
             move hs_cn,
             cn_roots,
@@ -1041,6 +1030,7 @@ test "rejects empty store, untrusted CA, expired, not-yet-valid, wrong host, and
     }
 }
 
+@target(os: "linux")
 test "rejects denied leaf, intermediate, and root without emitting client Finished" {
     let chain = make_ed_chain("example.test", .Some("example.test"))
     let unrelated = build_ed25519_cert(9, "Other", [0x41; 32], "Other", [0x41; 32], .Ca, .None)
@@ -1111,6 +1101,7 @@ test "rejects denied leaf, intermediate, and root without emitting client Finish
     }
 }
 
+@target(os: "linux")
 test "rejects invalid DNS names and ALPN protocols and preserves fatal alert on corrupt records" {
     let fx = make_p256_fixture("example.test", 0x18, 0x28)?
     let roots = make_roots([fx.ca_der.clone()], [])?
@@ -1175,9 +1166,20 @@ test "rejects invalid DNS names and ALPN protocols and preserves fatal alert on 
         assert !tx2.is_empty()
         assert !tls.Tls.is_alive(conn2)
         tls.Tls.close(move conn2)
+
+        // Malformed 5-byte handshake header fails closed via tls.record_frame.
+        let hs_name = tls.ServerName.Dns { name: "example.test" }
+        let hs_bad = tls.Tls.open_client(hs_name, roots, [], [], [0; 32], test_now())?
+        let hs_rx: Vec<u8> = [0x16, 0x03, 0x03, 0x00, 0x00]
+        let hs_tx: Vec<u8> = []
+        let hs_res = try tls.Tls.step(hs_bad, mut hs_rx, mut hs_tx)
+        assert hs_res is .Err(.Protocol { .. })
+        assert !tls.Tls.is_alive(hs_bad)
+        tls.Tls.close(move hs_bad)
     }
 }
 
+@target(os: "linux")
 test "rejects wrong-phase calls without corrupting live handles" {
     let fx = make_p256_fixture("example.test", 0x19, 0x29)?
     let roots = make_roots([fx.ca_der.clone()], [])?
@@ -1233,6 +1235,7 @@ test "rejects wrong-phase calls without corrupting live handles" {
     }
 }
 
+@target(os: "linux")
 test "isolates foreign-issuer and cross-scope Conn handles and preserves Conn on mismatch" {
     let fx = make_p256_fixture("example.test", 0x1a, 0x2a)?
     let roots = make_roots([fx.ca_der.clone()], [])?
@@ -1308,30 +1311,64 @@ test "isolates foreign-issuer and cross-scope Conn handles and preserves Conn on
     }
 }
 
-test "SlotMap defers close while leased, rejects stale keys, and checks seal overflow" {
-    let roots = make_roots([], [])?
+priv fn state_counts(state: view std.sync.Mutex<LiveState>) -> (u64, u64, u64, bool) {
+    std.sync.Mutex.with<LiveState, (u64, u64, u64, bool)>(state) { mut st =>
+        (st.slots.len(), st.live_conns, st.in_flight_opens, st.ctx is .Some(_))
+    }
+}
+
+@target(os: "linux")
+test "SlotMap defers close and context teardown while leased or opening" {
+    let fx = make_p256_fixture("example.test", 0x1c, 0x2c)?
+    let roots = make_roots([fx.ca_der.clone()], [])?
     defer std.sync.Shared.release<tls.TrustStore>(move roots)
 
     provide { Sys } {
-        let ctx = empty_handle()
-        assert Sys.ctx_new(mut ctx) == STATUS_OK
         let issuer = tls.Conn.Issuer.next()
         let state = new_state()
-        defer shutdown_state(ctx, move state)
+        defer shutdown_state(move state)
+        assert state_counts(state) == (0, 0, 0, true)
 
+        // Closing an established connection removes its slot, drops live_conns, and rejects reuse.
         let name = tls.ServerName.Dns { name: "example.test" }
-        let c1 = start_client(ctx, state, issuer, name, roots, [], [], test_now())?
+        let c1 = start_client(state, issuer, name, roots, [], [], test_now())?
+        let rx1: Vec<u8> = []
+        let tx1: Vec<u8> = []
+        let st1 = try step_handshake(state, issuer, c1, mut rx1, mut tx1)
+        assert st1 is .Ok(.NeedMore)
+        let srv_hs = try { make_p256_hs(fx)? } catch {
+            err => {
+                close_now(state, issuer, move c1)
+                fail err
+            }
+        }
+        let srx = std.bytes.Bytes.from_vec(move tx1)
+        let stx = std.bytes.Bytes.new()
+        match (try srv_hs.step(mut srx, mut stx)) {
+            .Ok(.NeedMore { hs }) => { let _ = hs.abort() }
+            .Ok(.Established { session, .. }) => abort_server(move session)
+            .Err(_) => ()
+        }
+        rx1 = stx.into_vec()
+        let fin_tx: Vec<u8> = []
+        let st2 = try step_handshake(state, issuer, c1, mut rx1, mut fin_tx)
+        assert st2 is .Ok(.Established { .. })
+        assert query_flag(state, issuer, c1, .Alive)
         let .Some((s1, g1)) = c1.parts(issuer) else {
             close_now(state, issuer, move c1)
-            fail internal_error(.ClientHello)
+            fail internal_error(.Connected)
         }
         close_now(state, issuer, move c1)
+        assert state_counts(state) == (0, 0, 0, true)
         let stale = tls.Conn.mint(issuer, s1, g1)
         assert !query_flag(state, issuer, stale, .Alive)
-        assert claim_err(state, issuer, stale, .ClientHello) is .Some(.Protocol { .. })
-        tls.Conn.abandon(move stale)
+        assert claim_err(state, issuer, stale, .Connected) is .Some(.Protocol { .. })
+        let stale_tx: Vec<u8> = []
+        assert !close_with_notify(state, issuer, move stale, mut stale_tx)
+        assert stale_tx.is_empty()
 
-        let c2 = start_client(ctx, state, issuer, name, roots, [], [], test_now())?
+        // close_with_notify on a leased slot defers release until finish_slot.
+        let c2 = start_client(state, issuer, name, roots, [], [], test_now())?
         let claim2 = try claim_slot(state, issuer, c2, .ClientHello)
         let (key2, held2) = match move claim2 {
             .Ok((k, h)) => (k, move h)
@@ -1344,11 +1381,63 @@ test "SlotMap defers close while leased, rejects stale keys, and checks seal ove
         let busy_tx: Vec<u8> = []
         assert !close_with_notify(state, issuer, move c2, mut busy_tx)
         assert busy_tx.is_empty()
-        let while_busy = std.sync.Mutex.with<std.SlotMap<ConnSlot>, u64>(state) { mut m => m.len() }
-        assert while_busy == 1
+        assert state_counts(state) == (1, 1, 0, true)
         finish_slot(state, key2, move held2)
-        let after_busy = std.sync.Mutex.with<std.SlotMap<ConnSlot>, u64>(state) { mut m => m.len() }
-        assert after_busy == 0
+        assert state_counts(state) == (0, 0, 0, true)
+
+        // begin_shutdown frees idle slots immediately, rejects new opens, and keeps ctx alive
+        // until both the leased connection and the in-flight open finish.
+        let idle = start_client(state, issuer, name, roots, [], [], test_now())?
+        let leased = match (try start_client(state, issuer, name, roots, [], [], test_now())) {
+            .Ok(c) => c
+            .Err(err) => {
+                close_now(state, issuer, move idle)
+                fail err
+            }
+        }
+        let claim3 = try claim_slot(state, issuer, leased, .ClientHello)
+        let (key3, held3) = match move claim3 {
+            .Ok((k, h)) => (k, move h)
+            .Err(err) => {
+                close_now(state, issuer, move idle)
+                close_now(state, issuer, move leased)
+                fail err
+            }
+        }
+        let inflight_ctx = begin_open(state)
+        assert inflight_ctx is .Some(_)
+        begin_shutdown(state)
+        tls.Conn.abandon(move idle)
+        tls.Conn.abandon(move leased)
+        assert state_counts(state) == (1, 1, 1, true)
+        assert begin_open(state) is .None
+        let late = try start_client(state, issuer, name, roots, [], [], test_now())
+        match move late {
+            .Ok(c) => {
+                close_now(state, issuer, move c)
+                assert false
+            }
+            .Err(err) => assert err is .Protocol { rule: .InternalError, at: .ClientHello }
+        }
+        // Finishing the leased slot drops live_conns to 0; ctx waits for the in-flight open.
+        finish_slot(state, key3, move held3)
+        assert state_counts(state) == (0, 0, 1, true)
+        if inflight_ctx is .Some(raw_ctx) {
+            let err = empty_error()
+            let sigs: [u16; 1] = [0x0807]
+            let raw = Sys.conn_new(raw_ctx, NAME_KIND_DNS, "example.test", [], sigs, 0, mut err)
+            match raw {
+                .Some(h) => {
+                    let slot = ConnSlot.Handshaking { handle: h, roots: .None }
+                    assert complete_open(state, move slot) is .None
+                }
+                .None => {
+                    release_ctx_refs(state, 0, 1)
+                    assert false
+                }
+            }
+        }
+        assert state_counts(state) == (0, 0, 0, false)
 
         assert slot_key(0, 0) is .None
         assert slot_key(0, 2) is .None
@@ -1363,28 +1452,48 @@ test "SlotMap defers close while leased, rejects stale keys, and checks seal ove
     }
 }
 
+priv fn run_forked_roundtrips(
+    roots: std.sync.Shared<tls.TrustStore>,
+    leaf: Vec<u8>,
+    key: [u8; 32],
+    base: u8,
+) -> (bool, bool, bool, bool) needs { tls.Tls, std.tasks.Tasks } {
+    scope {
+        let t1 = fork { worker_roundtrip(roots, leaf, key, base) ?? false }
+        let t2 = fork { worker_roundtrip(roots, leaf, key, base + 16) ?? false }
+        let t3 = fork { worker_roundtrip(roots, leaf, key, base + 32) ?? false }
+        let t4 = fork { worker_roundtrip(roots, leaf, key, base + 48) ?? false }
+        (
+            std.tasks.Task.join(move t1).ok() ?? false,
+            std.tasks.Task.join(move t2).ok() ?? false,
+            std.tasks.Task.join(move t3).ok() ?? false,
+            std.tasks.Task.join(move t4).ok() ?? false,
+        )
+    }
+}
+
+@target(os: "linux")
 test "Live is shareable across forked worker tasks" {
     let fx = make_p256_fixture("example.test", 0x1b, 0x2b)?
     let roots = make_roots([fx.ca_der.clone()], [])?
     defer std.sync.Shared.release<tls.TrustStore>(move roots)
-    let leaf = fx.leaf_der
-    let key = fx.leaf_key
-
     provide { Sys, Live, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let (ok1, ok2, ok3, ok4) = scope {
-            let t1 = fork { worker_roundtrip(roots, leaf, key, 0x11) ?? false }
-            let t2 = fork { worker_roundtrip(roots, leaf, key, 0x22) ?? false }
-            let t3 = fork { worker_roundtrip(roots, leaf, key, 0x33) ?? false }
-            let t4 = fork { worker_roundtrip(roots, leaf, key, 0x44) ?? false }
-            let v1 = std.tasks.Task.join(move t1).ok() ?? false
-            let v2 = std.tasks.Task.join(move t2).ok() ?? false
-            let v3 = std.tasks.Task.join(move t3).ok() ?? false
-            let v4 = std.tasks.Task.join(move t4).ok() ?? false
-            (v1, v2, v3, v4)
+        let got = run_forked_roundtrips(roots, fx.leaf_der, fx.leaf_key, 0x11)
+        assert got == (true, true, true, true)
+    }
+}
+
+@target(os: "linux")
+test "repeated Live scopes reuse persistent PoolTasks workers cleanly" {
+    let fx = make_p256_fixture("example.test", 0x1d, 0x2d)?
+    let roots = make_roots([fx.ca_der.clone()], [])?
+    defer std.sync.Shared.release<tls.TrustStore>(move roots)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for round in 0u8..10u8 {
+            provide { tls.openssl.Sys, tls.openssl.Live } {
+                let got = run_forked_roundtrips(roots, fx.leaf_der, fx.leaf_key, round)
+                assert got == (true, true, true, true)
+            }
         }
-        assert ok1
-        assert ok2
-        assert ok3
-        assert ok4
     }
 }

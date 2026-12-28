@@ -6,7 +6,6 @@ priv const MAX_PLAIN_RECORD: u64 = 16384
 priv const MAX_DNS_LEN: u64 = 253
 priv const MAX_ALPN_PROTO_LEN: u64 = 255
 priv const MAX_ALPN_WIRE_LEN: u64 = 0xfffd
-priv const MAX_SIG_SCHEMES: u64 = 9
 priv const INITIAL_CERT_BUF: u64 = 2048
 priv const RECORD_OVERHEAD: u64 = tls.RECORD_HEADER_LEN + 1 + tls.AEAD_TAG_LEN
 priv const NANOS_PER_SEC: i64 = 1_000_000_000
@@ -18,11 +17,25 @@ priv enum FailureKind {
 }
 
 priv enum ConnSlot {
-    Handshaking { handle: RawHandle, roots: Option<std.sync.Shared<tls.TrustStore>> },
-    Open { handle: RawHandle, peer_closed: bool, has_pending: bool },
+    Handshaking { handle: ConnHandle, roots: Option<std.sync.Shared<tls.TrustStore>> },
+    Open { handle: ConnHandle, peer_closed: bool, has_pending: bool },
     Leased,
     Closing,
     Failed { kind: FailureKind },
+}
+
+/// Sole owner of connection generations, lease exclusion, deferred close, and context lifetime.
+///
+/// `live_conns` counts native `ConnHandle`s registered in `slots` whose `Sys.conn_free` call has
+/// not yet returned (including leased and currently-closing handles). `in_flight_opens` counts
+/// `start_client` calls holding `ctx` before registering or freeing their new connection. `ctx` is
+/// taken for `Sys.ctx_free` only once `shutting_down && live_conns == 0 && in_flight_opens == 0`.
+priv struct LiveState {
+    priv ctx: Option<CtxHandle>,
+    priv slots: std.SlotMap<ConnSlot>,
+    priv live_conns: u64,
+    priv in_flight_opens: u64,
+    priv shutting_down: bool,
 }
 
 @derive(Copy)
@@ -144,13 +157,14 @@ priv fn release_roots(move roots: Option<std.sync.Shared<tls.TrustStore>>) {
     }
 }
 
-priv fn open_ctx() -> RawHandle needs { Sys } {
-    let ctx = empty_handle()
-    if Sys.ctx_new(mut ctx) == STATUS_OK { ctx } else { empty_handle() }
-}
-
-priv fn new_state() -> std.sync.Mutex<std.SlotMap<ConnSlot>> {
-    std.sync.Mutex.new<std.SlotMap<ConnSlot>>(std.SlotMap.new<ConnSlot>())
+priv fn new_state() -> std.sync.Mutex<LiveState> needs { Sys } {
+    std.sync.Mutex.new<LiveState>(LiveState {
+        ctx: Sys.ctx_new(),
+        slots: std.SlotMap.new<ConnSlot>(),
+        live_conns: 0,
+        in_flight_opens: 0,
+        shutting_down: false,
+    })
 }
 
 @inline
@@ -164,63 +178,177 @@ priv fn slot_key(slot: u32, gen: u32) -> Option<std.SlotMap.Key<ConnSlot>> {
     std.SlotMap.Key.from_raw<ConnSlot>((gen.to_u64() << 32) | slot.to_u64())
 }
 
-priv fn dispose_slot(move slot: ConnSlot) needs { Sys } {
-    match move slot {
-        .Handshaking { handle, roots } => {
-            release_roots(move roots)
-            Sys.conn_free(handle.slot, handle.gen)
-        }
-        .Open { handle, .. } => Sys.conn_free(handle.slot, handle.gen)
-        .Leased | .Closing | .Failed { .. } => ()
+priv fn take_ctx_if_idle(mut st: LiveState) -> Option<CtxHandle> {
+    if st.shutting_down && st.live_conns == 0 && st.in_flight_opens == 0 {
+        std.mem.replace<Option<CtxHandle>>(mut st.ctx, .None)
+    } else {
+        .None
     }
 }
 
-priv fn shutdown_state(
-    ctx: RawHandle,
-    move state: std.sync.Mutex<std.SlotMap<ConnSlot>>,
-) needs { Sys } {
-    let map = std.sync.Mutex.into_inner<std.SlotMap<ConnSlot>>(move state)
-    for slot in move map.into_values() {
-        dispose_slot(move slot)
+/// Frees any native connection handle held by `slot` and returns how many handles were freed.
+priv fn dispose_slot_raw(move slot: ConnSlot) -> u64 needs { Sys } {
+    match move slot {
+        .Handshaking { handle, roots } => {
+            release_roots(move roots)
+            Sys.conn_free(handle)
+            1
+        }
+        .Open { handle, .. } => {
+            Sys.conn_free(handle)
+            1
+        }
+        .Leased | .Closing | .Failed { .. } => 0
     }
-    if ctx.gen != 0 {
-        Sys.ctx_free(ctx.slot, ctx.gen)
+}
+
+/// Drops `live_conns`/`in_flight_opens` after `Sys.conn_free` returns; frees `ctx` if idle.
+priv fn release_ctx_refs(
+    state: view std.sync.Mutex<LiveState>,
+    conns: u64,
+    opens: u64,
+) needs { Sys } {
+    if conns == 0 && opens == 0 { return }
+    let ctx_done = std.sync.Mutex.with<LiveState, Option<CtxHandle>>(state) { mut st =>
+        st.live_conns -= conns
+        st.in_flight_opens -= opens
+        take_ctx_if_idle(mut st)
+    }
+    if ctx_done is .Some(ctx) { Sys.ctx_free(ctx) }
+}
+
+priv fn begin_open(state: view std.sync.Mutex<LiveState>) -> Option<CtxHandle> {
+    std.sync.Mutex.with<LiveState, Option<CtxHandle>>(state) { mut st =>
+        if st.shutting_down || st.in_flight_opens == std.u64.MAX {
+            .None
+        } else if st.ctx is .Some(ctx) {
+            st.in_flight_opens += 1
+            .Some(ctx)
+        } else {
+            .None
+        }
+    }
+}
+
+priv fn complete_open(
+    state: view std.sync.Mutex<LiveState>,
+    move slot: ConnSlot,
+) -> Option<std.SlotMap.Key<ConnSlot>> needs { Sys } {
+    let inserted = std.sync.Mutex.with<
+        LiveState,
+        Result<std.SlotMap.Key<ConnSlot>, ConnSlot>,
+    >(state) { mut st =>
+        if st.shutting_down
+            || st.slots.len() >= std.u32.MAX.to_u64()
+            || st.live_conns == std.u64.MAX
+        {
+            .Err(move slot)
+        } else {
+            st.in_flight_opens -= 1
+            st.live_conns += 1
+            .Ok(st.slots.insert(move slot))
+        }
+    }
+    match move inserted {
+        .Ok(key) => .Some(key)
+        .Err(back) => {
+            // Free the native connection before dropping in_flight_opens so ctx outlives it.
+            let _ = dispose_slot_raw(move back)
+            release_ctx_refs(state, 0, 1)
+            .None
+        }
+    }
+}
+
+/// Marks a `.Leased` slot `.Closing` (leaving it in `slots`), or removes any idle slot.
+priv fn detach_or_mark_closing(
+    mut slots: std.SlotMap<ConnSlot>,
+    key: std.SlotMap.Key<ConnSlot>,
+) -> (Option<ConnSlot>, ConnSlot) {
+    let keep = false
+    let marker: ConnSlot = .Closing
+    let found = try slots.update(key) { mut slot =>
+        if slot is .Leased {
+            std.mem.swap<ConnSlot>(mut slot, mut marker)
+            keep = true
+        } else if slot is .Closing {
+            keep = true
+        }
+    }
+    let removed: Option<ConnSlot> = if found is .Err(NotFound {}) || keep {
+        .None
+    } else {
+        slots.remove(key)
+    }
+    (move removed, move marker)
+}
+
+/// Marks `state` as shutting down, frees all non-leased slots outside the mutex, marks leased
+/// slots `.Closing`, and frees `ctx` only once no live connections or in-flight opens remain.
+priv fn begin_shutdown(state: view std.sync.Mutex<LiveState>) needs { Sys } {
+    let (to_dispose, ctx_done) = std.sync.Mutex.with<
+        LiveState,
+        (Vec<ConnSlot>, Option<CtxHandle>),
+    >(state) { mut st =>
+        st.shutting_down = true
+        let keys = std.slice.to_vec(st.slots.keys_view())
+        let gone: Vec<ConnSlot> = []
+        for key in keys {
+            let (removed, marker) = detach_or_mark_closing(mut st.slots, key)
+            gone.push(move marker)
+            if move removed is .Some(entry) { gone.push(move entry) }
+        }
+        (move gone, take_ctx_if_idle(mut st))
+    }
+    let freed: u64 = 0
+    for slot in move to_dispose { freed += dispose_slot_raw(move slot) }
+    release_ctx_refs(state, freed, 0)
+    if ctx_done is .Some(ctx) { Sys.ctx_free(ctx) }
+}
+
+priv fn shutdown_state(move state: std.sync.Mutex<LiveState>) needs { Sys } {
+    begin_shutdown(state)
+    let LiveState { ctx, slots, live_conns, in_flight_opens, .. } =
+        std.sync.Mutex.into_inner<LiveState>(move state)
+    let freed: u64 = 0
+    for slot in move slots.into_values() { freed += dispose_slot_raw(move slot) }
+    if ctx is .Some(raw_ctx) && live_conns == freed && in_flight_opens == 0 {
+        Sys.ctx_free(raw_ctx)
     }
 }
 
 /// Checks out a live slot so the mutex is never held across `Sys` calls.
 priv fn claim_slot(
-    state: view std.sync.Mutex<std.SlotMap<ConnSlot>>,
+    state: view std.sync.Mutex<LiveState>,
     issuer: tls.Conn.Issuer,
     c: tls.Conn,
     at: tls.Phase,
 ) -> (std.SlotMap.Key<ConnSlot>, ConnSlot) needs { Sys } fails { tls.Error } {
     let .Some((slot, gen)) = c.parts(issuer) else { fail internal_error(at) }
     let .Some(key) = slot_key(slot, gen) else { fail internal_error(at) }
-    let (status, taken) = std.sync.Mutex.with<
-        std.SlotMap<ConnSlot>,
-        (ClaimStatus, ConnSlot),
-    >(state) { mut map =>
+    let (status, taken) = std.sync.Mutex.with<LiveState, (ClaimStatus, ConnSlot)>(state) { mut st =>
         let out: ConnSlot = .Leased
-        let st: ClaimStatus = .Missing
-        match (try map.update(key) { mut entry =>
-            if entry is .Handshaking { .. } | .Open { .. } {
-                std.mem.swap<ConnSlot>(mut entry, mut out)
-                st = .Taken
-            } else if entry is .Leased {
-                st = .Busy
-            } else if entry is .Failed { kind } {
-                st = .Failed { kind }
+        let cs: ClaimStatus = .Missing
+        if !st.shutting_down {
+            match (try st.slots.update(key) { mut entry =>
+                if entry is .Handshaking { .. } | .Open { .. } {
+                    std.mem.swap<ConnSlot>(mut entry, mut out)
+                    cs = .Taken
+                } else if entry is .Leased {
+                    cs = .Busy
+                } else if entry is .Failed { kind } {
+                    cs = .Failed { kind }
+                }
+            }) {
+                .Ok(()) | .Err(NotFound {}) => ()
             }
-        }) {
-            .Ok(()) | .Err(NotFound {}) => ()
         }
-        (st, move out)
+        (cs, move out)
     }
     match status {
         .Taken => (key, move taken)
         .Failed { kind } => {
-            dispose_slot(move taken)
+            let _ = dispose_slot_raw(move taken)
             match kind {
                 .Handshake => fail internal_error(.ClientHello)
                 .Session => {
@@ -230,46 +358,62 @@ priv fn claim_slot(
             }
         }
         .Busy | .Missing => {
-            dispose_slot(move taken)
+            let _ = dispose_slot_raw(move taken)
             fail internal_error(at)
         }
     }
 }
 
 /// Restores `next` into a leased slot, or removes and disposes it outside the mutex when `close`
-/// arrived while it was leased.
+/// or shutdown arrived while it was leased. Passing `.Failed` requires the caller to have already
+/// freed the slot's native handle (via `retire_slot`).
 priv fn finish_slot(
-    state: view std.sync.Mutex<std.SlotMap<ConnSlot>>,
+    state: view std.sync.Mutex<LiveState>,
     key: std.SlotMap.Key<ConnSlot>,
     move next: ConnSlot,
 ) needs { Sys } {
-    let (leftover, removed) = std.sync.Mutex.with<
-        std.SlotMap<ConnSlot>,
-        (ConnSlot, Option<ConnSlot>),
-    >(state) { mut map =>
+    let already_freed = next is .Failed { .. }
+    let (leftover, removed, ctx_done) = std.sync.Mutex.with<
+        LiveState,
+        (ConnSlot, Option<ConnSlot>, Option<CtxHandle>),
+    >(state) { mut st =>
         let incoming: ConnSlot = move next
         let remove_now = false
-        match (try map.update(key) { mut slot =>
-            if slot is .Leased {
+        let closing = st.shutting_down
+        match (try st.slots.update(key) { mut slot =>
+            if slot is .Leased && !closing {
                 std.mem.swap<ConnSlot>(mut slot, mut incoming)
-            } else if slot is .Closing {
+            } else if slot is .Leased | .Closing {
                 remove_now = true
             }
         }) {
             .Ok(()) | .Err(NotFound {}) => ()
         }
-        let gone: Option<ConnSlot> = if remove_now { map.remove(key) } else { .None }
-        (move incoming, move gone)
+        let gone: Option<ConnSlot> = if remove_now { st.slots.remove(key) } else { .None }
+        if already_freed { st.live_conns -= 1 }
+        (move incoming, move gone, take_ctx_if_idle(mut st))
     }
-    dispose_slot(move leftover)
-    if move removed is .Some(old) { dispose_slot(move old) }
+    let freed = dispose_slot_raw(move leftover)
+    if move removed is .Some(old) { freed += dispose_slot_raw(move old) }
+    release_ctx_refs(state, freed, 0)
+    if ctx_done is .Some(ctx) { Sys.ctx_free(ctx) }
+}
+
+priv fn retire_slot(
+    state: view std.sync.Mutex<LiveState>,
+    key: std.SlotMap.Key<ConnSlot>,
+    handle: ConnHandle,
+    kind: FailureKind,
+) needs { Sys } {
+    Sys.conn_free(handle)
+    finish_slot(state, key, .Failed { kind })
 }
 
 priv fn claim_open(
-    state: view std.sync.Mutex<std.SlotMap<ConnSlot>>,
+    state: view std.sync.Mutex<LiveState>,
     issuer: tls.Conn.Issuer,
     c: tls.Conn,
-) -> (std.SlotMap.Key<ConnSlot>, RawHandle, bool, bool) needs { Sys } fails { tls.Error } {
+) -> (std.SlotMap.Key<ConnSlot>, ConnHandle, bool, bool) needs { Sys } fails { tls.Error } {
     let (key, entry) = claim_slot(state, issuer, c, .Connected)?
     match move entry {
         .Open { handle, peer_closed, has_pending } => (key, handle, peer_closed, has_pending)
@@ -282,30 +426,14 @@ priv fn claim_open(
 }
 
 priv fn take_for_close(
-    state: view std.sync.Mutex<std.SlotMap<ConnSlot>>,
+    state: view std.sync.Mutex<LiveState>,
     key: std.SlotMap.Key<ConnSlot>,
 ) -> Option<ConnSlot> needs { Sys } {
     let (removed, displaced) = std.sync.Mutex.with<
-        std.SlotMap<ConnSlot>,
+        LiveState,
         (Option<ConnSlot>, ConnSlot),
-    >(state) { mut map =>
-        let keep = false
-        let marker: ConnSlot = .Closing
-        let found = try map.update(key) { mut slot =>
-            if slot is .Leased {
-                std.mem.swap<ConnSlot>(mut slot, mut marker)
-                keep = true
-            } else if slot is .Closing {
-                keep = true
-            }
-        }
-        if found is .Err(NotFound {}) || keep {
-            (.None, move marker)
-        } else {
-            (map.remove(key), move marker)
-        }
-    }
-    dispose_slot(move displaced)
+    >(state) { mut st => detach_or_mark_closing(mut st.slots, key) }
+    let _ = dispose_slot_raw(move displaced)
     removed
 }
 
@@ -363,7 +491,7 @@ priv fn encode_alpn_wire(alpn: [str]) -> Vec<u8> fails { tls.Error } {
 
 priv fn encode_sig_codes(sig_schemes: [tls.SigScheme]) -> Vec<u16> fails { tls.Error } {
     let chosen: [tls.SigScheme] = if sig_schemes.is_empty() { tls.SIG_SCHEMES } else { sig_schemes }
-    if chosen.len() > MAX_SIG_SCHEMES { fail illegal_param_error() }
+    if chosen.len() > tls.SIG_SCHEMES.len() { fail illegal_param_error() }
     let out: Vec<u16> = Vec.with_capacity(chosen.len())
     for scheme in chosen {
         let code = scheme.code()
@@ -400,7 +528,7 @@ priv fn checked_seal_spare(head_len: u64, body_len: u64, tx_len: u64) -> Option<
 }
 
 /// Drains all buffered outbound ciphertext from the C memory BIO into `tx`.
-priv fn drain_tx(handle: RawHandle, initial_pending: u64, mut tx: Vec<u8>) -> bool needs { Sys } {
+priv fn drain_tx(handle: ConnHandle, initial_pending: u64, mut tx: Vec<u8>) -> bool needs { Sys } {
     let pending = initial_pending
     while pending > 0 {
         if pending > std.u64.MAX - tx.len() { return false }
@@ -408,13 +536,8 @@ priv fn drain_tx(handle: RawHandle, initial_pending: u64, mut tx: Vec<u8>) -> bo
         tx.resize_u8(start + pending, 0)
         let got: u64 = 0
         let rem: u64 = 0
-        let rc = Sys.conn_take_tx(
-            handle.slot,
-            handle.gen,
-            mut tx.slice_mut(start, start + pending),
-            mut got,
-            mut rem,
-        )
+        let end = start + pending
+        let rc = Sys.conn_take_tx(handle, mut tx.slice_mut(start, end), mut got, mut rem)
         if rc != STATUS_OK || got > pending || (got == 0 && rem > 0) {
             tx.truncate(start)
             return false
@@ -426,7 +549,7 @@ priv fn drain_tx(handle: RawHandle, initial_pending: u64, mut tx: Vec<u8>) -> bo
 }
 
 priv fn load_anchors(
-    handle: RawHandle,
+    handle: ConnHandle,
     roots: std.sync.Shared<tls.TrustStore>,
 ) -> bool needs { Sys } fails { tls.Error } {
     let (has_denied, count) = std.sync.Shared.with<tls.TrustStore, (bool, u64)>(roots) { store =>
@@ -439,8 +562,7 @@ priv fn load_anchors(
             der.push_bytes(store.anchors()[i].der.view_of())
         }
         let err = empty_error()
-        let rc = Sys.conn_add_anchor(handle.slot, handle.gen, der.view_of(), mut err)
-        if rc != STATUS_OK {
+        if Sys.conn_add_anchor(handle, der.view_of(), mut err) != STATUS_OK {
             fail decode_error(err, .ClientHello)
         }
     }
@@ -450,42 +572,26 @@ priv fn load_anchors(
 /// Checks every certificate in OpenSSL's verified chain (leaf 0 through anchor) against `roots`'s
 /// deny set before any client `Finished` bytes are drained into `tx`.
 priv fn check_denied_chain(
-    handle: RawHandle,
+    handle: ConnHandle,
     roots: std.sync.Shared<tls.TrustStore>,
     verified_count: u32,
 ) needs { Sys } fails { tls.Error } {
-    if verified_count == 0 {
-        fail .Cert { fault: .UnknownIssuer, depth: 0 }
-    }
+    if verified_count == 0 { fail .Cert { fault: .UnknownIssuer, depth: 0 } }
     let has_denied = std.sync.Shared.with<tls.TrustStore, bool>(roots) { store =>
         store.has_denied()
     }
     if !has_denied { return }
     let buf: Vec<u8> = Vec.filled(INITIAL_CERT_BUF, 0)
     for idx in 0..verified_count {
-        if idx > 255 {
-            fail .Cert { fault: .ChainTooDeep, depth: 255 }
-        }
+        if idx > 255 { fail .Cert { fault: .ChainTooDeep, depth: 255 } }
         let need: u64 = 0
         let cap = buf.len()
-        let rc = Sys.conn_chain_cert(
-            handle.slot,
-            handle.gen,
-            idx,
-            mut buf.slice_mut(0, cap),
-            mut need,
-        )
+        let rc = Sys.conn_chain_cert(handle, idx, mut buf.slice_mut(0, cap), mut need)
         if rc == STATUS_ERR_BUF_TOO_SMALL {
             if need == 0 { fail internal_error(.Certificate) }
             let new_cap = need
             buf.resize_u8(new_cap, 0)
-            rc = Sys.conn_chain_cert(
-                handle.slot,
-                handle.gen,
-                idx,
-                mut buf.slice_mut(0, new_cap),
-                mut need,
-            )
+            rc = Sys.conn_chain_cert(handle, idx, mut buf.slice_mut(0, new_cap), mut need)
         }
         if rc != STATUS_OK || need == 0 || need > buf.len() {
             fail internal_error(.Certificate)
@@ -494,9 +600,7 @@ priv fn check_denied_chain(
         let denied = std.sync.Shared.with<tls.TrustStore, bool>(roots) { store =>
             store.is_denied(cert_der)
         }
-        if denied {
-            fail .Cert { fault: .UnknownIssuer, depth: idx.to_u8() }
-        }
+        if denied { fail .Cert { fault: .UnknownIssuer, depth: idx.to_u8() } }
     }
 }
 
@@ -540,8 +644,7 @@ priv fn build_peer_info(out: RawStepOut, alpn_buf: [u8]) -> tls.PeerInfo fails {
 }
 
 priv fn start_client(
-    ctx: RawHandle,
-    state: view std.sync.Mutex<std.SlotMap<ConnSlot>>,
+    state: view std.sync.Mutex<LiveState>,
     issuer: tls.Conn.Issuer,
     server_name: tls.ServerName,
     roots: std.sync.Shared<tls.TrustStore>,
@@ -549,33 +652,31 @@ priv fn start_client(
     sig_schemes: [tls.SigScheme],
     now: std.time.Timestamp,
 ) -> tls.Conn needs { Sys } fails { tls.Error } {
-    if ctx.gen == 0 { fail internal_error(.ClientHello) }
     let (name_kind, name_bytes) = encode_server_name(server_name)?
     let alpn_wire = encode_alpn_wire(alpn)?
     let sig_codes = encode_sig_codes(sig_schemes)?
     let now_secs = floor_unix_seconds(now)
-    let handle = empty_handle()
+    let .Some(ctx) = begin_open(state) else { fail internal_error(.ClientHello) }
     let err = empty_error()
-    let rc = Sys.conn_new(
-        ctx.slot,
-        ctx.gen,
+    let created = Sys.conn_new(
+        ctx,
         name_kind,
         name_bytes.view_of(),
         alpn_wire.view_of(),
         sig_codes.view_of(),
         now_secs,
-        mut handle,
         mut err,
     )
-    if rc != STATUS_OK {
-        if rc == STATUS_ERR_INVALID_ARG { fail illegal_param_error() }
+    let .Some(handle) = created else {
+        release_ctx_refs(state, 0, 1)
         fail decode_error(err, .ClientHello)
     }
     let has_denied = try {
         load_anchors(handle, roots)?
     } catch {
         load_err => {
-            Sys.conn_free(handle.slot, handle.gen)
+            Sys.conn_free(handle)
+            release_ctx_refs(state, 0, 1)
             fail load_err
         }
     }
@@ -585,27 +686,60 @@ priv fn start_client(
         .None
     }
     let slot = ConnSlot.Handshaking { handle, roots: move held_roots }
-    let inserted = std.sync.Mutex.with<
-        std.SlotMap<ConnSlot>,
-        Result<std.SlotMap.Key<ConnSlot>, ConnSlot>,
-    >(state) { mut map =>
-        if map.len() >= std.u32.MAX.to_u64() {
-            .Err(move slot)
+    let .Some(key) = complete_open(state, move slot) else { fail internal_error(.ClientHello) }
+    mint_conn(issuer, key)
+}
+
+/// Frames handshake input with `tls.record_frame`, feeding one whole record (or an offending
+/// 5-byte header so OpenSSL can emit its fatal alert) at a time and leaving trailing data in `rx`.
+priv fn drive_handshake(
+    handle: ConnHandle,
+    mut rx: Vec<u8>,
+    mut alpn_buf: Vec<u8>,
+) -> (i32, RawStepOut, RawError, Option<tls.Rule>, bool) needs { Sys } {
+    let cursor: u64 = 0
+    let first = true
+    let last_out = empty_step_out()
+    let last_err = empty_error()
+    loop {
+        let (feed_len, bad_rule): (u64, Option<tls.Rule>) = if first {
+            first = false
+            (0, .None)
         } else {
-            .Ok(map.insert(move slot))
+            match (try tls.record_frame(rx.view_range(cursor, rx.len()))) {
+                .Ok(.Partial) => {
+                    rx.consume(cursor)
+                    return (STATUS_NEED_MORE, last_out, last_err, .None, true)
+                }
+                .Ok(.Whole { len, .. }) => (tls.RECORD_HEADER_LEN + len, .None)
+                .Err(tls.RuleBroken { rule }) => (tls.RECORD_HEADER_LEN, .Some(rule))
+            }
         }
-    }
-    match move inserted {
-        .Ok(key) => mint_conn(issuer, key)
-        .Err(back) => {
-            dispose_slot(move back)
-            fail internal_error(.ClientHello)
+        let out = empty_step_out()
+        let err = empty_error()
+        let rc = Sys.conn_step(
+            handle,
+            rx.view_range(cursor, cursor + feed_len),
+            mut alpn_buf.slice_mut(0, MAX_ALPN_PROTO_LEN),
+            mut out,
+            mut err,
+        )
+        if out.consumed > feed_len {
+            rx.consume(cursor)
+            return (rc, out, err, bad_rule, false)
+        }
+        cursor += out.consumed
+        last_out = out
+        last_err = err
+        if rc != STATUS_NEED_MORE || bad_rule is .Some(_) {
+            rx.consume(cursor)
+            return (rc, out, err, bad_rule, true)
         }
     }
 }
 
 priv fn step_handshake(
-    state: view std.sync.Mutex<std.SlotMap<ConnSlot>>,
+    state: view std.sync.Mutex<LiveState>,
     issuer: tls.Conn.Issuer,
     c: tls.Conn,
     mut rx: Vec<u8>,
@@ -615,28 +749,24 @@ priv fn step_handshake(
     match move entry {
         .Handshaking { handle, roots } => {
             let alpn_buf: Vec<u8> = Vec.filled(MAX_ALPN_PROTO_LEN, 0)
-            let out = empty_step_out()
-            let err = empty_error()
-            let rc = Sys.conn_step(
-                handle.slot,
-                handle.gen,
-                rx.view_of(),
-                mut alpn_buf.slice_mut(0, MAX_ALPN_PROTO_LEN),
-                mut out,
-                mut err,
-            )
-            if out.consumed > rx.len() {
+            let (rc, out, err, bad_rule, consumed_ok) =
+                drive_handshake(handle, mut rx, mut alpn_buf)
+            if !consumed_ok {
                 release_roots(move roots)
-                Sys.conn_free(handle.slot, handle.gen)
-                finish_slot(state, key, .Failed { kind: .Handshake })
+                retire_slot(state, key, handle, .Handshake)
                 fail internal_error(.ClientHello)
             }
-            rx.consume(out.consumed)
+            if bad_rule is .Some(rule) {
+                release_roots(move roots)
+                if rc != STATUS_ESTABLISHED { let _ = drain_tx(handle, out.tx_pending, mut tx) }
+                retire_slot(state, key, handle, .Handshake)
+                if rc < 0 { fail decode_error(err, .ServerHello) }
+                fail .Protocol { rule, at: decode_phase(err.phase, .ServerHello) }
+            }
             if rc == STATUS_NEED_MORE {
                 if !drain_tx(handle, out.tx_pending, mut tx) {
                     release_roots(move roots)
-                    Sys.conn_free(handle.slot, handle.gen)
-                    finish_slot(state, key, .Failed { kind: .Handshake })
+                    retire_slot(state, key, handle, .Handshake)
                     fail internal_error(.ClientHello)
                 }
                 finish_slot(state, key, .Handshaking { handle, roots })
@@ -663,14 +793,12 @@ priv fn step_handshake(
                     .Ok(info) => info
                     .Err(peer_err) => {
                         // Free without draining so the unsent client Finished flight is discarded.
-                        Sys.conn_free(handle.slot, handle.gen)
-                        finish_slot(state, key, .Failed { kind: .Handshake })
+                        retire_slot(state, key, handle, .Handshake)
                         fail peer_err
                     }
                 }
                 if !drain_tx(handle, out.tx_pending, mut tx) {
-                    Sys.conn_free(handle.slot, handle.gen)
-                    finish_slot(state, key, .Failed { kind: .Handshake })
+                    retire_slot(state, key, handle, .Handshake)
                     fail internal_error(.Finished)
                 }
                 finish_slot(state, key, .Open { handle, peer_closed: false, has_pending: false })
@@ -678,8 +806,7 @@ priv fn step_handshake(
             }
             release_roots(move roots)
             let _ = drain_tx(handle, out.tx_pending, mut tx)
-            Sys.conn_free(handle.slot, handle.gen)
-            finish_slot(state, key, .Failed { kind: .Handshake })
+            retire_slot(state, key, handle, .Handshake)
             fail decode_error(err, .ClientHello)
         }
         .Open { handle, peer_closed, has_pending } => {
@@ -691,7 +818,7 @@ priv fn step_handshake(
 }
 
 priv fn open_one_record(
-    state: view std.sync.Mutex<std.SlotMap<ConnSlot>>,
+    state: view std.sync.Mutex<LiveState>,
     issuer: tls.Conn.Issuer,
     c: tls.Conn,
     mut rx: Vec<u8>,
@@ -703,16 +830,20 @@ priv fn open_one_record(
         finish_slot(state, key, .Open { handle, peer_closed: true, has_pending: false })
         return .PeerClosed
     }
-    let read_cap: u64 = if has_pending {
-        MAX_PLAIN_RECORD
+    let (feed_len, read_cap, bad_rule): (u64, u64, Option<tls.Rule>) = if has_pending {
+        (0, MAX_PLAIN_RECORD, .None)
     } else {
         match (try tls.record_frame(rx.view_of())) {
             .Ok(.Partial) => {
                 finish_slot(state, key, .Open { handle, peer_closed, has_pending: false })
                 return .NeedMore
             }
-            .Ok(.Whole { len, .. }) => std.num.min(MAX_PLAIN_RECORD, std.num.max(len, 1))
-            .Err(tls.RuleBroken { .. }) => 1
+            .Ok(.Whole { len, .. }) => (
+                tls.RECORD_HEADER_LEN + len,
+                std.num.min(MAX_PLAIN_RECORD, std.num.max(len, 1)),
+                .None,
+            )
+            .Err(tls.RuleBroken { rule }) => (tls.RECORD_HEADER_LEN, 1, .Some(rule))
         }
     }
     if read_cap > std.u64.MAX - plain.len() {
@@ -724,18 +855,26 @@ priv fn open_one_record(
     let out = empty_open_out()
     let err = empty_error()
     let rc = Sys.conn_open_record(
-        handle.slot,
-        handle.gen,
-        rx.view_of(),
+        handle,
+        rx.view_range(0, feed_len),
         mut plain.slice_mut(start, start + read_cap),
         mut out,
         mut err,
     )
-    let kept = if rc == STATUS_DATA && out.plain_len <= read_cap { out.plain_len } else { 0 }
+    let kept = if bad_rule is .None && rc == STATUS_DATA && out.plain_len <= read_cap {
+        out.plain_len
+    } else {
+        0
+    }
     plain.truncate_zeroize(start + kept)
-    let consumed_ok = out.consumed <= rx.len()
+    let consumed_ok = out.consumed <= feed_len
     if consumed_ok { rx.consume(out.consumed) }
     let drained = drain_tx(handle, out.tx_pending, mut tx)
+    if bad_rule is .Some(rule) {
+        retire_slot(state, key, handle, .Session)
+        if rc < 0 { fail decode_error(err, .Connected) }
+        fail .Protocol { rule, at: .Connected }
+    }
     let next_closed = peer_closed || out.peer_closed != 0 || rc == STATUS_PEER_CLOSED
     let next_pending = out.has_pending != 0
     let opened: Option<tls.Opened> = if rc == STATUS_DATA && out.plain_len <= read_cap {
@@ -755,14 +894,13 @@ priv fn open_one_record(
         return what
     }
     plain.truncate_zeroize(start)
-    Sys.conn_free(handle.slot, handle.gen)
-    finish_slot(state, key, .Failed { kind: .Session })
+    retire_slot(state, key, handle, .Session)
     if opened is .None { fail decode_error(err, .Connected) }
     fail internal_error(.Connected)
 }
 
 priv fn seal_chunks(
-    state: view std.sync.Mutex<std.SlotMap<ConnSlot>>,
+    state: view std.sync.Mutex<LiveState>,
     issuer: tls.Conn.Issuer,
     c: tls.Conn,
     head: [u8],
@@ -781,54 +919,49 @@ priv fn seal_chunks(
     tx.reserve_u8(need)
     let tx_pending: u64 = 0
     let err = empty_error()
-    let rc = Sys.conn_seal_pair(handle.slot, handle.gen, head, body, mut tx_pending, mut err)
+    let rc = Sys.conn_seal_pair(handle, head, body, mut tx_pending, mut err)
     let drained = drain_tx(handle, tx_pending, mut tx)
     if rc == STATUS_OK && drained {
         finish_slot(state, key, .Open { handle, peer_closed, has_pending })
         return
     }
-    Sys.conn_free(handle.slot, handle.gen)
-    finish_slot(state, key, .Failed { kind: .Session })
+    retire_slot(state, key, handle, .Session)
     if rc != STATUS_OK { fail decode_error(err, .Connected) }
     fail internal_error(.Connected)
 }
 
 priv fn rotate_keys(
-    state: view std.sync.Mutex<std.SlotMap<ConnSlot>>,
+    state: view std.sync.Mutex<LiveState>,
     issuer: tls.Conn.Issuer,
     c: tls.Conn,
     request: tls.UpdateRequest,
     mut tx: Vec<u8>,
 ) needs { Sys } fails { tls.Error } {
     let (key, handle, peer_closed, has_pending) = claim_open(state, issuer, c)?
-    let req_code: u32 = match request {
-        .NotRequested => 0
-        .Requested => 1
-    }
+    let req_code: u32 = match request { .NotRequested => 0, .Requested => 1 }
     let tx_pending: u64 = 0
     let err = empty_error()
-    let rc = Sys.conn_update_keys(handle.slot, handle.gen, req_code, mut tx_pending, mut err)
+    let rc = Sys.conn_update_keys(handle, req_code, mut tx_pending, mut err)
     let drained = drain_tx(handle, tx_pending, mut tx)
     if rc == STATUS_OK && drained {
         finish_slot(state, key, .Open { handle, peer_closed, has_pending })
         return
     }
-    Sys.conn_free(handle.slot, handle.gen)
-    finish_slot(state, key, .Failed { kind: .Session })
+    retire_slot(state, key, handle, .Session)
     if rc != STATUS_OK { fail decode_error(err, .Connected) }
     fail internal_error(.Connected)
 }
 
 priv fn query_flag(
-    state: view std.sync.Mutex<std.SlotMap<ConnSlot>>,
+    state: view std.sync.Mutex<LiveState>,
     issuer: tls.Conn.Issuer,
     c: tls.Conn,
     flag: QueryFlag,
 ) -> bool {
     let .Some((slot, gen)) = c.parts(issuer) else { return false }
     let .Some(key) = slot_key(slot, gen) else { return false }
-    std.sync.Mutex.with<std.SlotMap<ConnSlot>, bool>(state) { mut map =>
-        match map.get_view(key) {
+    std.sync.Mutex.with<LiveState, bool>(state) { mut st =>
+        match st.slots.get_view(key) {
             .Some(entry) => match entry {
                 .Open { peer_closed, .. } => match flag {
                     .Alive => true
@@ -842,7 +975,7 @@ priv fn query_flag(
 }
 
 priv fn close_with_notify(
-    state: view std.sync.Mutex<std.SlotMap<ConnSlot>>,
+    state: view std.sync.Mutex<LiveState>,
     issuer: tls.Conn.Issuer,
     move c: tls.Conn,
     mut tx: Vec<u8>,
@@ -859,7 +992,7 @@ priv fn close_with_notify(
     match move entry {
         .Open { handle, .. } => {
             let tx_pending: u64 = 0
-            let rc = Sys.conn_shutdown(handle.slot, handle.gen, mut tx_pending)
+            let rc = Sys.conn_shutdown(handle, mut tx_pending)
             let mark = tx.len()
             let sent = if rc == STATUS_SHUTDOWN_SENT && tx_pending > 0 {
                 let ok = drain_tx(handle, tx_pending, mut tx)
@@ -868,12 +1001,14 @@ priv fn close_with_notify(
             } else {
                 false
             }
-            Sys.conn_free(handle.slot, handle.gen)
+            Sys.conn_free(handle)
+            release_ctx_refs(state, 1, 0)
             sent
         }
         .Handshaking { handle, roots } => {
             release_roots(move roots)
-            Sys.conn_free(handle.slot, handle.gen)
+            Sys.conn_free(handle)
+            release_ctx_refs(state, 1, 0)
             false
         }
         .Leased | .Closing | .Failed { .. } => false
@@ -881,7 +1016,7 @@ priv fn close_with_notify(
 }
 
 priv fn close_now(
-    state: view std.sync.Mutex<std.SlotMap<ConnSlot>>,
+    state: view std.sync.Mutex<LiveState>,
     issuer: tls.Conn.Issuer,
     move c: tls.Conn,
 ) needs { Sys } {
@@ -894,7 +1029,7 @@ priv fn close_now(
     }
     let .Some(key) = slot_key(slot, gen) else { return }
     if take_for_close(state, key) is .Some(entry) {
-        dispose_slot(move entry)
+        release_ctx_refs(state, dispose_slot_raw(move entry), 0)
     }
 }
 
@@ -905,20 +1040,21 @@ priv fn close_now(
 /// default layer and no silent fallback to `tls.Unaudited` or plaintext.
 ///
 /// Each `provide` scope binds a fresh `tls.Conn.Issuer`, creates an isolated `OSSL_LIB_CTX` (with
-/// no `openssl.cnf` or default CA path loading), and tracks connections in a mutex-guarded
-/// `std.SlotMap` released across every `Sys` call. Remaining connections and the provider context
-/// are freed on scope exit.
+/// no `openssl.cnf` or default CA path loading), and owns opaque connection handles in a
+/// mutex-guarded `std.SlotMap` released across every `Sys` call. Remaining connections are freed on
+/// scope exit, and the provider context is freed only after all connections and in-flight opens
+/// finish.
 ///
 /// `open_client` ignores `seed` because OpenSSL uses its own OS-seeded DRBG and does not obey a
 /// mocked `std.sys.Random`. Only TLS 1.3 is negotiated, certificate names are checked against SAN
 /// entries only (no CN fallback, no SNI for IP literals), and `TrustStore` deny-set entries are
 /// checked against every certificate in the verified chain before emitting client `Finished` (on a
 /// match, unsent bytes are discarded with no fatal alert sent and the connection fails closed).
+/// Unlike `tls.Unaudited`, AEAD keys are not rotated automatically at `2^23` records.
 pub layer Live: tls.Tls needs { Sys } {
     let issuer: tls.Conn.Issuer = tls.Conn.Issuer.next()
-    let ctx: RawHandle = open_ctx()
-    let state: std.sync.Mutex<std.SlotMap<ConnSlot>> = new_state()
-    defer shutdown_state(ctx, move state)
+    let state: std.sync.Mutex<LiveState> = new_state()
+    defer shutdown_state(move state)
 
     fn open_client(
         server_name: tls.ServerName,
@@ -928,7 +1064,7 @@ pub layer Live: tls.Tls needs { Sys } {
         _seed: [u8; 32],
         now: std.time.Timestamp,
     ) -> tls.Conn fails { tls.Error } {
-        start_client(ctx, state, issuer, server_name, roots, alpn, sig_schemes, now)?
+        start_client(state, issuer, server_name, roots, alpn, sig_schemes, now)?
     }
 
     fn step(c: tls.Conn, mut rx: Vec<u8>, mut tx: Vec<u8>) -> tls.Step fails { tls.Error } {

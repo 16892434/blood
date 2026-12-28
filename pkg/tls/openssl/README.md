@@ -39,8 +39,9 @@ provide { tls.openssl.Sys, tls.openssl.Live } {
 - **`allow_ffi: true`:** `tls_shim.c`, `libssl`, and `libcrypto` run as trusted native code with
   full host process privileges. Blood does not sandbox foreign libraries. Blood code in this
   package uses zero `std.Unsafe`, keeps every `Sys` operation `priv fn`, lists the exact 12
-  `blood_tls_*` symbols with no wildcards, and passes only generation-checked `(slot, gen)` handles
-  (never raw pointers) across FFI.
+  `blood_tls_*` symbols with no wildcards, and holds opaque `@repr(transparent)` native handles
+  solely inside `Live`'s mutex-guarded `std.SlotMap` (which owns slot generations, lease exclusion,
+  deferred close, and context teardown).
 - **`caps: [.Fs, .Random]`:** `.Fs` is forwarded solely to satisfy
   `Dep { name: "tls", caps: [.Fs] }` (used by `TrustStore.system()`); `tls.openssl` never requests
   `std.sys.Fs` and never reads `openssl.cnf` or default CA files. `.Random` declares OpenSSL's
@@ -51,24 +52,31 @@ provide { tls.openssl.Sys, tls.openssl.Live } {
 - **Client-only, TLS 1.3 only, sans-I/O:** sets both minimum and maximum protocol version to TLS
   1.3 over memory BIOs, disables session caching (`SSL_SESS_CACHE_OFF`) and `SSL_OP_NO_TICKET`
   (any TLS 1.3 `NewSessionTicket` sent by a server is absorbed and discarded without caching or
-  resumption), and restricts cipher suites, groups, and signature schemes to variants representable
-  in `tls.CipherSuite`, `tls.Group`, and `tls.SigScheme`. Note that `signature_algorithms` does not
-  append legacy `rsa_pkcs1_*` entries.
+  resumption), and restricts cipher suites, groups, and handshake signature schemes to variants
+  representable in `tls.CipherSuite`, `tls.Group`, and `tls.SigScheme`. Offered
+  `signature_algorithms` also append `tls.SIG_CERT_ONLY` (`rsa_pkcs1_sha256`, `rsa_pkcs1_sha384`,
+  `rsa_pkcs1_sha512`) for certificate chains, never accepted in TLS 1.3 `CertificateVerify`.
+- **No automatic AEAD key rotation:** unlike `tls.Unaudited`, `tls.openssl.Live` does not
+  automatically rotate AEAD traffic keys at `2^23` records. Callers on very long connections must
+  call `Tls.update_keys`.
 - **`seed` is ignored:** `open_client` ignores its `seed` parameter because OpenSSL uses its own
   OS-seeded DRBG. It does not obey a mocked `std.sys.Random`.
 - **Isolated context, no config, no default roots:** each `provide { tls.openssl.Live }` scope
   creates its own `OSSL_LIB_CTX` and loads only the `default` provider. Before creating the first
   context, the shim calls `OPENSSL_init_crypto(OPENSSL_INIT_NO_LOAD_CONFIG, NULL)` so OpenSSL 3.0's
   `SSL_CTX_new_ex` does not implicitly open `OPENSSL_CONF` or the system `openssl.cnf` (that
-  one-shot suppression applies process-wide when `tls.openssl` initializes OpenSSL first). It never
-  calls `OSSL_LIB_CTX_load_config` or default verify-path loaders; anchors come strictly from
-  `TrustStore.anchors()`, and an empty store fails closed with `CertError.UnknownIssuer`.
+  one-shot suppression applies process-wide when `tls.openssl` initializes OpenSSL first). Every
+  shim exit path touching that context calls `OPENSSL_thread_stop_ex` so persistent worker threads
+  can outlive the scope. It never calls `OSSL_LIB_CTX_load_config` or default verify-path loaders;
+  anchors come strictly from `TrustStore.anchors()`, and an empty store fails closed with
+  `CertError.UnknownIssuer`.
 - **SAN-only verification and explicit time:** checks `dNSName` and `iPAddress` SAN entries only
   (`X509_CHECK_FLAG_NEVER_CHECK_SUBJECT | X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS`, no CN fallback),
   omits SNI for IPv4 and IPv6 literals, enables `X509_V_FLAG_PARTIAL_CHAIN` for pinned non-CA leaves
-  and trusted intermediates, rejects CA certificates at depth 0 (`CertError.CaAsLeaf`, discarding
-  unsent bytes with no fatal alert), and validates against `open_client`'s `now` timestamp (floored
-  to whole Unix seconds).
+  and trusted intermediates, always rejects a `CA:TRUE` leaf at depth 0 (`CertError.CaAsLeaf` with
+  unsent bytes discarded and no fatal alert, or `CertError.ExtendedKeyUsage` when its `keyUsage`
+  lacks `digitalSignature`), and validates against `open_client`'s `now` timestamp (floored to whole
+  Unix seconds).
 - **`TrustStore` deny-set check:** when `roots.has_denied()` is true, `step` checks every
   certificate in `SSL_get0_verified_chain` (leaf through anchor) with `TrustStore.is_denied` before
   draining the outbound BIO. On a match, unsent bytes (including the client `Finished` flight) are

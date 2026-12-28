@@ -5,11 +5,12 @@
 ///   execute as trusted native code with full host process privileges.
 /// - Every operation on `Sys` is `priv fn`, so callers outside `pkg/tls/openssl` can reach native
 ///   code only through `Live`.
-/// - Zero `std.Unsafe` and zero raw pointer values in Blood: all crossings use typed `@repr(C)`
-///   structs, borrowed slices, and generation-checked `(slot, gen)` `u32` handles.
-/// - `Sys` is `shareable`: `tls_shim.c` guards both handle tables with a `pthread_mutex_t` (never
-///   held across OpenSSL calls), reference-counts provider contexts, and enforces single-caller
-///   `busy` exclusion on each connection slot.
+/// - Zero `std.Unsafe` in Blood: all crossings use typed `@repr(C)` structs, borrowed slices, and
+///   private opaque `@repr(transparent)` handles (`Option` for nullable returns).
+/// - `Sys` is `shareable`: `Live`'s mutex-guarded `std.SlotMap` is the sole owner of handle
+///   generations, single-caller exclusion per connection, deferred close, and keeping each context
+///   alive until every connection and in-flight open exits. `tls_shim.c` clears the OpenSSL error
+///   queue and calls `OPENSSL_thread_stop_ex` on every library-context exit path.
 namespace tls.openssl
 
 priv const STATUS_OK: i32 = 0
@@ -20,7 +21,6 @@ priv const STATUS_HANDLED: i32 = 4
 priv const STATUS_PEER_CLOSED: i32 = 5
 priv const STATUS_SHUTDOWN_SENT: i32 = 6
 
-priv const STATUS_ERR_INVALID_ARG: i32 = -1
 priv const STATUS_ERR_BUF_TOO_SMALL: i32 = -6
 
 priv const NAME_KIND_DNS: u32 = 0
@@ -81,11 +81,18 @@ priv const RULE_RENEGOTIATION: u32 = 19
 priv const RULE_BAD_CHANGE_CIPHER_SPEC: u32 = 20
 priv const RULE_INTERNAL_ERROR: u32 = 21
 
+/// Opaque non-null handle to a native `blood_tls_ctx *`.
 @derive(Copy)
-@repr(C)
-priv struct RawHandle {
-    priv slot: u32,
-    priv gen: u32,
+@repr(transparent)
+priv struct CtxHandle {
+    priv raw: u64,
+}
+
+/// Opaque non-null handle to a native `blood_tls_conn *`.
+@derive(Copy)
+@repr(transparent)
+priv struct ConnHandle {
+    priv raw: u64,
 }
 
 @derive(Copy)
@@ -121,10 +128,6 @@ priv struct RawOpenOut {
     priv peer_closed: u32,
 }
 
-priv fn empty_handle() -> RawHandle {
-    RawHandle { slot: 0, gen: 0 }
-}
-
 priv fn empty_error() -> RawError {
     RawError { kind: 0, code: 0, phase: 0, depth: 0 }
 }
@@ -152,58 +155,51 @@ priv fn empty_open_out() -> RawOpenOut {
 /// All operations are package-private; wire `provide { tls.openssl.Sys, tls.openssl.Live }` at an
 /// authorized root to expose `tls.Tls`.
 pub shareable extern service Sys {
-    priv fn ctx_new(mut out: RawHandle) -> i32 = "blood_tls_ctx_new"
+    priv fn ctx_new() -> Option<CtxHandle> = "blood_tls_ctx_new"
 
-    priv fn ctx_free(slot: u32, gen: u32) = "blood_tls_ctx_free"
+    priv fn ctx_free(ctx: CtxHandle) = "blood_tls_ctx_free"
 
     priv fn conn_new(
-        ctx_slot: u32,
-        ctx_gen: u32,
+        ctx: CtxHandle,
         name_kind: u32,
         name: [u8],
         alpn_wire: [u8],
         sig_codes: [u16],
         now_secs: i64,
-        mut out: RawHandle,
         mut err: RawError,
-    ) -> i32 = "blood_tls_conn_new"
+    ) -> Option<ConnHandle> = "blood_tls_conn_new"
 
     priv fn conn_add_anchor(
-        slot: u32,
-        gen: u32,
+        conn: ConnHandle,
         der: [u8],
         mut err: RawError,
     ) -> i32 = "blood_tls_conn_add_anchor"
 
     priv fn conn_step(
-        slot: u32,
-        gen: u32,
-        rx: [u8],
+        conn: ConnHandle,
+        rec: [u8],
         mut alpn_out: [u8],
         mut out: RawStepOut,
         mut err: RawError,
     ) -> i32 = "blood_tls_conn_step"
 
     priv fn conn_chain_cert(
-        slot: u32,
-        gen: u32,
+        conn: ConnHandle,
         index: u32,
         mut out: [u8],
         mut need_len: u64,
     ) -> i32 = "blood_tls_conn_chain_cert"
 
     priv fn conn_open_record(
-        slot: u32,
-        gen: u32,
-        rx: [u8],
+        conn: ConnHandle,
+        rec: [u8],
         mut plain_out: [u8],
         mut out: RawOpenOut,
         mut err: RawError,
     ) -> i32 = "blood_tls_conn_open_record"
 
     priv fn conn_seal_pair(
-        slot: u32,
-        gen: u32,
+        conn: ConnHandle,
         head: [u8],
         body: [u8],
         mut tx_pending: u64,
@@ -211,26 +207,23 @@ pub shareable extern service Sys {
     ) -> i32 = "blood_tls_conn_seal_pair"
 
     priv fn conn_update_keys(
-        slot: u32,
-        gen: u32,
+        conn: ConnHandle,
         request: u32,
         mut tx_pending: u64,
         mut err: RawError,
     ) -> i32 = "blood_tls_conn_update_keys"
 
     priv fn conn_take_tx(
-        slot: u32,
-        gen: u32,
+        conn: ConnHandle,
         mut out: [u8],
         mut read_out: u64,
         mut rem_out: u64,
     ) -> i32 = "blood_tls_conn_take_tx"
 
     priv fn conn_shutdown(
-        slot: u32,
-        gen: u32,
+        conn: ConnHandle,
         mut tx_pending: u64,
     ) -> i32 = "blood_tls_conn_shutdown"
 
-    priv fn conn_free(slot: u32, gen: u32) = "blood_tls_conn_free"
+    priv fn conn_free(conn: ConnHandle) = "blood_tls_conn_free"
 }
